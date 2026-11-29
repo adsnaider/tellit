@@ -186,6 +186,46 @@ pub fn parse_comment_side(raw: &str) -> Option<CommentSide> {
     }
 }
 
+/// Returns `true` when `raw` is a hex commit OID or a legacy hex prefix of at least 6 characters.
+fn is_hex_commit_ref(raw: &str) -> bool {
+    (6..=64).contains(&raw.len()) && raw.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Returns `true` when two hex commit IDs refer to the same commit, rejecting non-hex refs.
+///
+/// Matches exact 40- or 64-character OIDs case-insensitively and allows legacy short hex prefixes
+/// (at least 6 characters) stored under `.tellit/<change_id>/<commit_id>/`.
+fn commit_oid_matches(a: &str, b: &str) -> bool {
+    if !is_hex_commit_ref(a) || !is_hex_commit_ref(b) {
+        return false;
+    }
+    let (shorter, longer) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    longer
+        .get(..shorter.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(shorter))
+}
+
+/// Returns `true` when `thread` should appear inline for a diff between `base_commit` and `target_commit`.
+///
+/// Unresolved threads are always shown inline. Resolved threads appear inline only when
+/// `show_resolved_inline` is enabled and the thread was written on `base_commit` or `target_commit`.
+#[must_use]
+pub fn is_thread_visible_inline(
+    thread: &JjCommentThread,
+    show_resolved_inline: bool,
+    base_commit: &str,
+    target_commit: &str,
+) -> bool {
+    if !thread.resolved {
+        return true;
+    }
+    if !show_resolved_inline {
+        return false;
+    }
+    commit_oid_matches(&thread.commit_id, base_commit)
+        || commit_oid_matches(&thread.commit_id, target_commit)
+}
+
 /// Extracts the newline-joined source snippet for `range` on `side` across `file` and its expanded lines.
 #[must_use]
 pub fn extract_snippet_for_file(
@@ -936,9 +976,13 @@ pub fn TextDiffCard(
 
     let visible_threads = Memo::new(move |_| {
         let show_resolved = show_resolved_inline.get();
+        let (base_commit, target_commit) = commits.get();
         all_threads.with(|list| {
             list.iter()
-                .filter(|t| t.file_path == path_for_threads && (show_resolved || !t.resolved))
+                .filter(|t| {
+                    t.file_path == path_for_threads
+                        && is_thread_visible_inline(t, show_resolved, &base_commit, &target_commit)
+                })
                 .cloned()
                 .collect::<Vec<_>>()
         })
@@ -3380,5 +3424,146 @@ mod tests {
             .push(top_gap.take_from_edge(ExpandEdge::FromEnd, 20).slice);
         let after = merge_chunks_for_file(&file, Some(&exp));
         assert!(merged_chunks_has_surviving_gap(&after, false, top_anchor));
+    }
+
+    /// Builds a minimal [`JjCommentThread`] for inline visibility tests.
+    fn mk_visibility_thread(commit_id: &str, resolved: bool) -> JjCommentThread {
+        JjCommentThread {
+            id: String::from("t-1"),
+            change_id: String::from("chg1"),
+            commit_id: String::from(commit_id),
+            file_path: String::from("src/lib.rs"),
+            side: CommentSide::New,
+            line_range: Some(LineRangeSpec { start: 1, end: 1 }),
+            comments: alloc::vec![String::from("note")],
+            resolved,
+        }
+    }
+
+    /// Verifies that unresolved threads remain visible inline regardless of commit or toggle.
+    #[test]
+    fn unresolved_threads_from_older_commits_stay_visible_inline() {
+        let parent = "0000000000000000000000000000000000000001";
+        let c0 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let c2 = "cccccccccccccccccccccccccccccccccccccccc";
+        let thread = mk_visibility_thread(c0, false);
+
+        assert!(is_thread_visible_inline(&thread, true, parent, c2));
+        assert!(is_thread_visible_inline(&thread, false, parent, c2));
+        assert!(is_thread_visible_inline(&thread, false, "", ""));
+    }
+
+    /// Verifies parent-diff visibility for resolved threads from head versus earlier evolog commits.
+    #[test]
+    fn parent_diff_shows_resolved_threads_only_for_exact_base_or_head() {
+        let parent = "0000000000000000000000000000000000000001";
+        let c1 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let c2 = "cccccccccccccccccccccccccccccccccccccccc";
+
+        let on_head = mk_visibility_thread(c2, true);
+        assert!(is_thread_visible_inline(&on_head, true, parent, c2));
+        assert!(!is_thread_visible_inline(&on_head, false, parent, c2));
+
+        let on_earlier_evolog = mk_visibility_thread(c1, true);
+        assert!(!is_thread_visible_inline(
+            &on_earlier_evolog,
+            true,
+            parent,
+            c2
+        ));
+        assert!(!is_thread_visible_inline(
+            &on_earlier_evolog,
+            false,
+            parent,
+            c2
+        ));
+    }
+
+    /// Verifies interdiff visibility for resolved threads written on base, head, or unrelated commits.
+    #[test]
+    fn interdiff_shows_resolved_threads_on_base_or_head_and_hides_others() {
+        let c0 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let c1 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let c2 = "cccccccccccccccccccccccccccccccccccccccc";
+
+        let on_base = mk_visibility_thread(c1, true);
+        assert!(is_thread_visible_inline(&on_base, true, c1, c2));
+        assert!(!is_thread_visible_inline(&on_base, false, c1, c2));
+
+        let on_head = mk_visibility_thread(c2, true);
+        assert!(is_thread_visible_inline(&on_head, true, c1, c2));
+        assert!(!is_thread_visible_inline(&on_head, false, c1, c2));
+
+        let on_older = mk_visibility_thread(c0, true);
+        assert!(!is_thread_visible_inline(&on_older, true, c1, c2));
+    }
+
+    /// Verifies case-insensitive OIDs, legacy short prefixes, and rejection of synthetic or invalid refs.
+    #[test]
+    fn resolved_thread_commit_matching_handles_case_prefixes_and_synthetic_refs() {
+        let base_full = "0123456789abcdef0123456789abcdef01234567";
+        let head_full = "fedcba9876543210fedcba9876543210fedcba98";
+        let head_upper = "FEDCBA9876543210FEDCBA9876543210FEDCBA98";
+        let synthetic_parent = alloc::format!("{base_full}-");
+
+        // Case-insensitive full OID match.
+        let upper_thread = mk_visibility_thread(head_upper, true);
+        assert!(is_thread_visible_inline(
+            &upper_thread,
+            true,
+            base_full,
+            head_full
+        ));
+
+        // Legacy short hex prefix (>= 6 chars) stored under `.tellit/<change>/<short>/`.
+        let short_base_thread = mk_visibility_thread("01234567", true);
+        assert!(is_thread_visible_inline(
+            &short_base_thread,
+            true,
+            base_full,
+            head_full
+        ));
+        let short_head_upper = mk_visibility_thread("FEDCBA", true);
+        assert!(is_thread_visible_inline(
+            &short_head_upper,
+            true,
+            base_full,
+            head_full
+        ));
+
+        // Too-short (< 6 chars), empty, or mismatched prefixes never match.
+        let too_short = mk_visibility_thread("01234", true);
+        assert!(!is_thread_visible_inline(
+            &too_short, true, base_full, head_full
+        ));
+        let empty = mk_visibility_thread("", true);
+        assert!(!is_thread_visible_inline(&empty, true, "", head_full));
+        let non_matching_prefix = mk_visibility_thread("01234568", true);
+        assert!(!is_thread_visible_inline(
+            &non_matching_prefix,
+            true,
+            base_full,
+            head_full
+        ));
+
+        // Synthetic non-OID fallback refs like `"<oid>-"`, `"parent"`, or `"@-"` never match.
+        let on_base = mk_visibility_thread(base_full, true);
+        assert!(!is_thread_visible_inline(
+            &on_base,
+            true,
+            &synthetic_parent,
+            head_full
+        ));
+        assert!(!is_thread_visible_inline(
+            &on_base, true, "parent", head_full
+        ));
+        assert!(!is_thread_visible_inline(&on_base, true, "@-", head_full));
+        let synthetic_thread = mk_visibility_thread(&synthetic_parent, true);
+        assert!(!is_thread_visible_inline(
+            &synthetic_thread,
+            true,
+            &synthetic_parent,
+            head_full
+        ));
     }
 }

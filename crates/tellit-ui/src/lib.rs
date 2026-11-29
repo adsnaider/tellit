@@ -67,7 +67,7 @@ use components::text_diff::expanded::{
 use components::text_diff::word_highlight;
 use components::text_diff::{
     ActiveComposer, CHUNK_WINDOW_STEP_LINES, CreateThreadEvent, ExpandAction, ExpandLinesEvent,
-    LineSelectionDrag, extract_snippet_for_file, parse_comment_side,
+    LineSelectionDrag, extract_snippet_for_file, is_thread_visible_inline, parse_comment_side,
 };
 use route::{AppRoute, RouteQuery};
 pub use state::{ConnectionState, DiffViewMode, RepoStatusState, ResolvedTheme};
@@ -544,15 +544,21 @@ fn pump_file_fetch_queue(ctx: AppCtx) {
                                 })
                                 .flatten();
                             if let Some(thread_dom) = pending_thread_dom {
+                                let file_dom = state::file_element_id(&path);
                                 spawn_local(async move {
                                     let _ = JsFuture::from(js_sys::Promise::resolve(
                                         &JsValue::UNDEFINED,
                                     ))
                                     .await;
-                                    if ctx.diff_generation.try_get_value() == Some(generation) {
-                                        let _ = keyboard::scroll_to_element_id(
+                                    if ctx.diff_generation.try_get_value() == Some(generation)
+                                        && !keyboard::scroll_to_element_id(
                                             &thread_dom,
                                             ScrollLogicalPosition::Center,
+                                        )
+                                    {
+                                        let _ = keyboard::scroll_to_element_id(
+                                            &file_dom,
+                                            ScrollLogicalPosition::Start,
                                         );
                                     }
                                 });
@@ -1547,6 +1553,15 @@ fn connect_watch(
 }
 
 fn jump_to_thread(ctx: AppCtx, thread: JjCommentThread) {
+    let will_render_inline = ctx.current_diff().is_some_and(|diff| {
+        is_thread_visible_inline(
+            &thread,
+            ctx.show_resolved_inline.get_untracked(),
+            &diff.base_commit,
+            &diff.commit,
+        )
+    });
+
     let in_overview_expanded = matches!(ctx.route.get_untracked(), AppRoute::ChangeOverview { .. })
         && ctx
             .overview_expanded_files
@@ -1559,7 +1574,7 @@ fn jump_to_thread(ctx: AppCtx, thread: JjCommentThread) {
             .route
             .with_untracked(|r| r.file_path() == Some(thread.file_path.as_str()));
         if !already_on_file {
-            navigate_to_file(ctx, thread.file_path.clone(), false);
+            navigate_to_file(ctx, thread.file_path.clone(), !will_render_inline);
         }
     }
 
@@ -1570,11 +1585,12 @@ fn jump_to_thread(ctx: AppCtx, thread: JjCommentThread) {
         .try_with_value(|map| map.get(&thread.file_path).cloned())
         .flatten()
     {
-        if slot
-            .visible_line_limit
-            .try_get_untracked()
-            .unwrap_or(usize::MAX)
-            < usize::MAX
+        if will_render_inline
+            && slot
+                .visible_line_limit
+                .try_get_untracked()
+                .unwrap_or(usize::MAX)
+                < usize::MAX
         {
             let _ = slot.visible_line_limit.try_set(usize::MAX);
             let _ = ctx.hydrated_files_rev.try_update(|rev| *rev += 1);
@@ -1588,7 +1604,7 @@ fn jump_to_thread(ctx: AppCtx, thread: JjCommentThread) {
     let thread_dom = state::thread_element_id(&thread.id);
     let file_dom = state::file_element_id(&thread.file_path);
 
-    if needs_hydration {
+    if will_render_inline && needs_hydration {
         let generation = ctx.diff_generation.get_value();
         ctx.pending_thread_scroll.set_value(Some((
             generation,
@@ -1602,9 +1618,14 @@ fn jump_to_thread(ctx: AppCtx, thread: JjCommentThread) {
         return;
     }
 
+    if needs_hydration {
+        enqueue_file_diff_fetch_priority(ctx, thread.file_path);
+    }
     ctx.pending_thread_scroll.set_value(None);
     let do_scroll = move || {
-        if !keyboard::scroll_to_element_id(&thread_dom, ScrollLogicalPosition::Center) {
+        if !will_render_inline
+            || !keyboard::scroll_to_element_id(&thread_dom, ScrollLogicalPosition::Center)
+        {
             let _ = keyboard::scroll_to_element_id(&file_dom, ScrollLogicalPosition::Start);
         }
     };

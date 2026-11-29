@@ -257,7 +257,10 @@ pub fn CommentThreadCard(
     let copied = RwSignal::new(false);
 
     let thread_id = thread.id.clone();
-    let dom_id = state::thread_element_id(&thread_id);
+    // Only inline thread cards carry the scroll target ID so drawer cards never collide with them.
+    let dom_id = on_jump
+        .is_none()
+        .then(|| state::thread_element_id(&thread_id));
     let location = state::format_thread_location(&thread);
     let is_resolved = thread.resolved;
     let comments = thread.comments.clone();
@@ -562,7 +565,10 @@ pub fn CommentsDrawer(
                                 {alloc::format!("Resolved ({resolved_count})")}
                             </button>
                         </div>
-                        <label class="viewed-toggle">
+                        <label
+                            class="viewed-toggle"
+                            title="Show resolved comments written on the compared base or head commit inline"
+                        >
                             <input
                                 type="checkbox"
                                 prop:checked=move || show_resolved_inline.get()

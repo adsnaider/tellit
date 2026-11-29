@@ -45,9 +45,15 @@ use word_highlight::render_code_line;
 const COMMIT_MESSAGE_PATH: &str = "Commit Message";
 
 /// Total merged line count above which an expanded file renders progressively in chunks.
-pub const LARGE_FILE_WINDOW_THRESHOLD: usize = 500;
+pub const LARGE_FILE_WINDOW_THRESHOLD: usize = 600;
 /// Initial line budget and incremental step size when progressively rendering a large file.
-pub const CHUNK_WINDOW_STEP_LINES: usize = 150;
+pub const CHUNK_WINDOW_STEP_LINES: usize = 300;
+/// Bottom viewport margin in CSS pixels within which the window sentinel loads the next segment.
+const WINDOW_SENTINEL_MARGIN_PX: f64 = 800.0;
+/// `IntersectionObserver` root margin extending below `.diff-main` for scroll-triggered loading.
+const WINDOW_SENTINEL_ROOT_MARGIN: &str = "0px 0px 800px 0px";
+/// Approximate rendered CSS pixel height of one diff code row (`12px` mono at `1.45` line-height).
+const ESTIMATED_ROW_HEIGHT_PX: usize = 20;
 
 /// Progressive rendering budget across merged chunks of a large file diff.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,8 +64,19 @@ pub struct ChunkWindowPlan {
     pub total_lines: usize,
     /// Number of rows/lines rendered in the current window.
     pub shown_lines: usize,
-    /// Remaining unrendered rows/lines deferred behind `"Show more"` / `"Show all"`.
+    /// Remaining unrendered rows/lines deferred until scrolled into view or expanded manually.
     pub remaining_lines: usize,
+}
+
+/// One append-only render slice within a [`MergedChunk`] for progressive large-file rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ChunkWindowSegment {
+    /// Index of the owning merged chunk.
+    pub chunk_idx: usize,
+    /// Inclusive starting row index within the chunk.
+    pub row_start: usize,
+    /// Exclusive ending row index within the chunk.
+    pub row_end: usize,
 }
 
 /// Computes per-chunk render limits for `chunk_row_counts` under `visible_limit`, gating
@@ -99,6 +116,140 @@ pub fn compute_chunk_window(
         shown_lines,
         remaining_lines: total_rows.saturating_sub(shown_lines),
     }
+}
+
+/// Rounds `min_limit` up to a multiple of [`CHUNK_WINDOW_STEP_LINES`], saturating on overflow.
+///
+/// Keeping progressive limits aligned to step boundaries ensures [`compute_chunk_window_segments`]
+/// only appends new segments on subsequent steps rather than replacing a partial trailing slice.
+#[must_use]
+pub fn align_window_limit_to_step(min_limit: usize) -> usize {
+    if min_limit == 0 {
+        return 0;
+    }
+    let rem = min_limit % CHUNK_WINDOW_STEP_LINES;
+    if rem == 0 {
+        min_limit
+    } else {
+        min_limit.saturating_add(CHUNK_WINDOW_STEP_LINES - rem)
+    }
+}
+
+/// Returns the next `visible_line_limit` after advancing by one [`CHUNK_WINDOW_STEP_LINES`] batch,
+/// snapped to a step multiple (clamped to `total_rows`), or `None` once `current_limit` already
+/// reaches `total_rows`.
+#[must_use]
+pub fn next_progressive_window_limit(current_limit: usize, total_rows: usize) -> Option<usize> {
+    if current_limit >= total_rows {
+        return None;
+    }
+    let next = align_window_limit_to_step(current_limit.saturating_add(CHUNK_WINDOW_STEP_LINES));
+    Some(next.min(total_rows))
+}
+
+/// Partitions visible rows into append-only [`ChunkWindowSegment`] slices.
+///
+/// Files at or below [`LARGE_FILE_WINDOW_THRESHOLD`] emit one full segment per non-empty chunk.
+/// Large files slice the visible row range into fixed `step_lines`-sized global pages split on
+/// chunk boundaries, so stepping `visible_limit` by `step_lines` appends new segments without
+/// remounting earlier chunk wrappers.
+#[must_use]
+pub fn compute_chunk_window_segments(
+    chunk_row_counts: &[usize],
+    total_merged_lines: usize,
+    visible_limit: usize,
+    step_lines: usize,
+) -> Vec<ChunkWindowSegment> {
+    if total_merged_lines <= LARGE_FILE_WINDOW_THRESHOLD {
+        return chunk_row_counts
+            .iter()
+            .enumerate()
+            .filter_map(|(chunk_idx, &count)| {
+                (count > 0).then_some(ChunkWindowSegment {
+                    chunk_idx,
+                    row_start: 0,
+                    row_end: count,
+                })
+            })
+            .collect();
+    }
+
+    let plan = compute_chunk_window(chunk_row_counts, total_merged_lines, visible_limit);
+    let shown = plan.shown_lines;
+    if shown == 0 {
+        return Vec::new();
+    }
+
+    let step = step_lines.max(1);
+    let mut segments = Vec::new();
+    let mut chunk_idx = 0usize;
+    let mut chunk_global_start = 0usize;
+    let mut page_start = 0usize;
+
+    while page_start < shown {
+        let page_end = page_start.saturating_add(step).min(shown);
+        while chunk_idx < chunk_row_counts.len() {
+            let chunk_global_end = chunk_global_start.saturating_add(chunk_row_counts[chunk_idx]);
+            if chunk_global_end <= page_start {
+                chunk_global_start = chunk_global_end;
+                chunk_idx += 1;
+            } else {
+                break;
+            }
+        }
+
+        let mut scan_idx = chunk_idx;
+        let mut scan_start = chunk_global_start;
+        while scan_idx < chunk_row_counts.len() && scan_start < page_end {
+            let count = chunk_row_counts[scan_idx];
+            let scan_end = scan_start.saturating_add(count);
+            let ov_start = page_start.max(scan_start);
+            let ov_end = page_end.min(scan_end);
+            if ov_start < ov_end {
+                segments.push(ChunkWindowSegment {
+                    chunk_idx: scan_idx,
+                    row_start: ov_start - scan_start,
+                    row_end: ov_end - scan_start,
+                });
+            }
+            if scan_end <= page_end {
+                scan_start = scan_end;
+                scan_idx += 1;
+            } else {
+                break;
+            }
+        }
+
+        chunk_idx = scan_idx;
+        chunk_global_start = scan_start;
+        page_start = page_end;
+    }
+
+    segments
+}
+
+/// Estimates the `contain-intrinsic-size` block height for a chunk segment so newly appended
+/// offscreen `content-visibility: auto` segments reserve realistic height and push the sentinel
+/// cleanly outside the load margin instead of collapsing to a tiny placeholder.
+#[must_use]
+fn estimated_segment_intrinsic_height_px(row_count: usize) -> usize {
+    row_count.saturating_mul(ESTIMATED_ROW_HEIGHT_PX).max(40)
+}
+
+/// Returns `true` when the sentinel band `[sentinel_top, sentinel_bottom]` intersects
+/// `.diff-main`'s vertical band extended downward by `bottom_margin_px`.
+#[must_use]
+fn sentinel_within_load_margin(
+    sentinel_top: f64,
+    sentinel_bottom: f64,
+    main_top: f64,
+    main_bottom: f64,
+    bottom_margin_px: f64,
+) -> bool {
+    sentinel_bottom > sentinel_top
+        && main_bottom > main_top
+        && sentinel_bottom >= main_top
+        && sentinel_top <= main_bottom + bottom_margin_px
 }
 
 /// Event emitted when the user submits a new inline or file-level review comment.
@@ -463,6 +614,11 @@ impl ScrollRestoreState {
         }
     }
 
+    fn is_active(self) -> bool {
+        self.raf_id.try_get_value().flatten().is_some()
+            || self.chunks_cv_overridden.try_get_value().unwrap_or(false)
+    }
+
     fn cancel(self) {
         let mut prev_id = None;
         let _ = self.raf_id.try_update_value(|slot| {
@@ -600,8 +756,11 @@ fn required_window_limit_for_side_line(
                     };
                     if matches {
                         let needed = rows_before.saturating_add(idx + 1);
-                        return (needed > current_limit)
-                            .then(|| needed.saturating_add(CHUNK_WINDOW_STEP_LINES));
+                        return (needed > current_limit).then(|| {
+                            align_window_limit_to_step(
+                                needed.saturating_add(CHUNK_WINDOW_STEP_LINES),
+                            )
+                        });
                     }
                 }
                 rows_before = rows_before.saturating_add(mc.lines.len());
@@ -625,8 +784,11 @@ fn required_window_limit_for_side_line(
                     };
                     if matches {
                         let needed = rows_before.saturating_add(idx + 1);
-                        return (needed > current_limit)
-                            .then(|| needed.saturating_add(CHUNK_WINDOW_STEP_LINES));
+                        return (needed > current_limit).then(|| {
+                            align_window_limit_to_step(
+                                needed.saturating_add(CHUNK_WINDOW_STEP_LINES),
+                            )
+                        });
                     }
                 }
                 rows_before = rows_before.saturating_add(rows.len());
@@ -673,8 +835,8 @@ fn next_window_limit_after_gap_expand(
     if next_total_merged <= LARGE_FILE_WINDOW_THRESHOLD {
         return None;
     }
-    let min_limit = prev_shown_rows.saturating_add(revealed_count);
-    (min_limit > current_limit).then_some(min_limit)
+    let aligned_limit = align_window_limit_to_step(prev_shown_rows.saturating_add(revealed_count));
+    (aligned_limit > current_limit).then_some(aligned_limit)
 }
 
 fn compute_expand_file_button_state(
@@ -1750,15 +1912,10 @@ pub fn TextDiffCard(
 
                                         let total_merged_lines: usize =
                                             merged_chunks.iter().map(|mc| mc.lines.len()).sum();
-                                        let limit = if total_merged_lines > LARGE_FILE_WINDOW_THRESHOLD {
-                                            visible_line_limit.get()
-                                        } else {
-                                            usize::MAX
-                                        };
                                         // In split mode, pair full Delete/Add runs before slicing
                                         // to the window budget so side-by-side alignment stays
-                                        // intact when the user reveals additional rows.
-                                        let split_chunks: Vec<Vec<SideBySideRow>> =
+                                        // intact when additional rows load.
+                                        let split_chunks: Arc<Vec<Vec<SideBySideRow>>> = Arc::new(
                                             if mode == DiffViewMode::Split {
                                                 merged_chunks
                                                     .iter()
@@ -1766,8 +1923,9 @@ pub fn TextDiffCard(
                                                     .collect()
                                             } else {
                                                 Vec::new()
-                                            };
-                                        let chunk_counts: Vec<usize> =
+                                            },
+                                        );
+                                        let chunk_counts: Arc<Vec<usize>> = Arc::new(
                                             if mode == DiffViewMode::Split {
                                                 split_chunks.iter().map(Vec::len).collect()
                                             } else {
@@ -1775,43 +1933,77 @@ pub fn TextDiffCard(
                                                     .iter()
                                                     .map(|mc| mc.lines.len())
                                                     .collect()
-                                            };
-                                        let window_plan = compute_chunk_window(
-                                            &chunk_counts,
-                                            total_merged_lines,
-                                            limit,
+                                            },
                                         );
+                                        let counts_for_plan = Arc::clone(&chunk_counts);
+                                        let window_plan_memo = Memo::new(move |_| {
+                                            let limit = if total_merged_lines
+                                                > LARGE_FILE_WINDOW_THRESHOLD
+                                            {
+                                                visible_line_limit.get()
+                                            } else {
+                                                usize::MAX
+                                            };
+                                            compute_chunk_window(
+                                                &counts_for_plan,
+                                                total_merged_lines,
+                                                limit,
+                                            )
+                                        });
+                                        let counts_for_segments = Arc::clone(&chunk_counts);
+                                        let segments_memo = Memo::new(move |_| {
+                                            let limit = if total_merged_lines
+                                                > LARGE_FILE_WINDOW_THRESHOLD
+                                            {
+                                                visible_line_limit.get()
+                                            } else {
+                                                usize::MAX
+                                            };
+                                            compute_chunk_window_segments(
+                                                &counts_for_segments,
+                                                total_merged_lines,
+                                                limit,
+                                                CHUNK_WINDOW_STEP_LINES,
+                                            )
+                                        });
+                                        let has_remaining_memo = Memo::new(move |_| {
+                                            window_plan_memo.with(|p| p.remaining_lines > 0)
+                                        });
 
-                                        // Compute rendered `(side, line)` keys once per diff/window render
-                                        // so `unplaced_threads` updates reactively without tearing down the
-                                        // `.diff-chunk-wrapper` tables below it.
-                                        let placed_keys = Arc::new(collect_rendered_code_keys(
-                                            &merged_chunks,
-                                            &split_chunks,
-                                            &window_plan.chunk_limits,
-                                            mode,
-                                        ));
+                                        // Recompute unplaced threads reactively as progressive
+                                        // segments mount without remounting existing chunks.
+                                        let merged_for_unplaced = Arc::clone(&merged_chunks);
+                                        let split_for_unplaced = Arc::clone(&split_chunks);
                                         let unplaced_threads = Memo::new(move |_| {
-                                            visible_threads.with(|active_threads| {
-                                                active_threads
-                                                    .iter()
-                                                    .filter(|t| {
-                                                        t.line_range.is_none_or(|lr| {
-                                                            !placed_keys.contains(&(t.side, lr.end))
-                                                        })
+                                            let active_threads = visible_threads.get();
+                                            if active_threads.is_empty() {
+                                                return Vec::new();
+                                            }
+                                            if !active_threads.iter().any(|t| t.line_range.is_some()) {
+                                                return active_threads;
+                                            }
+                                            let placed_keys = window_plan_memo.with(|plan| {
+                                                collect_rendered_code_keys(
+                                                    &merged_for_unplaced,
+                                                    &split_for_unplaced,
+                                                    &plan.chunk_limits,
+                                                    mode,
+                                                )
+                                            });
+                                            active_threads
+                                                .into_iter()
+                                                .filter(|t| {
+                                                    t.line_range.is_none_or(|lr| {
+                                                        !placed_keys.contains(&(t.side, lr.end))
                                                     })
-                                                    .cloned()
-                                                    .collect::<Vec<_>>()
-                                            })
+                                                })
+                                                .collect::<Vec<_>>()
                                         });
 
                                         let chunk_count = merged_chunks.len();
                                         let path_clone = file_snapshot.path.clone();
                                         let use_old_gap_bounds =
                                             file_snapshot.status == FileStatus::Deleted;
-                                        let remaining_lines = window_plan.remaining_lines;
-                                        let shown_lines = window_plan.shown_lines;
-                                        let total_lines = window_plan.total_lines;
                                         let emit_gap_expand = move |f: Arc<DiffFile>, req: expanded::GapSliceRequest| {
                                             let revealed = usize::try_from(
                                                 req.slice
@@ -1819,6 +2011,9 @@ pub fn TextDiffCard(
                                                     .saturating_sub(req.slice.start_offset),
                                             )
                                             .unwrap_or(0);
+                                            let shown_lines = window_plan_memo
+                                                .try_with_untracked(|p| p.shown_lines)
+                                                .unwrap_or(0);
                                             if let Some(next_limit) = next_window_limit_after_gap_expand(
                                                 total_merged_lines,
                                                 shown_lines,
@@ -1887,160 +2082,156 @@ pub fn TextDiffCard(
                                                         </div>
                                                     }.into_any()
                                                 } else {
-                                                    merged_chunks
-                                                        .iter()
-                                                        .enumerate()
-                                                        .filter_map(|(merged_idx, mc)| {
-                                                            let chunk_limit = window_plan
-                                                                .chunk_limits
-                                                                .get(merged_idx)
-                                                                .copied()
-                                                                .unwrap_or(0);
-                                                            if chunk_limit == 0 {
-                                                                return None;
+                                                    let merged_for_for = Arc::clone(&merged_chunks);
+                                                    let split_for_for = Arc::clone(&split_chunks);
+                                                    let counts_for_for = Arc::clone(&chunk_counts);
+                                                    let file_for_for = Arc::clone(&file_snapshot);
+                                                    let path_for_for = path_clone.clone();
+                                                    let submit_path_for_for = path_for_line_submit.clone();
+
+                                                    view! {
+                                                        <For
+                                                            each=move || segments_memo.get()
+                                                            key=|seg| (seg.chunk_idx, seg.row_start, seg.row_end)
+                                                            children=move |seg| {
+                                                                let merged_idx = seg.chunk_idx;
+                                                                let mc = &merged_for_for[merged_idx];
+                                                                let chunk_total_rows = counts_for_for[merged_idx];
+                                                                let is_chunk_head = seg.row_start == 0;
+                                                                let is_first = merged_idx == 0 && is_chunk_head;
+                                                                let is_last = merged_idx + 1 == chunk_count
+                                                                    && seg.row_end == chunk_total_rows;
+                                                                let wrapper_class = if is_chunk_head {
+                                                                    "diff-chunk-wrapper"
+                                                                } else {
+                                                                    "diff-chunk-wrapper diff-chunk-wrapper--continuation"
+                                                                };
+                                                                let intrinsic_size = alloc::format!(
+                                                                    "auto {}px",
+                                                                    estimated_segment_intrinsic_height_px(
+                                                                        seg.row_end.saturating_sub(seg.row_start),
+                                                                    )
+                                                                );
+                                                                let hidden_before = mc.hidden_lines_before;
+                                                                let hidden_after = mc.hidden_lines_after.unwrap_or(0);
+                                                                let before_gap = mc.before_gap;
+                                                                let after_gap = mc.after_gap;
+                                                                let file_top = Arc::clone(&file_for_for);
+                                                                let file_mid = Arc::clone(&file_for_for);
+                                                                let file_bot = Arc::clone(&file_for_for);
+
+                                                                view! {
+                                                                    <div
+                                                                        class=wrapper_class
+                                                                        style:contain-intrinsic-size=intrinsic_size
+                                                                    >
+                                                                        {(is_first && hidden_before > 0)
+                                                                            .then_some(before_gap)
+                                                                            .flatten()
+                                                                            .map(|gap| view! {
+                                                                            <ExpandBar
+                                                                                position=ExpandBarPosition::Top
+                                                                                hidden_lines=hidden_before
+                                                                                gap_bounds=gap.line_bounds(use_old_gap_bounds)
+                                                                                is_loading=expand_loading
+                                                                                on_expand_up=Callback::new(|_| {})
+                                                                                on_expand_down=Callback::new({
+                                                                                    let f = Arc::clone(&file_top);
+                                                                                    move |bar_el| emit_partial_gap_expand(Arc::clone(&f), gap, ExpandEdge::FromEnd, bar_el)
+                                                                                })
+                                                                                on_expand_all=Callback::new({
+                                                                                    let f = Arc::clone(&file_top);
+                                                                                    move |()| emit_full_gap_expand(Arc::clone(&f), gap)
+                                                                                })
+                                                                            />
+                                                                        })}
+
+                                                                        {(is_chunk_head && !is_first && hidden_before > 0)
+                                                                            .then_some(before_gap)
+                                                                            .flatten()
+                                                                            .map(|gap| view! {
+                                                                            <ExpandBar
+                                                                                position=ExpandBarPosition::Middle
+                                                                                hidden_lines=hidden_before
+                                                                                gap_bounds=gap.line_bounds(use_old_gap_bounds)
+                                                                                is_loading=expand_loading
+                                                                                on_expand_up=Callback::new({
+                                                                                    let f = Arc::clone(&file_mid);
+                                                                                    move |bar_el| emit_partial_gap_expand(Arc::clone(&f), gap, ExpandEdge::FromStart, bar_el)
+                                                                                })
+                                                                                on_expand_down=Callback::new({
+                                                                                    let f = Arc::clone(&file_mid);
+                                                                                    move |bar_el| emit_partial_gap_expand(Arc::clone(&f), gap, ExpandEdge::FromEnd, bar_el)
+                                                                                })
+                                                                                on_expand_all=Callback::new({
+                                                                                    let f = Arc::clone(&file_mid);
+                                                                                    move |()| emit_full_gap_expand(Arc::clone(&f), gap)
+                                                                                })
+                                                                            />
+                                                                        })}
+
+                                                                        {is_chunk_head.then(|| view! {
+                                                                            <div class="diff-chunk-header">{mc.header.clone()}</div>
+                                                                        })}
+
+                                                                        {if mode == DiffViewMode::Split {
+                                                                            let all_rows = &split_for_for[merged_idx];
+                                                                            let start = seg.row_start.min(all_rows.len());
+                                                                            let end = seg.row_end.min(all_rows.len());
+                                                                            render_split_chunk(
+                                                                                mc,
+                                                                                &all_rows[start..end],
+                                                                                &path_for_for,
+                                                                                &submit_path_for_for,
+                                                                                chunk_ctx,
+                                                                            ).into_any()
+                                                                        } else {
+                                                                            render_unified_chunk(
+                                                                                mc,
+                                                                                seg.row_start..seg.row_end,
+                                                                                &path_for_for,
+                                                                                &submit_path_for_for,
+                                                                                chunk_ctx,
+                                                                            ).into_any()
+                                                                        }}
+
+                                                                        {(is_last && hidden_after > 0)
+                                                                            .then_some(after_gap)
+                                                                            .flatten()
+                                                                            .map(|gap| view! {
+                                                                            <ExpandBar
+                                                                                position=ExpandBarPosition::Bottom
+                                                                                hidden_lines=hidden_after
+                                                                                gap_bounds=gap.line_bounds(use_old_gap_bounds)
+                                                                                is_loading=expand_loading
+                                                                                on_expand_up=Callback::new({
+                                                                                    let f = Arc::clone(&file_bot);
+                                                                                    move |bar_el| emit_partial_gap_expand(Arc::clone(&f), gap, ExpandEdge::FromStart, bar_el)
+                                                                                })
+                                                                                on_expand_down=Callback::new(|_| {})
+                                                                                on_expand_all=Callback::new({
+                                                                                    let f = Arc::clone(&file_bot);
+                                                                                    move |()| emit_full_gap_expand(Arc::clone(&f), gap)
+                                                                                })
+                                                                            />
+                                                                        })}
+                                                                    </div>
+                                                                }
                                                             }
-                                                            let is_first = merged_idx == 0;
-                                                            let is_last = merged_idx + 1 == chunk_count
-                                                                && remaining_lines == 0;
-                                                            let hidden_before = mc.hidden_lines_before;
-                                                            let hidden_after = mc.hidden_lines_after.unwrap_or(0);
-                                                            let before_gap = mc.before_gap;
-                                                            let after_gap = mc.after_gap;
-                                                            let file_top = Arc::clone(&file_snapshot);
-                                                            let file_mid = Arc::clone(&file_snapshot);
-                                                            let file_bot = Arc::clone(&file_snapshot);
-
-                                                            Some(view! {
-                                                                <div class="diff-chunk-wrapper">
-                                                                    {(is_first && hidden_before > 0)
-                                                                        .then_some(before_gap)
-                                                                        .flatten()
-                                                                        .map(|gap| view! {
-                                                                        <ExpandBar
-                                                                            position=ExpandBarPosition::Top
-                                                                            hidden_lines=hidden_before
-                                                                            gap_bounds=gap.line_bounds(use_old_gap_bounds)
-                                                                            is_loading=expand_loading
-                                                                            on_expand_up=Callback::new(|_| {})
-                                                                            on_expand_down=Callback::new({
-                                                                                let f = Arc::clone(&file_top);
-                                                                                move |bar_el| emit_partial_gap_expand(Arc::clone(&f), gap, ExpandEdge::FromEnd, bar_el)
-                                                                            })
-                                                                            on_expand_all=Callback::new({
-                                                                                let f = Arc::clone(&file_top);
-                                                                                move |()| emit_full_gap_expand(Arc::clone(&f), gap)
-                                                                            })
-                                                                        />
-                                                                    })}
-
-                                                                    {(!is_first && hidden_before > 0)
-                                                                        .then_some(before_gap)
-                                                                        .flatten()
-                                                                        .map(|gap| view! {
-                                                                        <ExpandBar
-                                                                            position=ExpandBarPosition::Middle
-                                                                            hidden_lines=hidden_before
-                                                                            gap_bounds=gap.line_bounds(use_old_gap_bounds)
-                                                                            is_loading=expand_loading
-                                                                            on_expand_up=Callback::new({
-                                                                                let f = Arc::clone(&file_mid);
-                                                                                move |bar_el| emit_partial_gap_expand(Arc::clone(&f), gap, ExpandEdge::FromStart, bar_el)
-                                                                            })
-                                                                            on_expand_down=Callback::new({
-                                                                                let f = Arc::clone(&file_mid);
-                                                                                move |bar_el| emit_partial_gap_expand(Arc::clone(&f), gap, ExpandEdge::FromEnd, bar_el)
-                                                                            })
-                                                                            on_expand_all=Callback::new({
-                                                                                let f = Arc::clone(&file_mid);
-                                                                                move |()| emit_full_gap_expand(Arc::clone(&f), gap)
-                                                                            })
-                                                                        />
-                                                                    })}
-
-                                                                    <div class="diff-chunk-header">{mc.header.clone()}</div>
-
-                                                                    {if mode == DiffViewMode::Split {
-                                                                        let visible_rows = &split_chunks[merged_idx]
-                                                                            [..chunk_limit.min(
-                                                                                split_chunks[merged_idx].len(),
-                                                                            )];
-                                                                        render_split_chunk(
-                                                                            mc,
-                                                                            visible_rows,
-                                                                            &path_clone,
-                                                                            &path_for_line_submit,
-                                                                            chunk_ctx,
-                                                                        ).into_any()
-                                                                    } else {
-                                                                        render_unified_chunk(
-                                                                            mc,
-                                                                            chunk_limit,
-                                                                            &path_clone,
-                                                                            &path_for_line_submit,
-                                                                            chunk_ctx,
-                                                                        ).into_any()
-                                                                    }}
-
-                                                                    {(is_last && hidden_after > 0)
-                                                                        .then_some(after_gap)
-                                                                        .flatten()
-                                                                        .map(|gap| view! {
-                                                                        <ExpandBar
-                                                                            position=ExpandBarPosition::Bottom
-                                                                            hidden_lines=hidden_after
-                                                                            gap_bounds=gap.line_bounds(use_old_gap_bounds)
-                                                                            is_loading=expand_loading
-                                                                            on_expand_up=Callback::new({
-                                                                                let f = Arc::clone(&file_bot);
-                                                                                move |bar_el| emit_partial_gap_expand(Arc::clone(&f), gap, ExpandEdge::FromStart, bar_el)
-                                                                            })
-                                                                            on_expand_down=Callback::new(|_| {})
-                                                                            on_expand_all=Callback::new({
-                                                                                let f = Arc::clone(&file_bot);
-                                                                                move |()| emit_full_gap_expand(Arc::clone(&f), gap)
-                                                                            })
-                                                                        />
-                                                                    })}
-                                                                </div>
-                                                            })
-                                                        })
-                                                        .collect_view()
-                                                        .into_any()
+                                                        />
+                                                    }.into_any()
                                                 }}
 
-                                                {(remaining_lines > 0).then(|| {
-                                                    let next_step = remaining_lines.min(CHUNK_WINDOW_STEP_LINES);
-                                                    view! {
-                                                        <div class="diff-window-bar">
-                                                            <span class="diff-window-bar__label">
-                                                                {alloc::format!("Showing {shown_lines} of {total_lines} lines")}
-                                                            </span>
-                                                            <div class="diff-window-bar__actions">
-                                                                <button
-                                                                    type="button"
-                                                                    class="btn btn--ghost btn--xs"
-                                                                    on:click=move |_| {
-                                                                        visible_line_limit.update(|n| {
-                                                                            *n = n.saturating_add(CHUNK_WINDOW_STEP_LINES);
-                                                                        });
-                                                                        on_window_expanded.run(());
-                                                                    }
-                                                                >
-                                                                    {alloc::format!("Show next {next_step} lines")}
-                                                                </button>
-                                                                <button
-                                                                    type="button"
-                                                                    class="btn btn--ghost btn--xs"
-                                                                    on:click=move |_| {
-                                                                        visible_line_limit.set(usize::MAX);
-                                                                        on_window_expanded.run(());
-                                                                    }
-                                                                >
-                                                                    {alloc::format!("Show all ({remaining_lines} remaining)")}
-                                                                </button>
-                                                            </div>
-                                                        </div>
-                                                    }
+                                                {move || has_remaining_memo.get().then(|| view! {
+                                                    <WindowSentinelBar
+                                                        card_ref=card_ref
+                                                        window_plan=window_plan_memo
+                                                        visible_line_limit=visible_line_limit
+                                                        pending_md_scroll=pending_md_scroll
+                                                        pending_expand_scroll=pending_expand_scroll
+                                                        scroll_restore=scroll_restore
+                                                        on_window_expanded=on_window_expanded
+                                                    />
                                                 })}
                                             </>
                                         }.into_any()
@@ -2270,6 +2461,335 @@ fn ExpandBar(
     }
 }
 
+/// Owned `IntersectionObserver` handle for a progressive window sentinel that disconnects on drop.
+struct SentinelObserverHandle {
+    observer: web_sys::IntersectionObserver,
+    _callback: Closure<dyn FnMut(js_sys::Array)>,
+}
+
+impl Drop for SentinelObserverHandle {
+    fn drop(&mut self) {
+        self.observer.disconnect();
+    }
+}
+
+/// Decision for a queued progressive sentinel step when scroll restoration may be active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SentinelStepDecision {
+    /// Proceed with measuring the sentinel and advancing the window.
+    Proceed,
+    /// Wait for pending Markdown or `ExpandBar` scroll anchors to clear before re-arming.
+    DeferUntilPendingClears,
+    /// Defer by one animation frame while `ScrollRestoreState`'s 2-frame rAF chain is running.
+    DeferNextFrame,
+}
+
+/// Decides whether a queued sentinel rAF should proceed or defer to an active scroll restore.
+#[must_use]
+fn decide_sentinel_step(
+    has_pending_scroll_anchor: bool,
+    scroll_restore_active: bool,
+) -> SentinelStepDecision {
+    if has_pending_scroll_anchor {
+        SentinelStepDecision::DeferUntilPendingClears
+    } else if scroll_restore_active {
+        SentinelStepDecision::DeferNextFrame
+    } else {
+        SentinelStepDecision::Proceed
+    }
+}
+
+/// Schedules at most one progressive window increment per animation frame while the sentinel
+/// intersects `.diff-main`'s extended bottom load margin.
+#[derive(Clone, Copy)]
+struct WindowSentinelController {
+    card_ref: NodeRef<leptos::html::Article>,
+    sentinel_ref: NodeRef<leptos::html::Div>,
+    window_plan: Memo<ChunkWindowPlan>,
+    visible_line_limit: RwSignal<usize>,
+    pending_md_scroll: RwSignal<Option<TabScrollAnchor>>,
+    pending_expand_scroll: RwSignal<Option<ExpandBarScrollAnchor>>,
+    scroll_restore: ScrollRestoreState,
+    on_window_expanded: Callback<()>,
+    raf_id: StoredValue<Option<i32>, LocalStorage>,
+    raf_cb: StoredValue<Option<Closure<dyn FnMut()>>, LocalStorage>,
+    deferred_wakeup: StoredValue<bool, LocalStorage>,
+}
+
+impl WindowSentinelController {
+    fn cancel(self) {
+        let mut prev_id = None;
+        let _ = self.raf_id.try_update_value(|slot| {
+            prev_id = slot.take();
+        });
+        if let Some(id) = prev_id
+            && let Some(window) = web_sys::window()
+        {
+            let _ = window.cancel_animation_frame(id);
+        }
+        let _ = self.raf_cb.try_set_value(None);
+        let _ = self.deferred_wakeup.try_set_value(false);
+    }
+
+    fn take_deferred_wakeup(self) -> bool {
+        let mut was_deferred = false;
+        let _ = self.deferred_wakeup.try_update_value(|flag| {
+            was_deferred = core::mem::replace(flag, false);
+        });
+        was_deferred
+    }
+
+    fn is_sentinel_within_margin(self) -> bool {
+        let Some(sentinel_div) = self.sentinel_ref.try_get_untracked().flatten() else {
+            return false;
+        };
+        let sentinel_el: &web_sys::Element = sentinel_div.as_ref();
+        if !sentinel_el.is_connected() {
+            return false;
+        }
+        let sentinel_rect = sentinel_el.get_bounding_client_rect();
+        let (main_top, main_bottom) =
+            match self
+                .card_ref
+                .try_get_untracked()
+                .flatten()
+                .and_then(|article| {
+                    let el: &web_sys::Element = article.as_ref();
+                    el.closest(".diff-main").ok().flatten()
+                }) {
+                Some(main_el) => {
+                    let rect = main_el.get_bounding_client_rect();
+                    (rect.top(), rect.bottom())
+                }
+                None => {
+                    let Some(height) = web_sys::window()
+                        .and_then(|w| w.inner_height().ok())
+                        .and_then(|v| v.as_f64())
+                    else {
+                        return false;
+                    };
+                    (0.0, height)
+                }
+            };
+        sentinel_within_load_margin(
+            sentinel_rect.top(),
+            sentinel_rect.bottom(),
+            main_top,
+            main_bottom,
+            WINDOW_SENTINEL_MARGIN_PX,
+        )
+    }
+
+    fn schedule_step(self) {
+        // Bail if this sentinel has been disposed or already has a frame queued.
+        let Some(existing_raf) = self.raf_id.try_get_value() else {
+            return;
+        };
+        if existing_raf.is_some() {
+            return;
+        }
+        let Some(window) = web_sys::window() else {
+            return;
+        };
+        let cb = Closure::<dyn FnMut()>::new(move || {
+            let _ = self.raf_id.try_set_value(None);
+            let _current_cb = self.raf_cb.try_update_value(Option::take);
+
+            let has_pending = self
+                .pending_md_scroll
+                .try_get_untracked()
+                .flatten()
+                .is_some()
+                || self
+                    .pending_expand_scroll
+                    .try_get_untracked()
+                    .flatten()
+                    .is_some();
+            match decide_sentinel_step(has_pending, self.scroll_restore.is_active()) {
+                SentinelStepDecision::DeferUntilPendingClears => {
+                    let _ = self.deferred_wakeup.try_set_value(true);
+                    return;
+                }
+                SentinelStepDecision::DeferNextFrame => {
+                    self.schedule_step();
+                    return;
+                }
+                SentinelStepDecision::Proceed => {
+                    let _ = self.deferred_wakeup.try_set_value(false);
+                }
+            }
+            if !self.is_sentinel_within_margin() {
+                return;
+            }
+            let Some((total_lines, remaining_lines)) = self
+                .window_plan
+                .try_with_untracked(|p| (p.total_lines, p.remaining_lines))
+            else {
+                return;
+            };
+            if remaining_lines == 0 {
+                return;
+            }
+            let Some(current_limit) = self.visible_line_limit.try_get_untracked() else {
+                return;
+            };
+            let Some(next_limit) = next_progressive_window_limit(current_limit, total_lines) else {
+                return;
+            };
+
+            let _ = self.visible_line_limit.try_set(next_limit);
+            self.on_window_expanded.run(());
+
+            // Schedule one next-frame recheck in case the sentinel still sits inside the load
+            // margin after the new segment mounts (for example on tall viewports or fast scrubs).
+            if next_limit < total_lines {
+                self.schedule_step();
+            }
+        });
+        if let Ok(id) = window.request_animation_frame(cb.as_ref().unchecked_ref()) {
+            // `try_set_value` returns `Some(value)` when the arena slot is already disposed.
+            if self.raf_id.try_set_value(Some(id)).is_some() {
+                let _ = window.cancel_animation_frame(id);
+                return;
+            }
+            let _ = self.raf_cb.try_set_value(Some(cb));
+        }
+    }
+}
+
+/// Footer bar and `IntersectionObserver` sentinel for scroll-triggered progressive loading.
+#[component]
+fn WindowSentinelBar(
+    card_ref: NodeRef<leptos::html::Article>,
+    window_plan: Memo<ChunkWindowPlan>,
+    visible_line_limit: RwSignal<usize>,
+    pending_md_scroll: RwSignal<Option<TabScrollAnchor>>,
+    pending_expand_scroll: RwSignal<Option<ExpandBarScrollAnchor>>,
+    scroll_restore: ScrollRestoreState,
+    on_window_expanded: Callback<()>,
+) -> impl IntoView {
+    let sentinel_ref = NodeRef::<leptos::html::Div>::new();
+    let observer_handle = StoredValue::new_local(Option::<SentinelObserverHandle>::None);
+    let controller = WindowSentinelController {
+        card_ref,
+        sentinel_ref,
+        window_plan,
+        visible_line_limit,
+        pending_md_scroll,
+        pending_expand_scroll,
+        scroll_restore,
+        on_window_expanded,
+        raf_id: StoredValue::new_local(None),
+        raf_cb: StoredValue::new_local(None),
+        deferred_wakeup: StoredValue::new_local(false),
+    };
+
+    // Re-arm an edge-triggered observer wakeup that arrived while a scroll anchor was pending.
+    Effect::new(move |_| {
+        let pending =
+            pending_md_scroll.with(Option::is_some) || pending_expand_scroll.with(Option::is_some);
+        if !pending && controller.take_deferred_wakeup() {
+            controller.schedule_step();
+        }
+    });
+
+    Effect::new(move |_| {
+        let Some(sentinel_div) = sentinel_ref.get() else {
+            return;
+        };
+        if observer_handle.with_value(Option::is_some) {
+            return;
+        }
+        let sentinel_el: web_sys::Element = sentinel_div.into();
+        let root_el = card_ref.get_untracked().and_then(|article| {
+            let el: &web_sys::Element = article.as_ref();
+            el.closest(".diff-main").ok().flatten()
+        });
+
+        let cb = Closure::<dyn FnMut(js_sys::Array)>::new(move |entries: js_sys::Array| {
+            let intersecting = entries.iter().any(|entry_val| {
+                entry_val
+                    .dyn_into::<web_sys::IntersectionObserverEntry>()
+                    .is_ok_and(|entry| entry.is_intersecting())
+            });
+            if intersecting {
+                controller.schedule_step();
+            }
+        });
+
+        let init = web_sys::IntersectionObserverInit::new();
+        init.set_root(root_el.as_ref());
+        init.set_root_margin(WINDOW_SENTINEL_ROOT_MARGIN);
+
+        if let Ok(observer) =
+            web_sys::IntersectionObserver::new_with_options(cb.as_ref().unchecked_ref(), &init)
+        {
+            observer.observe(&sentinel_el);
+            observer_handle.set_value(Some(SentinelObserverHandle {
+                observer,
+                _callback: cb,
+            }));
+        }
+    });
+
+    on_cleanup(move || {
+        controller.cancel();
+        let _ = observer_handle.try_set_value(None);
+    });
+
+    view! {
+        <div
+            node_ref=sentinel_ref
+            class="diff-window-bar"
+            data-window-shown=move || window_plan.with(|p| p.shown_lines.to_string())
+            data-window-total=move || window_plan.with(|p| p.total_lines.to_string())
+        >
+            <span class="diff-window-bar__label">
+                {move || {
+                    window_plan.with(|p| {
+                        alloc::format!("Showing {} of {} lines", p.shown_lines, p.total_lines)
+                    })
+                }}
+            </span>
+            <div class="diff-window-bar__actions">
+                <button
+                    type="button"
+                    class="btn btn--ghost btn--xs"
+                    on:click=move |_| {
+                        controller.cancel();
+                        let total = window_plan.with_untracked(|p| p.total_lines);
+                        let current = visible_line_limit.get_untracked();
+                        if let Some(next_limit) = next_progressive_window_limit(current, total) {
+                            visible_line_limit.set(next_limit);
+                            on_window_expanded.run(());
+                        }
+                    }
+                >
+                    {move || {
+                        let next_step = window_plan
+                            .with(|p| p.remaining_lines.min(CHUNK_WINDOW_STEP_LINES));
+                        alloc::format!("Show next {next_step} lines")
+                    }}
+                </button>
+                <button
+                    type="button"
+                    class="btn btn--ghost btn--xs"
+                    on:click=move |_| {
+                        controller.cancel();
+                        visible_line_limit.set(usize::MAX);
+                        on_window_expanded.run(());
+                    }
+                >
+                    {move || {
+                        let remaining = window_plan.with(|p| p.remaining_lines);
+                        alloc::format!("Show all ({remaining} remaining)")
+                    }}
+                </button>
+            </div>
+        </div>
+    }
+}
+
 fn side_attr(side: CommentSide) -> &'static str {
     match side {
         CommentSide::Old => "old",
@@ -2316,12 +2836,13 @@ fn render_line_actions(
 
 fn render_unified_chunk(
     mc: &MergedChunk,
-    line_limit: usize,
+    row_range: core::ops::Range<usize>,
     file_path: &str,
     submit_file_path: &str,
     ctx: ChunkRenderCtx,
 ) -> impl IntoView {
-    let limit = mc.lines.len().min(line_limit);
+    let start = row_range.start.min(mc.lines.len());
+    let end = row_range.end.min(mc.lines.len());
     view! {
         <table class="diff-table diff-table--unified">
             <colgroup>
@@ -2330,7 +2851,7 @@ fn render_unified_chunk(
                 <col class="col-code" />
             </colgroup>
             <tbody>
-                {(0..limit).filter_map(|idx| {
+                {(start..end).filter_map(|idx| {
                     let line = mc.line(idx)?;
                     let is_expanded = mc.is_line_expanded(idx);
                     let row_class_base = unified_row_class(line.kind, is_expanded);
@@ -3156,92 +3677,335 @@ mod tests {
         assert!(split_all.contains(&(CommentSide::New, 11)));
     }
 
+    /// Verifies that `compute_chunk_window` renders small files in full and slices large files progressively.
     #[test]
     fn chunk_window_renders_small_files_in_full_and_slices_large_files_progressively() {
-        // Under the 500-line threshold, every chunk renders in full regardless of visible_limit.
-        let small = compute_chunk_window(&[120, 200, 180], 500, CHUNK_WINDOW_STEP_LINES);
-        assert_eq!(small.total_lines, 500);
-        assert_eq!(small.shown_lines, 500);
+        // At or below the 600-line threshold, every chunk renders in full regardless of visible_limit.
+        let small = compute_chunk_window(&[150, 250, 200], 600, CHUNK_WINDOW_STEP_LINES);
+        assert_eq!(small.total_lines, 600);
+        assert_eq!(small.shown_lines, 600);
         assert_eq!(small.remaining_lines, 0);
-        assert_eq!(small.chunk_limits, alloc::vec![120, 200, 180]);
+        assert_eq!(small.chunk_limits, alloc::vec![150, 250, 200]);
 
-        // Over 500 lines, slices chunks sequentially up to visible_limit.
-        let step1 = compute_chunk_window(&[100, 400, 300], 800, CHUNK_WINDOW_STEP_LINES);
-        assert_eq!(step1.total_lines, 800);
-        assert_eq!(step1.shown_lines, 150);
-        assert_eq!(step1.remaining_lines, 650);
-        assert_eq!(step1.chunk_limits, alloc::vec![100, 50, 0]);
+        // Over 600 lines, slices chunks sequentially up to visible_limit.
+        let step1 = compute_chunk_window(&[100, 400, 500], 1_000, CHUNK_WINDOW_STEP_LINES);
+        assert_eq!(step1.total_lines, 1_000);
+        assert_eq!(step1.shown_lines, 300);
+        assert_eq!(step1.remaining_lines, 700);
+        assert_eq!(step1.chunk_limits, alloc::vec![100, 200, 0]);
 
         // Expanding the budget reveals more lines and eventually all chunks.
-        let step2 = compute_chunk_window(&[100, 400, 300], 800, CHUNK_WINDOW_STEP_LINES * 4);
+        let step2 = compute_chunk_window(&[100, 400, 500], 1_000, CHUNK_WINDOW_STEP_LINES * 2);
         assert_eq!(step2.shown_lines, 600);
-        assert_eq!(step2.remaining_lines, 200);
+        assert_eq!(step2.remaining_lines, 400);
         assert_eq!(step2.chunk_limits, alloc::vec![100, 400, 100]);
 
-        let all = compute_chunk_window(&[100, 400, 300], 800, usize::MAX);
-        assert_eq!(all.shown_lines, 800);
+        let all = compute_chunk_window(&[100, 400, 500], 1_000, usize::MAX);
+        assert_eq!(all.shown_lines, 1_000);
         assert_eq!(all.remaining_lines, 0);
-        assert_eq!(all.chunk_limits, alloc::vec![100, 400, 300]);
+        assert_eq!(all.chunk_limits, alloc::vec![100, 400, 500]);
 
-        // Split mode: 300 paired rows from 600 merged lines (300 Delete + 300 Add) still windows
-        // because progressive gating uses total_merged_lines (> 500), not paired row count.
-        let split_window = compute_chunk_window(&[300], 600, CHUNK_WINDOW_STEP_LINES);
-        assert_eq!(split_window.total_lines, 300);
-        assert_eq!(split_window.shown_lines, 150);
-        assert_eq!(split_window.remaining_lines, 150);
-        assert_eq!(split_window.chunk_limits, alloc::vec![150]);
+        // Split mode: 400 paired rows from 800 merged lines (400 Delete + 400 Add) still windows
+        // because progressive gating uses total_merged_lines (> 600), not paired row count.
+        let split_window = compute_chunk_window(&[400], 800, CHUNK_WINDOW_STEP_LINES);
+        assert_eq!(split_window.total_lines, 400);
+        assert_eq!(split_window.shown_lines, 300);
+        assert_eq!(split_window.remaining_lines, 100);
+        assert_eq!(split_window.chunk_limits, alloc::vec![300]);
     }
 
+    /// Verifies that step alignment and progressive advancement snap onto step multiples and stop at `total_rows`.
+    #[test]
+    fn progressive_window_limit_advances_by_step_and_stops_at_total() {
+        assert_eq!(align_window_limit_to_step(0), 0);
+        assert_eq!(
+            align_window_limit_to_step(CHUNK_WINDOW_STEP_LINES),
+            CHUNK_WINDOW_STEP_LINES
+        );
+        assert_eq!(
+            align_window_limit_to_step(CHUNK_WINDOW_STEP_LINES + 20),
+            CHUNK_WINDOW_STEP_LINES * 2
+        );
+        assert_eq!(align_window_limit_to_step(usize::MAX), usize::MAX);
+
+        let total = CHUNK_WINDOW_STEP_LINES * 3 + 120;
+        let first = CHUNK_WINDOW_STEP_LINES;
+
+        let second = next_progressive_window_limit(first, total).unwrap();
+        assert_eq!(second, CHUNK_WINDOW_STEP_LINES * 2);
+
+        // Even an unaligned starting limit snaps onto a step multiple on the next advance.
+        let snapped = next_progressive_window_limit(CHUNK_WINDOW_STEP_LINES + 20, total).unwrap();
+        assert_eq!(snapped, CHUNK_WINDOW_STEP_LINES * 3);
+
+        let final_step = next_progressive_window_limit(snapped, total).unwrap();
+        assert_eq!(final_step, total);
+
+        assert_eq!(next_progressive_window_limit(final_step, total), None);
+        assert_eq!(next_progressive_window_limit(usize::MAX, total), None);
+        assert_eq!(next_progressive_window_limit(0, 0), None);
+    }
+
+    /// Verifies that `compute_chunk_window_segments` preserves prior segment prefixes as the window grows.
+    #[test]
+    fn chunk_window_segments_append_without_changing_earlier_slices() {
+        // Small files emit one full segment per non-empty chunk without splitting.
+        let small = compute_chunk_window_segments(
+            &[200, 0, 400],
+            600,
+            CHUNK_WINDOW_STEP_LINES,
+            CHUNK_WINDOW_STEP_LINES,
+        );
+        assert_eq!(
+            small,
+            alloc::vec![
+                ChunkWindowSegment {
+                    chunk_idx: 0,
+                    row_start: 0,
+                    row_end: 200,
+                },
+                ChunkWindowSegment {
+                    chunk_idx: 2,
+                    row_start: 0,
+                    row_end: 400,
+                },
+            ]
+        );
+
+        // Multi-chunk large file keeps identical prefix slices across every progressive step.
+        let counts = [100, 450, 0, 250];
+        let step1 = compute_chunk_window_segments(
+            &counts,
+            800,
+            CHUNK_WINDOW_STEP_LINES,
+            CHUNK_WINDOW_STEP_LINES,
+        );
+        let step2 = compute_chunk_window_segments(
+            &counts,
+            800,
+            CHUNK_WINDOW_STEP_LINES * 2,
+            CHUNK_WINDOW_STEP_LINES,
+        );
+        let step3 =
+            compute_chunk_window_segments(&counts, 800, usize::MAX, CHUNK_WINDOW_STEP_LINES);
+
+        assert_eq!(
+            step1,
+            alloc::vec![
+                ChunkWindowSegment {
+                    chunk_idx: 0,
+                    row_start: 0,
+                    row_end: 100,
+                },
+                ChunkWindowSegment {
+                    chunk_idx: 1,
+                    row_start: 0,
+                    row_end: 200,
+                },
+            ]
+        );
+        assert_eq!(&step2[..step1.len()], step1.as_slice());
+        assert_eq!(
+            &step2[step1.len()..],
+            &[
+                ChunkWindowSegment {
+                    chunk_idx: 1,
+                    row_start: 200,
+                    row_end: 450,
+                },
+                ChunkWindowSegment {
+                    chunk_idx: 3,
+                    row_start: 0,
+                    row_end: 50,
+                },
+            ]
+        );
+        assert_eq!(&step3[..step2.len()], step2.as_slice());
+        assert_eq!(
+            &step3[step2.len()..],
+            &[ChunkWindowSegment {
+                chunk_idx: 3,
+                row_start: 50,
+                row_end: 250,
+            }]
+        );
+
+        // Single huge chunk splits cleanly into step-sized continuation segments.
+        let single_1 = compute_chunk_window_segments(&[950], 950, 300, 300);
+        let single_all = compute_chunk_window_segments(&[950], 950, 950, 300);
+        assert_eq!(&single_all[..single_1.len()], single_1.as_slice());
+        assert_eq!(
+            single_all,
+            alloc::vec![
+                ChunkWindowSegment {
+                    chunk_idx: 0,
+                    row_start: 0,
+                    row_end: 300,
+                },
+                ChunkWindowSegment {
+                    chunk_idx: 0,
+                    row_start: 300,
+                    row_end: 600,
+                },
+                ChunkWindowSegment {
+                    chunk_idx: 0,
+                    row_start: 600,
+                    row_end: 900,
+                },
+                ChunkWindowSegment {
+                    chunk_idx: 0,
+                    row_start: 900,
+                    row_end: 950,
+                },
+            ]
+        );
+    }
+
+    /// Verifies that the sentinel load-margin check matches only elements inside or within the bottom preload band.
+    #[test]
+    fn sentinel_load_margin_rejects_far_offscreen_and_collapsed_elements() {
+        let main_top = 50.0;
+        let main_bottom = 950.0;
+        let margin = WINDOW_SENTINEL_MARGIN_PX;
+
+        // Visible inside `.diff-main`.
+        assert!(sentinel_within_load_margin(
+            800.0,
+            836.0,
+            main_top,
+            main_bottom,
+            margin
+        ));
+        // Below `.diff-main` but inside the 800px bottom preload band (950 + 800 = 1750).
+        assert!(sentinel_within_load_margin(
+            1740.0,
+            1776.0,
+            main_top,
+            main_bottom,
+            margin
+        ));
+        // Far below viewport (for example an inline-expanded large file further down ChangeOverview).
+        assert!(!sentinel_within_load_margin(
+            5000.0,
+            5036.0,
+            main_top,
+            main_bottom,
+            margin
+        ));
+        // Scrolled completely above `.diff-main` top edge.
+        assert!(!sentinel_within_load_margin(
+            -400.0,
+            -364.0,
+            main_top,
+            main_bottom,
+            margin
+        ));
+        // Zero-height unlaid-out sentinel or scroll root.
+        assert!(!sentinel_within_load_margin(
+            800.0,
+            800.0,
+            main_top,
+            main_bottom,
+            margin
+        ));
+        assert!(!sentinel_within_load_margin(
+            800.0, 836.0, 50.0, 50.0, margin
+        ));
+
+        // Intrinsic height estimates scale with row count so offscreen segments push the sentinel out of margin.
+        assert_eq!(estimated_segment_intrinsic_height_px(0), 40);
+        assert_eq!(estimated_segment_intrinsic_height_px(1), 40);
+        assert_eq!(
+            estimated_segment_intrinsic_height_px(CHUNK_WINDOW_STEP_LINES),
+            CHUNK_WINDOW_STEP_LINES * ESTIMATED_ROW_HEIGHT_PX
+        );
+    }
+
+    /// Verifies that sentinel stepping defers while scroll anchors are pending or restoring.
+    #[test]
+    fn sentinel_step_decision_defers_to_pending_and_active_scroll_restore() {
+        assert_eq!(
+            decide_sentinel_step(false, false),
+            SentinelStepDecision::Proceed
+        );
+        assert_eq!(
+            decide_sentinel_step(true, false),
+            SentinelStepDecision::DeferUntilPendingClears
+        );
+        assert_eq!(
+            decide_sentinel_step(true, true),
+            SentinelStepDecision::DeferUntilPendingClears
+        );
+        assert_eq!(
+            decide_sentinel_step(false, true),
+            SentinelStepDecision::DeferNextFrame
+        );
+    }
+
+    /// Verifies that expanding a hidden context gap keeps visible rows and aligns limits for append-only steps.
     #[test]
     fn gap_expand_window_limit_never_hides_visible_rows() {
-        // Staying under the 500-line threshold requires no limit change.
+        // Staying under the 600-line threshold requires no limit change.
         assert_eq!(
-            next_window_limit_after_gap_expand(400, 400, CHUNK_WINDOW_STEP_LINES, 20),
+            next_window_limit_after_gap_expand(500, 500, CHUNK_WINDOW_STEP_LINES, 20),
             None
         );
-        // Crossing the 500-line threshold keeps all 490 visible rows plus the 20 newly revealed rows.
+        // Crossing the 600-line threshold keeps all 590 + 20 rows and snaps up to a step multiple.
         assert_eq!(
-            next_window_limit_after_gap_expand(490, 490, CHUNK_WINDOW_STEP_LINES, 20),
-            Some(510)
+            next_window_limit_after_gap_expand(590, 590, CHUNK_WINDOW_STEP_LINES, 20),
+            Some(CHUNK_WINDOW_STEP_LINES * 3)
         );
-        // Expanding an upper gap on an already-windowed diff grows the budget by the revealed count.
+        // Expanding an upper gap on an already-windowed diff snaps to the next step multiple so
+        // subsequent scroll steps remain strictly append-only.
+        let after_gap =
+            next_window_limit_after_gap_expand(1_200, 300, CHUNK_WINDOW_STEP_LINES, 20).unwrap();
+        assert_eq!(after_gap, CHUNK_WINDOW_STEP_LINES * 2);
+
+        let counts = [1_220];
+        let segs_after_gap =
+            compute_chunk_window_segments(&counts, 1_220, after_gap, CHUNK_WINDOW_STEP_LINES);
+        let next_limit = next_progressive_window_limit(after_gap, 1_220).unwrap();
+        let segs_after_scroll =
+            compute_chunk_window_segments(&counts, 1_220, next_limit, CHUNK_WINDOW_STEP_LINES);
         assert_eq!(
-            next_window_limit_after_gap_expand(800, 150, CHUNK_WINDOW_STEP_LINES, 20),
-            Some(170)
+            &segs_after_scroll[..segs_after_gap.len()],
+            segs_after_gap.as_slice()
         );
+
         // Already fully expanded (usize::MAX) stays untouched.
         assert_eq!(
-            next_window_limit_after_gap_expand(800, 800, usize::MAX, 20),
+            next_window_limit_after_gap_expand(900, 900, usize::MAX, 20),
             None
         );
     }
 
+    /// Verifies `Expand file` / `Collapse context` header button state and unresolved thread window floors.
     #[test]
     fn expand_file_button_and_auto_window_floor_handle_large_added_and_modified_files() {
-        // Large Added file (>500 lines): no hidden gaps, but progressive window truncates rows.
-        let added_lines: Vec<tellit_types::DiffLine> = (1..=650u32)
+        // Large Added file (>600 lines): no hidden gaps, but progressive window truncates rows.
+        let added_lines: Vec<tellit_types::DiffLine> = (1..=1_200u32)
             .map(|n| mk_line(DiffLineKind::Add, None, Some(n), "added"))
             .collect();
         let added_file = Arc::new(DiffFile {
             path: String::from("src/new_big.rs"),
             old_path: None,
             status: FileStatus::Added,
-            additions: 650,
+            additions: 1_200,
             deletions: 0,
             is_generated: false,
             chunks: alloc::vec![DiffChunk {
                 old_start: 0,
                 old_lines: 0,
                 new_start: 1,
-                new_lines: 650,
-                header: String::from("@@ -0,0 +1,650 @@"),
+                new_lines: 1_200,
+                header: String::from("@@ -0,0 +1,1200 @@"),
                 lines: added_lines,
             }],
             chunks_loaded: true,
         });
         let added_merged = merge_chunks_for_file(&added_file, None);
 
-        // Unresolved in-hunk comment at line 400 widens the auto window floor even with no auto_slices.
+        // Unresolved in-hunk comment at line 400 widens the auto window floor to a step multiple.
         let threads = alloc::vec![JjCommentThread {
             id: String::from("t-in-hunk"),
             change_id: String::from("chg"),
@@ -3256,9 +4020,13 @@ mod tests {
             resolved: false,
         }];
         let floor = auto_window_floor_for_threads(&added_merged, DiffViewMode::Unified, &threads);
-        assert_eq!(floor, 400 + CHUNK_WINDOW_STEP_LINES);
+        assert_eq!(
+            floor,
+            align_window_limit_to_step(400 + CHUNK_WINDOW_STEP_LINES)
+        );
+        assert_eq!(floor % CHUNK_WINDOW_STEP_LINES, 0);
 
-        // Truncated at floor (550 < 650) shows "Expand file".
+        // Truncated at floor (900 < 1200) shows "Expand file".
         assert_eq!(
             compute_expand_file_button_state(
                 &added_file,
@@ -3285,7 +4053,7 @@ mod tests {
 
         // Large Modified file expanded across all gaps: stays ExpandFile if still window-truncated,
         // and flips to CollapseContext once visible_line_limit reveals all rows.
-        let mod_lines: Vec<tellit_types::DiffLine> = (1..=600u32)
+        let mod_lines: Vec<tellit_types::DiffLine> = (1..=800u32)
             .map(|n| mk_line(DiffLineKind::Context, Some(n), Some(n), "ctx"))
             .collect();
         let mod_file = Arc::new(DiffFile {
@@ -3297,16 +4065,16 @@ mod tests {
             is_generated: false,
             chunks: alloc::vec![DiffChunk {
                 old_start: 1,
-                old_lines: 600,
+                old_lines: 800,
                 new_start: 1,
-                new_lines: 600,
-                header: String::from("@@ -1,600 +1,600 @@"),
+                new_lines: 800,
+                header: String::from("@@ -1,800 +1,800 @@"),
                 lines: mod_lines,
             }],
             chunks_loaded: true,
         });
         let exp = FileExpandedState {
-            new_total_lines: Some(600),
+            new_total_lines: Some(800),
             expand_entire_file: true,
             ..FileExpandedState::default()
         };

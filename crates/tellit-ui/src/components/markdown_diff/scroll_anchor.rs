@@ -10,7 +10,9 @@ use wasm_bindgen::JsCast;
 use crate::components::markdown_diff::MarkdownTab;
 use crate::components::text_diff::expanded::MergedChunk;
 use crate::components::text_diff::split::pair_side_by_side_rows;
-use crate::components::text_diff::{CHUNK_WINDOW_STEP_LINES, LARGE_FILE_WINDOW_THRESHOLD};
+use crate::components::text_diff::{
+    CHUNK_WINDOW_STEP_LINES, LARGE_FILE_WINDOW_THRESHOLD, align_window_limit_to_step,
+};
 use crate::state::DiffViewMode;
 
 /// Fraction down the visible card body used as the scroll focal point while scrolled mid-file.
@@ -463,10 +465,8 @@ pub fn required_window_limit_for_line(
     if dist > MAX_NEAREST_LINE_DISTANCE {
         return None;
     }
-    let lookahead = CHUNK_WINDOW_STEP_LINES / 4;
-    let needed = best_row
-        .saturating_add(lookahead)
-        .max(best_row + 1)
+    let lookahead = CHUNK_WINDOW_STEP_LINES / 3;
+    let needed = align_window_limit_to_step(best_row.saturating_add(lookahead).max(best_row + 1))
         .min(total_rows);
     (needed > current_limit).then_some(needed)
 }
@@ -1048,9 +1048,11 @@ mod tests {
         assert!((anchor.viewport_offset - (130.0 - 50.0)).abs() < 1e-6);
     }
 
+    /// Verifies that switching into a large Markdown `Code` tab expands the window to reach `target_line`.
     #[test]
     fn computes_required_window_limit_for_large_markdown_code_tab() {
-        let lines: Vec<DiffLine> = (1..=600)
+        let total = 900u32;
+        let lines: Vec<DiffLine> = (1..=total)
             .map(|n| DiffLine {
                 kind: DiffLineKind::Add,
                 content: alloc::format!("line {n}"),
@@ -1064,38 +1066,54 @@ mod tests {
             path: String::from("LARGE.md"),
             old_path: None,
             status: FileStatus::Added,
-            additions: 600,
+            additions: total,
             deletions: 0,
             is_generated: false,
             chunks: alloc::vec![DiffChunk {
                 old_start: 0,
                 old_lines: 0,
                 new_start: 1,
-                new_lines: 600,
-                header: String::from("@@ -0,0 +1,600 @@"),
+                new_lines: total,
+                header: alloc::format!("@@ -0,0 +1,{total} @@"),
                 lines,
             }],
             chunks_loaded: true,
         });
         let chunks = crate::components::text_diff::expanded::merge_chunks_for_file(&file, None);
 
-        // Line 50 is already inside the initial 150-line window.
+        // Line 50 is already inside the initial progressive window.
         assert_eq!(
-            required_window_limit_for_line(&chunks, DiffViewMode::Unified, 150, 50),
+            required_window_limit_for_line(
+                &chunks,
+                DiffViewMode::Unified,
+                CHUNK_WINDOW_STEP_LINES,
+                50,
+            ),
             None
         );
-        // Line 400 (row index 399) requires expanding past 150.
-        let needed_unified =
-            required_window_limit_for_line(&chunks, DiffViewMode::Unified, 150, 400).unwrap();
-        assert!((400..=600).contains(&needed_unified));
+        // Line 500 (row index 499) expands to a step-aligned limit covering lookahead below it.
+        let needed_unified = required_window_limit_for_line(
+            &chunks,
+            DiffViewMode::Unified,
+            CHUNK_WINDOW_STEP_LINES,
+            500,
+        )
+        .unwrap();
+        assert_eq!(needed_unified, CHUNK_WINDOW_STEP_LINES * 2);
+        assert_eq!(needed_unified % CHUNK_WINDOW_STEP_LINES, 0);
 
-        let needed_split =
-            required_window_limit_for_line(&chunks, DiffViewMode::Split, 150, 400).unwrap();
-        assert!((400..=600).contains(&needed_split));
+        let needed_split = required_window_limit_for_line(
+            &chunks,
+            DiffViewMode::Split,
+            CHUNK_WINDOW_STEP_LINES,
+            500,
+        )
+        .unwrap();
+        assert_eq!(needed_split, CHUNK_WINDOW_STEP_LINES * 2);
 
         // Once expanded to `needed_unified`, no further expansion is needed.
         assert_eq!(
-            required_window_limit_for_line(&chunks, DiffViewMode::Unified, needed_unified, 400),
+            required_window_limit_for_line(&chunks, DiffViewMode::Unified, needed_unified, 500),
             None
         );
     }

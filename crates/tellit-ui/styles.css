@@ -1537,7 +1537,7 @@ button {
   contain-intrinsic-size: auto 240px;
 }
 
-.diff-chunk-wrapper + .diff-chunk-wrapper {
+.diff-chunk-wrapper + .diff-chunk-wrapper:not(.diff-chunk-wrapper--continuation) {
   border-top: 1px solid var(--color-border);
 }
 
@@ -1578,6 +1578,7 @@ button {
   border-top: 1px solid var(--color-border);
   font-size: 12px;
   color: var(--color-text-secondary);
+  overflow-anchor: none;
 }
 
 .diff-window-bar__actions {

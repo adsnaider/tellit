@@ -628,24 +628,7 @@ pub fn format_all_comments_prompt(
 }
 
 /// Concrete light or dark theme active after resolving [`ThemePreference::Auto`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ResolvedTheme {
-    /// Dark color palette.
-    Dark,
-    /// Light color palette.
-    Light,
-}
-
-impl ResolvedTheme {
-    /// Returns the attribute value written to `document.documentElement` (`"dark"` or `"light"`).
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Dark => "dark",
-            Self::Light => "light",
-        }
-    }
-}
+pub use tellit_md_render::MarkdownTheme as ResolvedTheme;
 
 /// Loads cached [`AppearanceSettings`] from `localStorage`, falling back to defaults.
 #[must_use]

@@ -1,26 +1,84 @@
-//! Pure-Rust Mermaid diagram rendering via `mermaid-svg` with defensive SVG sanitization and theme sync.
-
-extern crate alloc;
+//! Pure-Rust Mermaid diagram rendering via `mermaid-svg` with defensive SVG sanitization.
+//!
+//! Renders diagrams into sanitized, ID-scoped inline SVG via [`render_mermaid_svg`] and exposes
+//! interactive [`MermaidDiagramBlock`] and [`MermaidDiffBlock`] Leptos components with
+//! `Diagram | Source` toggling and reactive [`MarkdownTheme`] support.
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use leptos::prelude::*;
-use tellit_types::LineRangeSpec;
+use thiserror::Error;
 
-use crate::components::markdown_diff::is_safe_url;
-use crate::components::markdown_diff::syntax::{
-    render_tokens_view, tokenize_code_block, tokenize_code_line,
-};
-use crate::state::ResolvedTheme;
+use crate::syntax::{render_tokens_view, tokenize_code_block, tokenize_code_line};
+use crate::url::is_external_http_url;
+use crate::{MarkdownTheme, SourceLineAttrs, SourceLineRange};
 
 /// Maximum Mermaid source length (32 KiB) auto-rendered on the UI thread.
 pub const MAX_MERMAID_SOURCE_BYTES: usize = 32 * 1024;
 
 static SVG_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-/// Diff classification for single-sided Mermaid blocks in Markdown Preview mode.
+/// Error returned by [`sanitize_svg`] when SVG markup is malformed or contains unsafe content.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum SvgSanitizeError {
+    /// Input did not begin with an `<svg` root element.
+    #[error("renderer did not produce an SVG root element")]
+    MissingRootSvg,
+    /// Non-whitespace text or comment appeared before `<svg>` or after `</svg>`.
+    #[error("unexpected content outside root <svg>")]
+    UnexpectedContentOutsideRoot,
+    /// More than one root element appeared in the SVG payload.
+    #[error("multiple root elements in SVG")]
+    MultipleRootElements,
+    /// The root `<svg>` element (or a nested element) was never closed.
+    #[error("unclosed SVG root element")]
+    UnclosedRoot,
+    /// An XML comment `<!--` lacked a matching `-->`.
+    #[error("unterminated XML comment in SVG")]
+    UnterminatedComment,
+    /// An XML processing instruction, DOCTYPE, ENTITY, or CDATA section was present.
+    #[error("blocked XML directive in SVG")]
+    BlockedDirective,
+    /// A literal `<` appeared inside an unquoted tag body.
+    #[error("unexpected '<' inside SVG tag")]
+    UnexpectedTagStart,
+    /// An XML tag reached end-of-input before closing `>` or closing attribute quote.
+    #[error("unterminated XML tag in SVG")]
+    UnterminatedTag,
+    /// An empty `<>` tag was encountered.
+    #[error("empty XML tag in SVG")]
+    EmptyTag,
+    /// A tag name failed XML/SVG tag-name validation.
+    #[error("invalid SVG tag name `{0}`")]
+    InvalidTagName(String),
+    /// An element outside the SVG presentation allowlist was encountered.
+    #[error("blocked unsafe SVG element <{0}>")]
+    BlockedElement(String),
+    /// A closing tag appeared with no matching open element on the stack.
+    #[error("unexpected closing tag </{0}>")]
+    UnexpectedClosingTag(String),
+    /// A closing tag did not match the currently open element.
+    #[error("mismatched closing SVG tag </{found}> for <{expected}>")]
+    MismatchedClosingTag {
+        /// Closing tag name encountered in the input.
+        found: String,
+        /// Lowercased open tag name expected at the top of the stack.
+        expected: String,
+    },
+    /// An attribute name failed validation.
+    #[error("invalid SVG attribute name `{0}`")]
+    InvalidAttributeName(String),
+    /// An attribute value was missing, unterminated, or syntactically malformed.
+    #[error("malformed SVG attribute: {0}")]
+    MalformedAttribute(&'static str),
+    /// Inline `<style>` content contained a `<` character or an unsafe CSS directive/URL.
+    #[error("blocked unsafe CSS inside SVG <style>: {0}")]
+    UnsafeStyle(&'static str),
+}
+
+/// Diff classification for single-sided Mermaid blocks in Markdown diff views.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MermaidDiffStatus {
     /// Newly added Mermaid block.
@@ -79,6 +137,16 @@ pub enum MermaidRenderResult {
 }
 
 /// Returns `true` when `lang` (an optional fence info string) selects Mermaid (case-insensitive).
+///
+/// # Examples
+///
+/// ```
+/// use tellit_md_render::is_mermaid_lang;
+///
+/// assert!(is_mermaid_lang(Some("mermaid")));
+/// assert!(is_mermaid_lang(Some("MERMAID title=flow")));
+/// assert!(!is_mermaid_lang(Some("rust")));
+/// ```
 #[must_use]
 pub fn is_mermaid_lang(lang: Option<&str>) -> bool {
     lang.and_then(|raw| raw.split_whitespace().next())
@@ -86,6 +154,35 @@ pub fn is_mermaid_lang(lang: Option<&str>) -> bool {
 }
 
 /// Reconstructs Before and After Mermaid sources from diff lines inside a fenced block.
+///
+/// # Examples
+///
+/// ```
+/// use tellit_md_render::{
+///     MermaidDiffLine, MermaidDiffLineKind, reconstruct_mermaid_diff_sources,
+/// };
+///
+/// let sources = reconstruct_mermaid_diff_sources(&[
+///     MermaidDiffLine {
+///         kind: MermaidDiffLineKind::Context,
+///         content: String::from("flowchart TD"),
+///         display_line: Some(1),
+///     },
+///     MermaidDiffLine {
+///         kind: MermaidDiffLineKind::Delete,
+///         content: String::from("  A --> B"),
+///         display_line: Some(2),
+///     },
+///     MermaidDiffLine {
+///         kind: MermaidDiffLineKind::Add,
+///         content: String::from("  A --> C"),
+///         display_line: Some(2),
+///     },
+/// ]);
+/// assert!(sources.is_modified);
+/// assert_eq!(sources.old_source.as_deref(), Some("flowchart TD\n  A --> B"));
+/// assert_eq!(sources.new_source.as_deref(), Some("flowchart TD\n  A --> C"));
+/// ```
 #[must_use]
 pub fn reconstruct_mermaid_diff_sources(lines: &[MermaidDiffLine]) -> MermaidDiffSources {
     let mut has_ctx = false;
@@ -141,16 +238,25 @@ pub fn reconstruct_mermaid_diff_sources(lines: &[MermaidDiffLine]) -> MermaidDif
     }
 }
 
-fn mermaid_theme_for(resolved_theme: ResolvedTheme) -> mermaid_svg::Theme {
-    match resolved_theme {
-        ResolvedTheme::Dark => mermaid_svg::Theme::dark(),
-        ResolvedTheme::Light => mermaid_svg::Theme::default(),
+fn mermaid_theme_for(theme: MarkdownTheme) -> mermaid_svg::Theme {
+    match theme {
+        MarkdownTheme::Dark => mermaid_svg::Theme::dark(),
+        MarkdownTheme::Light => mermaid_svg::Theme::default(),
     }
 }
 
-/// Renders Mermaid `source` into a sanitized, ID-scoped SVG matching `resolved_theme`.
+/// Renders Mermaid `source` into a sanitized, ID-scoped SVG matching `theme`.
+///
+/// # Examples
+///
+/// ```
+/// use tellit_md_render::{MarkdownTheme, MermaidRenderResult, render_mermaid_svg};
+///
+/// let result = render_mermaid_svg("flowchart TD\n  A --> B", MarkdownTheme::Dark);
+/// assert!(matches!(result, MermaidRenderResult::Svg(svg) if svg.starts_with("<svg")));
+/// ```
 #[must_use]
-pub fn render_mermaid_svg(source: &str, resolved_theme: ResolvedTheme) -> MermaidRenderResult {
+pub fn render_mermaid_svg(source: &str, theme: MarkdownTheme) -> MermaidRenderResult {
     let bytes = source.len();
     if bytes > MAX_MERMAID_SOURCE_BYTES {
         return MermaidRenderResult::TooLarge {
@@ -162,14 +268,14 @@ pub fn render_mermaid_svg(source: &str, resolved_theme: ResolvedTheme) -> Mermai
         return MermaidRenderResult::Error(String::from("Empty Mermaid diagram"));
     }
 
-    let theme = mermaid_theme_for(resolved_theme);
-    match mermaid_svg::render_with(source, &theme) {
+    let mermaid_theme = mermaid_theme_for(theme);
+    match mermaid_svg::render_with(source, &mermaid_theme) {
         Ok(raw_svg) => {
             let seq = SVG_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
             let prefix = alloc::format!("mmd-{seq}-");
             match sanitize_svg(&raw_svg, &prefix) {
                 Ok(safe_svg) => MermaidRenderResult::Svg(safe_svg),
-                Err(reason) => MermaidRenderResult::Error(reason),
+                Err(err) => MermaidRenderResult::Error(err.to_string()),
             }
         }
         Err(err) => MermaidRenderResult::Error(err.to_string()),
@@ -339,7 +445,7 @@ fn escape_xml_attr(value: &str) -> String {
     out
 }
 
-fn parse_tag_attrs(mut s: &str) -> Result<Vec<(&str, &str)>, String> {
+fn parse_tag_attrs(mut s: &str) -> Result<Vec<(&str, &str)>, SvgSanitizeError> {
     let mut attrs = Vec::new();
     loop {
         s = s.trim_start();
@@ -351,31 +457,39 @@ fn parse_tag_attrs(mut s: &str) -> Result<Vec<(&str, &str)>, String> {
             .unwrap_or(s.len());
         let name = &s[..name_end];
         if !is_valid_svg_attr_name(name) {
-            return Err(alloc::format!("Invalid SVG attribute name `{name}`"));
+            return Err(SvgSanitizeError::InvalidAttributeName(String::from(name)));
         }
         s = s[name_end..].trim_start();
         if let Some(after_eq) = s.strip_prefix('=') {
             let after_eq = after_eq.trim_start();
             if after_eq.is_empty() {
-                return Err(String::from("Missing SVG attribute value"));
+                return Err(SvgSanitizeError::MalformedAttribute("missing value"));
             }
             if let Some(rest) = after_eq.strip_prefix('"') {
                 let Some(end) = rest.find('"') else {
-                    return Err(String::from("Unterminated double-quoted SVG attribute"));
+                    return Err(SvgSanitizeError::MalformedAttribute(
+                        "unterminated double-quoted value",
+                    ));
                 };
                 let rem = &rest[end + 1..];
                 if !rem.is_empty() && !rem.starts_with(char::is_whitespace) {
-                    return Err(String::from("Missing whitespace after SVG attribute value"));
+                    return Err(SvgSanitizeError::MalformedAttribute(
+                        "missing whitespace after value",
+                    ));
                 }
                 attrs.push((name, &rest[..end]));
                 s = rem;
             } else if let Some(rest) = after_eq.strip_prefix('\'') {
                 let Some(end) = rest.find('\'') else {
-                    return Err(String::from("Unterminated single-quoted SVG attribute"));
+                    return Err(SvgSanitizeError::MalformedAttribute(
+                        "unterminated single-quoted value",
+                    ));
                 };
                 let rem = &rest[end + 1..];
                 if !rem.is_empty() && !rem.starts_with(char::is_whitespace) {
-                    return Err(String::from("Missing whitespace after SVG attribute value"));
+                    return Err(SvgSanitizeError::MalformedAttribute(
+                        "missing whitespace after value",
+                    ));
                 }
                 attrs.push((name, &rest[..end]));
                 s = rem;
@@ -383,7 +497,9 @@ fn parse_tag_attrs(mut s: &str) -> Result<Vec<(&str, &str)>, String> {
                 let end = after_eq.find(char::is_whitespace).unwrap_or(after_eq.len());
                 let val = &after_eq[..end];
                 if val.is_empty() || val.contains(['"', '\'', '<', '>', '=', '`', '/']) {
-                    return Err(String::from("Malformed unquoted SVG attribute value"));
+                    return Err(SvgSanitizeError::MalformedAttribute(
+                        "malformed unquoted value",
+                    ));
                 }
                 attrs.push((name, val));
                 s = &after_eq[end..];
@@ -398,20 +514,34 @@ fn parse_tag_attrs(mut s: &str) -> Result<Vec<(&str, &str)>, String> {
 /// Sanitizes an SVG string emitted by `mermaid-svg` and scopes internal IDs with `id_prefix`.
 ///
 /// Allows only safe SVG presentation elements inside a single root `<svg>...</svg>`, rejects
-/// malformed tag/attribute syntax, strips `on*` event handler attributes, restricts `href` /
+/// malformed tag/attribute syntax, strips `on*` event handler attributes, restricts `href` and
 /// `xlink:href` to internal `#id` fragments (plus safe `http(s)`/`mailto` links on `<a>`),
 /// rejects external CSS `url(...)` in attributes and `<style>` blocks, and prefixes internal
-/// `id` / `url(#...)` / `aria-labelledby` / `aria-describedby` references so multiple inline
+/// `id`, `url(#...)`, `aria-labelledby`, and `aria-describedby` references so multiple inline
 /// diagrams never collide.
+///
+/// # Examples
+///
+/// ```
+/// use tellit_md_render::{SvgSanitizeError, sanitize_svg};
+///
+/// let safe = sanitize_svg(r#"<svg><g id="n1"><rect width="10" height="10"/></g></svg>"#, "p-")?;
+/// assert!(safe.contains(r#"id="p-n1""#));
+/// assert!(matches!(
+///     sanitize_svg("<svg><script>alert(1)</script></svg>", "p-"),
+///     Err(SvgSanitizeError::BlockedElement(ref tag)) if tag == "script"
+/// ));
+/// # Ok::<(), SvgSanitizeError>(())
+/// ```
 ///
 /// # Errors
 ///
-/// Returns `Err` when `raw` is not a single well-formed `<svg>...</svg>` document or contains a
-/// disallowed element, malformed markup, or unsafe stylesheet directive.
-pub fn sanitize_svg(raw: &str, id_prefix: &str) -> Result<String, String> {
+/// Returns [`SvgSanitizeError`] when `raw` is not a single well-formed `<svg>...</svg>` document
+/// or contains a disallowed element, malformed markup, or unsafe stylesheet directive.
+pub fn sanitize_svg(raw: &str, id_prefix: &str) -> Result<String, SvgSanitizeError> {
     let trimmed = raw.trim();
     if !trimmed.starts_with("<svg") {
-        return Err(String::from("Renderer did not produce an SVG root element"));
+        return Err(SvgSanitizeError::MissingRootSvg);
     }
 
     let bytes = trimmed.as_bytes();
@@ -423,17 +553,19 @@ pub fn sanitize_svg(raw: &str, id_prefix: &str) -> Result<String, String> {
     while i < bytes.len() {
         if bytes[i] != b'<' {
             if root_closed || tag_stack.is_empty() {
-                return Err(String::from("Unexpected text outside root <svg>"));
+                return Err(SvgSanitizeError::UnexpectedContentOutsideRoot);
             }
             let next_lt = trimmed[i..].find('<').map_or(bytes.len(), |rel| i + rel);
             let text = &trimmed[i..next_lt];
             if tag_stack.last().is_some_and(|t| t == "style") {
                 let decoded = decode_xml_entities(text);
                 if decoded.contains('<') {
-                    return Err(String::from("Blocked '<' inside SVG <style>"));
+                    return Err(SvgSanitizeError::UnsafeStyle("disallowed '<' in <style>"));
                 }
                 let Some(safe_css) = sanitize_css_urls(&decoded, id_prefix) else {
-                    return Err(String::from("Blocked unsafe CSS inside SVG <style>"));
+                    return Err(SvgSanitizeError::UnsafeStyle(
+                        "disallowed directive or external url()",
+                    ));
                 };
                 out.push_str(&safe_css);
             } else {
@@ -446,10 +578,10 @@ pub fn sanitize_svg(raw: &str, id_prefix: &str) -> Result<String, String> {
         // Strip XML comments (`<!-- ... -->`).
         if trimmed[i..].starts_with("<!--") {
             if root_closed || tag_stack.is_empty() {
-                return Err(String::from("Unexpected comment outside root <svg>"));
+                return Err(SvgSanitizeError::UnexpectedContentOutsideRoot);
             }
             let Some(end_rel) = trimmed[i + 4..].find("-->") else {
-                return Err(String::from("Unterminated XML comment in SVG"));
+                return Err(SvgSanitizeError::UnterminatedComment);
             };
             i = i + 4 + end_rel + 3;
             continue;
@@ -457,7 +589,7 @@ pub fn sanitize_svg(raw: &str, id_prefix: &str) -> Result<String, String> {
 
         // Reject XML processing instructions, DOCTYPE, ENTITY, or CDATA sections.
         if trimmed[i..].starts_with("<!") || trimmed[i..].starts_with("<?") {
-            return Err(String::from("Blocked XML directive in SVG"));
+            return Err(SvgSanitizeError::BlockedDirective);
         }
 
         // Locate closing `>` while respecting quoted attribute values and rejecting stray `<`.
@@ -475,7 +607,7 @@ pub fn sanitize_svg(raw: &str, id_prefix: &str) -> Result<String, String> {
                     if c == b'"' || c == b'\'' {
                         quote = Some(c);
                     } else if c == b'<' {
-                        return Err(String::from("Unexpected '<' inside SVG tag"));
+                        return Err(SvgSanitizeError::UnexpectedTagStart);
                     } else if c == b'>' {
                         break;
                     }
@@ -484,30 +616,33 @@ pub fn sanitize_svg(raw: &str, id_prefix: &str) -> Result<String, String> {
             j += 1;
         }
         if j >= bytes.len() || quote.is_some() {
-            return Err(String::from("Unterminated XML tag in SVG"));
+            return Err(SvgSanitizeError::UnterminatedTag);
         }
 
         let raw_inner = &trimmed[i + 1..j];
         if raw_inner.is_empty() {
-            return Err(String::from("Empty XML tag in SVG"));
+            return Err(SvgSanitizeError::EmptyTag);
         }
         let is_close = raw_inner.starts_with('/');
         if is_close {
             let tag_name = raw_inner[1..].trim_end();
             if !is_valid_svg_tag_name(tag_name) {
-                return Err(alloc::format!("Invalid closing SVG tag </{tag_name}>"));
+                return Err(SvgSanitizeError::InvalidTagName(String::from(tag_name)));
             }
             let tag_lower = tag_name.to_ascii_lowercase();
             if !is_allowed_svg_tag(&tag_lower) {
-                return Err(alloc::format!("Blocked unsafe SVG element <{tag_lower}>"));
+                return Err(SvgSanitizeError::BlockedElement(tag_lower));
             }
             let Some(expected) = tag_stack.pop() else {
-                return Err(alloc::format!("Unexpected closing tag </{tag_name}>"));
+                return Err(SvgSanitizeError::UnexpectedClosingTag(String::from(
+                    tag_name,
+                )));
             };
             if expected != tag_lower {
-                return Err(alloc::format!(
-                    "Mismatched closing SVG tag </{tag_name}> for <{expected}>"
-                ));
+                return Err(SvgSanitizeError::MismatchedClosingTag {
+                    found: String::from(tag_name),
+                    expected,
+                });
             }
             if tag_stack.is_empty() {
                 root_closed = true;
@@ -520,7 +655,7 @@ pub fn sanitize_svg(raw: &str, id_prefix: &str) -> Result<String, String> {
         }
 
         if root_closed {
-            return Err(String::from("Multiple root elements in SVG"));
+            return Err(SvgSanitizeError::MultipleRootElements);
         }
 
         let is_self_closing = raw_inner.ends_with('/');
@@ -533,14 +668,14 @@ pub fn sanitize_svg(raw: &str, id_prefix: &str) -> Result<String, String> {
         let name_end = body.find(char::is_whitespace).unwrap_or(body.len());
         let tag_name = &body[..name_end];
         if !is_valid_svg_tag_name(tag_name) {
-            return Err(alloc::format!("Invalid SVG tag name `{tag_name}`"));
+            return Err(SvgSanitizeError::InvalidTagName(String::from(tag_name)));
         }
         let tag_lower = tag_name.to_ascii_lowercase();
         if !is_allowed_svg_tag(&tag_lower) {
-            return Err(alloc::format!("Blocked unsafe SVG element <{tag_lower}>"));
+            return Err(SvgSanitizeError::BlockedElement(tag_lower));
         }
         if tag_stack.is_empty() && tag_lower != "svg" {
-            return Err(String::from("Root element must be <svg>"));
+            return Err(SvgSanitizeError::MissingRootSvg);
         }
 
         let raw_attrs = &body[name_end..];
@@ -574,15 +709,8 @@ pub fn sanitize_svg(raw: &str, id_prefix: &str) -> Result<String, String> {
 
             if attr_lower == "href" || attr_lower == "xlink:href" {
                 let decoded = decode_xml_entities(attr_val);
-                let compact: String = decoded
-                    .chars()
-                    .filter(|c| !c.is_control() && !c.is_whitespace())
-                    .collect();
-                if compact.is_empty() {
-                    continue;
-                }
                 let trimmed_href = decoded.trim();
-                if trimmed_href.chars().any(char::is_control) {
+                if trimmed_href.is_empty() || trimmed_href.chars().any(char::is_control) {
                     continue;
                 }
                 let rewritten = if let Some(frag) = trimmed_href.strip_prefix('#') {
@@ -590,11 +718,14 @@ pub fn sanitize_svg(raw: &str, id_prefix: &str) -> Result<String, String> {
                         continue;
                     }
                     escape_xml_attr(&alloc::format!("#{id_prefix}{frag}"))
-                } else if tag_lower == "a" && is_safe_url(&compact) {
-                    let href_lower = trimmed_href.to_ascii_lowercase();
-                    if href_lower.starts_with("http://") || href_lower.starts_with("https://") {
-                        kept_external_link = true;
-                    }
+                } else if tag_lower == "a" && is_external_http_url(trimmed_href) {
+                    kept_external_link = true;
+                    escape_xml_attr(trimmed_href)
+                } else if tag_lower == "a"
+                    && trimmed_href
+                        .get(..7)
+                        .is_some_and(|head| head.eq_ignore_ascii_case("mailto:"))
+                {
                     escape_xml_attr(trimmed_href)
                 } else {
                     continue;
@@ -675,7 +806,7 @@ pub fn sanitize_svg(raw: &str, id_prefix: &str) -> Result<String, String> {
     }
 
     if !root_closed || !tag_stack.is_empty() {
-        return Err(String::from("Unclosed SVG root element"));
+        return Err(SvgSanitizeError::UnclosedRoot);
     }
 
     Ok(out)
@@ -763,27 +894,24 @@ fn render_mermaid_result_panel(result: MermaidRenderResult, source: &str) -> Any
     }
 }
 
-fn line_range_attrs(range: Option<LineRangeSpec>) -> (Option<String>, Option<String>) {
-    match range {
-        Some(lr) => (Some(lr.start.to_string()), Some(lr.end.to_string())),
-        None => (None, None),
-    }
-}
-
 /// Interactive single Mermaid diagram block with `Diagram | Source` toggle and theme reactivity.
+///
+/// Uses the explicit `theme` prop when supplied, otherwise reads `Signal<MarkdownTheme>` from
+/// Leptos context and defaults to [`MarkdownTheme::Dark`].
 #[component]
 pub fn MermaidDiagramBlock(
     source: String,
     #[prop(default = None)] diff_status: Option<MermaidDiffStatus>,
-    #[prop(default = None)] line_range: Option<LineRangeSpec>,
+    #[prop(default = None)] line_range: Option<SourceLineRange>,
+    #[prop(optional, into)] theme: Option<Signal<MarkdownTheme>>,
 ) -> impl IntoView {
     let show_source = RwSignal::new(false);
-    let theme_ctx = use_context::<Signal<ResolvedTheme>>();
-    let (ls, le) = line_range_attrs(line_range);
+    let theme_sig = theme.or_else(use_context::<Signal<MarkdownTheme>>);
+    let line_attrs = SourceLineAttrs::from_range(line_range);
     let source = StoredValue::new(source);
     let rendered = Memo::new(move |_| {
-        let theme = theme_ctx.map_or(ResolvedTheme::Dark, |sig| sig.get());
-        source.with_value(|src| render_mermaid_svg(src, theme))
+        let active_theme = theme_sig.map_or(MarkdownTheme::Dark, |sig| sig.get());
+        source.with_value(|src| render_mermaid_svg(src, active_theme))
     });
 
     let container_class = match diff_status {
@@ -798,7 +926,7 @@ pub fn MermaidDiagramBlock(
     };
 
     view! {
-        <div class=container_class data-md-line=ls data-md-line-end=le>
+        <div class=container_class data-md-line=line_attrs.start data-md-line-end=line_attrs.end>
             <div class="md-mermaid__header">
                 <div class="md-mermaid__title">
                     <span class="md-mermaid__badge">"Mermaid"</span>
@@ -837,28 +965,32 @@ pub fn MermaidDiagramBlock(
     }
 }
 
-/// Interactive Before/After Mermaid comparison block for modified diagrams in Preview mode.
+/// Interactive Before/After Mermaid comparison block for modified diagrams in diff views.
+///
+/// Uses the explicit `theme` prop when supplied, otherwise reads `Signal<MarkdownTheme>` from
+/// Leptos context and defaults to [`MarkdownTheme::Dark`].
 #[component]
 pub fn MermaidDiffBlock(
     old_source: String,
     new_source: String,
     diff_lines: Vec<MermaidDiffLine>,
-    #[prop(default = None)] line_range: Option<LineRangeSpec>,
+    #[prop(default = None)] line_range: Option<SourceLineRange>,
+    #[prop(optional, into)] theme: Option<Signal<MarkdownTheme>>,
 ) -> impl IntoView {
     let show_source = RwSignal::new(false);
-    let theme_ctx = use_context::<Signal<ResolvedTheme>>();
-    let (ls, le) = line_range_attrs(line_range);
+    let theme_sig = theme.or_else(use_context::<Signal<MarkdownTheme>>);
+    let line_attrs = SourceLineAttrs::from_range(line_range);
     let old_source = StoredValue::new(old_source);
     let new_source = StoredValue::new(new_source);
     let rendered_pair = Memo::new(move |_| {
-        let theme = theme_ctx.map_or(ResolvedTheme::Dark, |sig| sig.get());
-        let old_res = old_source.with_value(|src| render_mermaid_svg(src, theme));
-        let new_res = new_source.with_value(|src| render_mermaid_svg(src, theme));
+        let active_theme = theme_sig.map_or(MarkdownTheme::Dark, |sig| sig.get());
+        let old_res = old_source.with_value(|src| render_mermaid_svg(src, active_theme));
+        let new_res = new_source.with_value(|src| render_mermaid_svg(src, active_theme));
         (old_res, new_res)
     });
 
     view! {
-        <div class="md-mermaid md-mermaid--diff md-diff-block md-diff-block--code" data-md-line=ls data-md-line-end=le>
+        <div class="md-mermaid md-mermaid--diff md-diff-block md-diff-block--code" data-md-line=line_attrs.start data-md-line-end=line_attrs.end>
             <div class="md-mermaid__header">
                 <div class="md-mermaid__title">
                     <span class="md-mermaid__badge">"Mermaid"</span>
@@ -928,6 +1060,7 @@ pub fn MermaidDiffBlock(
 mod tests {
     use super::*;
 
+    /// Verifies case-insensitive Mermaid fence tag detection.
     #[test]
     fn matches_mermaid_language_tags_case_insensitively() {
         assert!(is_mermaid_lang(Some("mermaid")));
@@ -939,6 +1072,7 @@ mod tests {
         assert!(!is_mermaid_lang(None));
     }
 
+    /// Verifies Before/After diagram reconstruction for pure additions, deletions, and edits.
     #[test]
     fn reconstructs_before_and_after_sources_from_diff_lines() {
         let mk = |kind: MermaidDiffLineKind, content: &str| MermaidDiffLine {
@@ -947,7 +1081,6 @@ mod tests {
             display_line: Some(1),
         };
 
-        // Pure addition: single After diagram.
         let added = reconstruct_mermaid_diff_sources(&[
             mk(MermaidDiffLineKind::Add, "flowchart TD"),
             mk(MermaidDiffLineKind::Add, "  A --> B"),
@@ -956,7 +1089,6 @@ mod tests {
         assert_eq!(added.old_source, None);
         assert_eq!(added.new_source.as_deref(), Some("flowchart TD\n  A --> B"));
 
-        // Pure deletion: single Before diagram.
         let deleted = reconstruct_mermaid_diff_sources(&[
             mk(MermaidDiffLineKind::Delete, "flowchart TD"),
             mk(MermaidDiffLineKind::Delete, "  A --> B"),
@@ -968,7 +1100,6 @@ mod tests {
         );
         assert_eq!(deleted.new_source, None);
 
-        // Modified diagram: Context + Delete vs Context + Add.
         let modified = reconstruct_mermaid_diff_sources(&[
             mk(MermaidDiffLineKind::Context, "flowchart TD"),
             mk(MermaidDiffLineKind::Delete, "  A --> B"),
@@ -985,6 +1116,7 @@ mod tests {
         );
     }
 
+    /// Verifies common Mermaid diagram types render to sanitized SVG in dark and light themes.
     #[test]
     fn renders_common_diagram_types_in_dark_and_light_themes() {
         let samples = [
@@ -996,7 +1128,7 @@ mod tests {
         ];
 
         for src in samples {
-            for theme in [ResolvedTheme::Dark, ResolvedTheme::Light] {
+            for theme in [MarkdownTheme::Dark, MarkdownTheme::Light] {
                 let res = render_mermaid_svg(src, theme);
                 let MermaidRenderResult::Svg(svg) = res else {
                     panic!("expected SVG for {theme:?} sample:\n{src}\ngot: {res:?}");
@@ -1007,19 +1139,20 @@ mod tests {
         }
     }
 
+    /// Verifies invalid syntax, empty input, and oversized diagrams degrade to typed results.
     #[test]
     fn falls_back_gracefully_on_invalid_mermaid_and_oversized_input() {
-        let invalid = render_mermaid_svg("not_a_real_diagram ???\n@@@ bad", ResolvedTheme::Dark);
+        let invalid = render_mermaid_svg("not_a_real_diagram ???\n@@@ bad", MarkdownTheme::Dark);
         assert!(matches!(invalid, MermaidRenderResult::Error(_)));
 
-        let empty = render_mermaid_svg("   \n\t  ", ResolvedTheme::Light);
+        let empty = render_mermaid_svg("   \n\t  ", MarkdownTheme::Light);
         assert!(matches!(empty, MermaidRenderResult::Error(_)));
 
         let huge = alloc::format!(
             "flowchart TD\n  A[{}]",
             "x".repeat(MAX_MERMAID_SOURCE_BYTES)
         );
-        let too_large = render_mermaid_svg(&huge, ResolvedTheme::Dark);
+        let too_large = render_mermaid_svg(&huge, MarkdownTheme::Dark);
         assert!(matches!(
             too_large,
             MermaidRenderResult::TooLarge { bytes, limit }
@@ -1027,15 +1160,15 @@ mod tests {
         ));
     }
 
+    /// Verifies SVG sanitization blocks XSS vectors, returns typed errors, and scopes internal IDs.
     #[test]
     fn sanitizes_xss_vectors_and_scopes_internal_svg_ids() {
-        // Click callback (`onclick=`), unsafe `javascript:` href, and inline `<script>` / `<a href>`.
         let hostile = r#"flowchart TD
   A["<script>alert(1)</script><a href='javascript:alert(2)'>SafeText</a>"] --> B[Target]
   click A call alert(3)
   click B href "javascript:alert(4)"
 "#;
-        let MermaidRenderResult::Svg(svg) = render_mermaid_svg(hostile, ResolvedTheme::Dark) else {
+        let MermaidRenderResult::Svg(svg) = render_mermaid_svg(hostile, MarkdownTheme::Dark) else {
             panic!("expected sanitized SVG for hostile flowchart");
         };
         let lower = svg.to_ascii_lowercase();
@@ -1052,17 +1185,21 @@ mod tests {
         );
         assert!(svg.contains("SafeText"));
 
-        // Direct sanitizer checks against synthetic hostile SVG payloads.
-        assert!(sanitize_svg("<svg><script>alert(1)</script></svg>", "p-").is_err());
-        assert!(
+        assert_eq!(
+            sanitize_svg("<svg><script>alert(1)</script></svg>", "p-"),
+            Err(SvgSanitizeError::BlockedElement(String::from("script")))
+        );
+        assert_eq!(
             sanitize_svg(
                 "<svg><foreignObject><div>x</div></foreignObject></svg>",
                 "p-"
-            )
-            .is_err()
+            ),
+            Err(SvgSanitizeError::BlockedElement(String::from(
+                "foreignobject"
+            )))
         );
         let cleaned = sanitize_svg(
-            r#"<svg onload="evil()"><defs><marker id="arrow"><path d="M0 0"/></marker></defs><path marker-end="url(#arrow)" onclick="bad()"/><a href="&#106;avascript:alert(1)">x</a><a href="https://example.com">ok</a></svg>"#,
+            r#"<svg onload="evil()"><defs><marker id="arrow"><path d="M0 0"/></marker></defs><path marker-end="url(#arrow)" onclick="bad()"/><a href="&#106;avascript:alert(1)">x</a><a href="//evil.example/x">y</a><a href="https://example.com">ok</a></svg>"#,
             "mmd-7-",
         )
         .unwrap();
@@ -1070,38 +1207,46 @@ mod tests {
         assert!(!cleaned_lower.contains("onload="));
         assert!(!cleaned_lower.contains("onclick="));
         assert!(!cleaned_lower.contains("javascript:"));
+        assert!(!cleaned_lower.contains("evil.example"));
         assert!(cleaned.contains("id=\"mmd-7-arrow\""));
         assert!(cleaned.contains("marker-end=\"url(#mmd-7-arrow)\""));
         assert!(cleaned.contains("href=\"https://example.com\""));
         assert!(cleaned.contains("rel=\"noopener noreferrer\""));
 
-        // Slash-delimited HTML5 tag bypasses, disallowed elements, multi-root payloads, and external <style> urls.
-        assert!(sanitize_svg("<svg/onload=alert(1)></svg>", "p-").is_err());
-        assert!(sanitize_svg("<svg><script/x>alert(1)</script></svg>", "p-").is_err());
-        assert!(
+        assert!(matches!(
+            sanitize_svg("<svg/onload=alert(1)></svg>", "p-"),
+            Err(SvgSanitizeError::InvalidTagName(_))
+        ));
+        assert!(matches!(
+            sanitize_svg("<svg><script/x>alert(1)</script></svg>", "p-"),
+            Err(SvgSanitizeError::InvalidTagName(_))
+        ));
+        assert_eq!(
             sanitize_svg(
                 r#"<svg><image href="https://example.com/x.png"/></svg>"#,
                 "p-"
-            )
-            .is_err()
+            ),
+            Err(SvgSanitizeError::BlockedElement(String::from("image")))
         );
-        assert!(sanitize_svg("<svg></svg><svg></svg>", "p-").is_err());
-        assert!(
+        assert_eq!(
+            sanitize_svg("<svg></svg><svg></svg>", "p-"),
+            Err(SvgSanitizeError::MultipleRootElements)
+        );
+        assert!(matches!(
             sanitize_svg(
                 "<svg><style>rect { fill: url(https://example.com/evil.svg); }</style></svg>",
                 "p-"
-            )
-            .is_err()
-        );
-        assert!(
+            ),
+            Err(SvgSanitizeError::UnsafeStyle(_))
+        ));
+        assert!(matches!(
             sanitize_svg(
                 "<svg><style>rect { background: url(data:image/svg+xml,foo); }</style></svg>",
                 "p-"
-            )
-            .is_err()
-        );
+            ),
+            Err(SvgSanitizeError::UnsafeStyle(_))
+        ));
 
-        // Single-quoted attribute containing `"` must be XML-escaped and never break out into an attribute.
         let escaped_attr = sanitize_svg(
             r#"<svg><rect data-x='a" onload="alert(1)' fill='red" onclick="evil()'/></svg>"#,
             "mmd-9-",
@@ -1116,7 +1261,6 @@ mod tests {
             "expected escaped fill in {escaped_attr}"
         );
 
-        // Safe <style> preserves raw CSS quotes and scopes `url(#...)` fragment references.
         let safe_style = sanitize_svg(
             r#"<svg><style>text { font-family: "Inter", sans-serif; } path { marker-end: url(#arr); }</style></svg>"#,
             "mmd-11-",
@@ -1125,7 +1269,6 @@ mod tests {
         assert!(safe_style.contains(r#"font-family: "Inter", sans-serif;"#));
         assert!(safe_style.contains("url(#mmd-11-arr)"));
 
-        // Non-<a> elements cannot hold external hrefs (only internal #fragment references).
         let use_sanitized = sanitize_svg(
             r##"<svg><use href="https://example.com/evil.svg#x"/><use href="#sym"/></svg>"##,
             "mmd-12-",
@@ -1133,5 +1276,20 @@ mod tests {
         .unwrap();
         assert!(!use_sanitized.contains("https://example.com"));
         assert!(use_sanitized.contains(r##"href="#mmd-12-sym""##));
+
+        // SVG `<a>` links reject whitespace-split schemes and relative paths while keeping http(s)/mailto/#id.
+        let link_sanitized = sanitize_svg(
+            r##"<svg><a href="ht tp://evil.example">ws</a><a href="docs/local.md">rel</a><a href="/assets/x.png">root</a><a href="mailto:dev@example.com">mail</a><a href="HTTPS://example.com/doc">ext</a><a href="#node">frag</a></svg>"##,
+            "mmd-13-",
+        )
+        .unwrap();
+        assert!(!link_sanitized.contains("evil.example"));
+        assert!(!link_sanitized.contains("docs/local.md"));
+        assert!(!link_sanitized.contains("/assets/x.png"));
+        assert!(link_sanitized.contains(r#"href="mailto:dev@example.com""#));
+        assert!(link_sanitized.contains(
+            r#"href="HTTPS://example.com/doc" target="_blank" rel="noopener noreferrer""#
+        ));
+        assert!(link_sanitized.contains(r##"href="#mmd-13-node""##));
     }
 }

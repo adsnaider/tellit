@@ -2252,6 +2252,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tellit-md-render"
+version = "0.1.0"
+dependencies = [
+ "leptos",
+ "mermaid-svg",
+ "pulldown-cmark",
+ "thiserror 2.0.21",
+ "yaml-rust",
+]
+
+[[package]]
 name = "tellit-types"
 version = "0.1.0"
 dependencies = [
@@ -2266,16 +2277,14 @@ version = "0.1.0"
 dependencies = [
  "js-sys",
  "leptos",
- "mermaid-svg",
- "pulldown-cmark",
  "serde",
  "serde_json",
+ "tellit-md-render",
  "tellit-types",
  "thiserror 2.0.21",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
- "yaml-rust",
 ]
 
 [[package]]

@@ -2482,6 +2482,7 @@ pub fn App() -> impl IntoView {
         Memo::new(move |_| ctx.loading_changes.get() && ctx.diff_data.with(Option::is_none));
 
     view! {
+        <tellit_md_render::MarkdownStyles />
         <div class="app-shell">
             <header class="topbar">
                 <div class="topbar-left">

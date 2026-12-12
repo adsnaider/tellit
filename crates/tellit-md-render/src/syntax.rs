@@ -1,6 +1,7 @@
 //! Lightweight pure-Rust syntax tokenizer for Markdown fenced code blocks.
-
-extern crate alloc;
+//!
+//! Splits source code into per-line [`CodeToken`] slices tagged with [`TokenKind`] so code blocks
+//! and Mermaid source fallbacks render highlighted spans without pulling in heavy grammar engines.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -55,7 +56,21 @@ pub struct TokenizedCodeLine {
     pub in_block_comment: bool,
 }
 
-/// Tokenizes multi-line `code` cleanly into per-line syntax token sequences.
+/// Tokenizes multi-line `code` into per-line syntax token sequences.
+///
+/// Tracks `/* ... */` block comments across line boundaries and preserves exact line text when
+/// token texts are concatenated.
+///
+/// # Examples
+///
+/// ```
+/// use tellit_md_render::{TokenKind, tokenize_code_block};
+///
+/// let lines = tokenize_code_block("let n = 42;", Some("rust"));
+/// assert_eq!(lines.len(), 1);
+/// assert!(lines[0].iter().any(|t| t.text == "let" && t.kind == TokenKind::Keyword));
+/// assert!(lines[0].iter().any(|t| t.text == "42" && t.kind == TokenKind::Number));
+/// ```
 #[must_use]
 pub fn tokenize_code_block(code: &str, lang: Option<&str>) -> Vec<Vec<CodeToken>> {
     let lines: Vec<&str> = code.split('\n').collect();
@@ -72,6 +87,21 @@ pub fn tokenize_code_block(code: &str, lang: Option<&str>) -> Vec<Vec<CodeToken>
 }
 
 /// Tokenizes one code line and reports whether a `/* ... */` block comment remains open.
+///
+/// Pass the returned `in_block_comment` flag into the next call when tokenizing lines
+/// incrementally (such as diff-annotated code blocks).
+///
+/// # Examples
+///
+/// ```
+/// use tellit_md_render::{TokenKind, tokenize_code_line};
+///
+/// let first = tokenize_code_line("/* start", Some("rust"), false);
+/// assert!(first.in_block_comment);
+/// let second = tokenize_code_line("end */ let x = 1;", Some("rust"), first.in_block_comment);
+/// assert!(!second.in_block_comment);
+/// assert!(second.tokens.iter().any(|t| t.text == "let" && t.kind == TokenKind::Keyword));
+/// ```
 #[must_use]
 pub fn tokenize_code_line(
     line: &str,
@@ -377,9 +407,10 @@ pub fn render_tokens_view(tokens: Vec<CodeToken>) -> AnyView {
 mod tests {
     use super::*;
 
+    /// Verifies Rust keywords, strings, comments, numbers, and lossless line reconstruction.
     #[test]
     fn tokenizes_rust_strings_comments_keywords_and_preserves_text() {
-        let code = "pub fn demo() {\n    let s = \"hi\"; // note\n    let n = 42;\n}";
+        let code = "pub fn demo() -> MyType {\n    let s = \"hi\"; // note\n    let n = 42;\n}";
         let lines = tokenize_code_block(code, Some("rust"));
         assert_eq!(lines.len(), 4);
 
@@ -393,6 +424,11 @@ mod tests {
             lines[0]
                 .iter()
                 .any(|t| t.text == "pub" && t.kind == TokenKind::Keyword)
+        );
+        assert!(
+            lines[0]
+                .iter()
+                .any(|t| t.text == "MyType" && t.kind == TokenKind::TypeName)
         );
         assert!(
             lines[1]
@@ -411,6 +447,7 @@ mod tests {
         );
     }
 
+    /// Verifies single-quoted strings highlight outside Rust while Rust lifetimes stay plain.
     #[test]
     fn highlights_single_quoted_strings_outside_rust_and_keeps_rust_lifetimes() {
         for lang in [Some("python"), Some("js"), Some("sql"), None] {
@@ -430,6 +467,39 @@ mod tests {
                 .tokens
                 .iter()
                 .any(|t| t.text.contains("static") && t.kind == TokenKind::StringLit)
+        );
+    }
+
+    /// Verifies multi-line block comments, hash comments, and SQL dash comments and keywords.
+    #[test]
+    fn tracks_multiline_block_comments_and_language_specific_syntax() {
+        let block = tokenize_code_block("/* line 1\nline 2 */ let a = 1;", Some("rust"));
+        assert_eq!(block.len(), 2);
+        assert_eq!(block[0][0].kind, TokenKind::Comment);
+        assert_eq!(block[1][0].kind, TokenKind::Comment);
+        assert!(
+            block[1]
+                .iter()
+                .any(|t| t.text == "let" && t.kind == TokenKind::Keyword)
+        );
+
+        let py = tokenize_code_line("x = 1 # comment", Some("python"), false);
+        assert!(
+            py.tokens
+                .iter()
+                .any(|t| t.text == "# comment" && t.kind == TokenKind::Comment)
+        );
+
+        let sql = tokenize_code_line("select id from users -- filter", Some("sql"), false);
+        assert!(
+            sql.tokens
+                .iter()
+                .any(|t| t.text == "select" && t.kind == TokenKind::Keyword)
+        );
+        assert!(
+            sql.tokens
+                .iter()
+                .any(|t| t.text == "-- filter" && t.kind == TokenKind::Comment)
         );
     }
 }

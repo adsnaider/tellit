@@ -1,6 +1,8 @@
-//! YAML frontmatter extraction, canonical comparison, and table presentation for Markdown diffs.
-
-extern crate alloc;
+//! YAML frontmatter extraction, canonical comparison, and Leptos table components.
+//!
+//! Call [`extract_frontmatter`] to separate leading `--- ... ---` metadata from Markdown body
+//! text, [`compute_frontmatter_diff`] to compare two revisions key-by-key, and render them with
+//! [`FrontmatterSnapshotTable`] or [`FrontmatterDiffTable`].
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -46,7 +48,26 @@ impl FrontmatterValue {
         }
     }
 
-    /// Returns a canonical representation independent of key ordering so identical maps compare equal.
+    /// Returns a canonical representation independent of object key order.
+    ///
+    /// Two nested mappings with identical key-value pairs in different source orders produce the
+    /// same canonical key.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tellit_md_render::FrontmatterValue;
+    ///
+    /// let a = FrontmatterValue::Object(vec![
+    ///     (String::from("x"), FrontmatterValue::Integer(1)),
+    ///     (String::from("y"), FrontmatterValue::Integer(2)),
+    /// ]);
+    /// let b = FrontmatterValue::Object(vec![
+    ///     (String::from("y"), FrontmatterValue::Integer(2)),
+    ///     (String::from("x"), FrontmatterValue::Integer(1)),
+    /// ]);
+    /// assert_eq!(a.canonical_key(), b.canonical_key());
+    /// ```
     #[must_use]
     pub fn canonical_key(&self) -> String {
         match self {
@@ -54,7 +75,7 @@ impl FrontmatterValue {
             Self::Bool(b) => alloc::format!("bool:{b}"),
             Self::Integer(i) => alloc::format!("int:{i}"),
             Self::Real(r) => alloc::format!("real:{r}"),
-            Self::String(s) => serde_json::to_string(s).unwrap_or_else(|_| s.clone()),
+            Self::String(s) => alloc::format!("str:{s:?}"),
             Self::Array(items) => {
                 let joined: Vec<String> = items.iter().map(Self::canonical_key).collect();
                 alloc::format!("[{}]", joined.join(","))
@@ -67,7 +88,7 @@ impl FrontmatterValue {
                 pairs.sort_by(|a, b| a.0.cmp(&b.0));
                 let rendered: Vec<String> = pairs
                     .into_iter()
-                    .map(|(k, v)| alloc::format!("{k}:{v}"))
+                    .map(|(k, v)| alloc::format!("{k:?}:{v}"))
                     .collect();
                 alloc::format!("{{{}}}", rendered.join(","))
             }
@@ -136,6 +157,23 @@ fn no_frontmatter(text: &str) -> ExtractedFrontmatter {
 }
 
 /// Parses optional leading YAML frontmatter (`--- ... ---`) out of `text`.
+///
+/// Only accepts a top-level YAML mapping at the very start of `text`. Invalid YAML or non-mapping
+/// documents (such as a leading horizontal rule) leave `text` untouched with `data: None`.
+///
+/// # Examples
+///
+/// ```
+/// use tellit_md_render::{FrontmatterValue, extract_frontmatter};
+///
+/// let extracted = extract_frontmatter("---\ntitle: Guide\n---\n# Body\n");
+/// assert_eq!(
+///     extracted.data,
+///     Some(vec![(String::from("title"), FrontmatterValue::String(String::from("Guide")))])
+/// );
+/// assert_eq!(extracted.content, "# Body\n");
+/// assert_eq!(extracted.raw_lines.len(), 3);
+/// ```
 #[must_use]
 pub fn extract_frontmatter(text: &str) -> ExtractedFrontmatter {
     let Some(split) = split_leading_frontmatter(text) else {
@@ -254,6 +292,20 @@ pub struct FrontmatterDiffEntry {
 }
 
 /// Computes per-key frontmatter differences between `old_data` and `new_data`.
+///
+/// # Examples
+///
+/// ```
+/// use tellit_md_render::{
+///     FrontmatterDiffStatus, compute_frontmatter_diff, extract_frontmatter,
+/// };
+///
+/// let old = extract_frontmatter("---\ntitle: Old\n---\n");
+/// let new = extract_frontmatter("---\ntitle: New\ndraft: false\n---\n");
+/// let diff = compute_frontmatter_diff(old.data.as_deref(), new.data.as_deref());
+/// assert_eq!(diff[0].status, FrontmatterDiffStatus::Modified);
+/// assert_eq!(diff[1].status, FrontmatterDiffStatus::Added);
+/// ```
 #[must_use]
 pub fn compute_frontmatter_diff(
     old_data: Option<&[(String, FrontmatterValue)]>,
@@ -357,7 +409,7 @@ fn render_frontmatter_value(value: Option<&FrontmatterValue>, depth: usize) -> A
     }
 }
 
-/// Renders either a single snapshot table or a Before/After diff table for YAML frontmatter.
+/// Renders a Before/After diff table for YAML frontmatter entries.
 #[component]
 pub fn FrontmatterDiffTable(
     entries: Vec<FrontmatterDiffEntry>,
@@ -418,7 +470,7 @@ pub fn FrontmatterDiffTable(
     .into_any()
 }
 
-/// Renders a single-revision snapshot table for YAML frontmatter in Full Preview mode.
+/// Renders a single-revision snapshot table for YAML frontmatter entries.
 #[component]
 pub fn FrontmatterSnapshotTable(
     entries: Vec<(String, FrontmatterValue)>,
@@ -462,10 +514,10 @@ pub fn FrontmatterSnapshotTable(
 mod tests {
     use super::*;
 
+    /// Verifies frontmatter extraction, canonical key-order-independent diffing, and rejection of horizontal rules.
     #[test]
     fn extracts_and_diffs_yaml_frontmatter_and_rejects_body_rules() {
-        let base_md =
-            "---\ntitle: Old Title\ntags:\n  - a\n  - b\nmeta:\n  x: 1\n  y: 2\n---\n# Hello\n";
+        let base_md = "---\ntitle: Old Title\ntags:\n  - a\n  - b\nmeta:\n  x: 1\n  y: 2\nlegacy: true\n---\n# Hello\n";
         let target_md = "---\ntitle: New Title\ntags:\n  - a\n  - b\nmeta:\n  y: 2\n  x: 1\nauthor: alice\n---\n# Hello\n";
 
         let old_ext = extract_frontmatter(base_md);
@@ -481,6 +533,7 @@ mod tests {
         assert_eq!(status_of("tags"), Some(FrontmatterDiffStatus::Unchanged));
         assert_eq!(status_of("meta"), Some(FrontmatterDiffStatus::Unchanged));
         assert_eq!(status_of("author"), Some(FrontmatterDiffStatus::Added));
+        assert_eq!(status_of("legacy"), Some(FrontmatterDiffStatus::Removed));
 
         let plain = "# Heading\n\n---\nNot frontmatter\n";
         assert!(extract_frontmatter(plain).data.is_none());
@@ -496,5 +549,43 @@ mod tests {
         assert!(comment_ext.data.is_none());
         assert_eq!(comment_ext.content, comment_wrapped);
         assert!(comment_ext.raw_lines.is_empty());
+    }
+
+    /// Verifies CRLF line endings, empty frontmatter fences, and one-sided diffs.
+    #[test]
+    fn handles_crlf_empty_fences_and_one_sided_diffs() {
+        let empty = extract_frontmatter("---\r\n---\r\n# Body\r\n");
+        assert!(empty.data.is_none());
+        assert_eq!(empty.content, "# Body\r\n");
+        assert_eq!(empty.raw_lines, alloc::vec!["---", "---"]);
+
+        let crlf = extract_frontmatter("---\r\ntitle: CRLF\r\n---\r\nBody\r\n");
+        assert_eq!(
+            crlf.data,
+            Some(alloc::vec![(
+                String::from("title"),
+                FrontmatterValue::String(String::from("CRLF")),
+            )])
+        );
+        assert_eq!(crlf.content, "Body\r\n");
+
+        let added = compute_frontmatter_diff(None, crlf.data.as_deref());
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0].status, FrontmatterDiffStatus::Added);
+
+        let removed = compute_frontmatter_diff(crlf.data.as_deref(), None);
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].status, FrontmatterDiffStatus::Removed);
+
+        assert!(compute_frontmatter_diff(None, None).is_empty());
+    }
+
+    /// Verifies canonical keys distinguish scalar types such as `"null"` vs YAML `null`.
+    #[test]
+    fn canonical_key_distinguishes_string_null_from_yaml_null() {
+        assert_ne!(
+            FrontmatterValue::Null.canonical_key(),
+            FrontmatterValue::String(String::from("null")).canonical_key()
+        );
     }
 }

@@ -1,0 +1,12 @@
+[package]
+name = "tellit-md-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+leptos = { version = "0.8", features = ["csr"] }
+mermaid-svg = "0.7"
+pulldown-cmark = { version = "0.13", default-features = false }
+thiserror.workspace = true
+yaml-rust = "0.4"

@@ -2290,6 +2290,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "tellit-md-ui"
+version = "0.1.0"
+dependencies = [
+ "js-sys",
+ "leptos",
+ "serde_json",
+ "tellit-md-render",
+ "tellit-md-types",
+ "thiserror 2.0.21",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
 name = "tellit-types"
 version = "0.1.0"
 dependencies = [

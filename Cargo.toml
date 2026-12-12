@@ -4,6 +4,7 @@ members = [
     "crates/tellit-md",
     "crates/tellit-md-render",
     "crates/tellit-md-types",
+    "crates/tellit-md-ui",
     "crates/tellit-types",
     "crates/tellit-ui",
 ]
@@ -70,4 +71,7 @@ lto = "thin"
 codegen-units = 1
 
 [profile.release.package.tellit-ui]
+opt-level = "s"
+
+[profile.release.package.tellit-md-ui]
 opt-level = "s"

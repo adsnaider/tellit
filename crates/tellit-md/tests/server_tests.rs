@@ -785,3 +785,75 @@ async fn watch_streams_in_place_atomic_rename_delete_recovery_and_ignores_siblin
         .expect("server with active watcher should shut down cleanly")
         .unwrap();
 }
+
+/// Verifies `GET /` serves the embedded `tellit-md-ui` Trunk bundle when built, or fallback HTML otherwise.
+#[tokio::test]
+async fn embedded_ui_bundle_smoke_test() {
+    let dir = tempdir().unwrap();
+    let md_path = dir.path().join("README.md");
+    fs::write(&md_path, "# Embedded smoke test\n").unwrap();
+
+    let server = start_server(
+        ServerConfig::new(md_path)
+            .with_port(Some(0))
+            .with_web_dir(None)
+            .with_keep_alive(true)
+            .with_quiet(true),
+    )
+    .await
+    .unwrap();
+
+    let client = reqwest::Client::new();
+    let root = client.get(&server.url).send().await.unwrap();
+    assert_eq!(root.status(), StatusCode::OK);
+    assert_eq!(
+        header_str(&root, CONTENT_TYPE),
+        Some("text/html; charset=utf-8")
+    );
+    assert_eq!(
+        header_str(&root, CACHE_CONTROL),
+        Some("no-cache, no-store, must-revalidate")
+    );
+    let html = root.text().await.unwrap();
+
+    let dist_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("tellit-md-ui")
+        .join("dist");
+    if dist_dir.join("index.html").is_file() {
+        assert!(
+            !html.contains("tellit-md UI bundle is not built yet"),
+            "expected built Trunk index.html to be embedded"
+        );
+        assert!(html.contains("tellit-md"));
+
+        let mut checked_asset = false;
+        for entry in fs::read_dir(&dist_dir).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".js") || name.ends_with(".wasm") || name.ends_with(".css") {
+                let asset_resp = client
+                    .get(format!("{}/{name}", server.url))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    asset_resp.status(),
+                    StatusCode::OK,
+                    "failed to serve embedded {name}"
+                );
+                assert_eq!(
+                    header_str(&asset_resp, CACHE_CONTROL),
+                    Some("public, max-age=31536000, immutable"),
+                    "expected immutable cache header for hashed {name}"
+                );
+                checked_asset = true;
+            }
+        }
+        assert!(checked_asset, "expected at least one built asset in dist/");
+    } else {
+        assert!(html.contains("tellit-md UI bundle is not built yet"));
+    }
+
+    server.shutdown();
+    server.wait().await.unwrap();
+}

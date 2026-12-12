@@ -130,6 +130,80 @@ impl FromStr for HeartbeatEvent {
     }
 }
 
+/// Server-Sent Events data payload emitted by `GET /api/watch`.
+///
+/// # Examples
+///
+/// ```
+/// use core::str::FromStr;
+/// use tellit_md_types::DocumentWatchEvent;
+///
+/// assert_eq!(DocumentWatchEvent::Connected.as_str(), "connected");
+/// assert_eq!(DocumentWatchEvent::from_str("changed")?, DocumentWatchEvent::Changed);
+/// assert_eq!(DocumentWatchEvent::from_str("deleted")?, DocumentWatchEvent::Deleted);
+/// # Ok::<(), tellit_md_types::UnknownDocumentWatchEvent>(())
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DocumentWatchEvent {
+    /// Initial event sent immediately when a browser tab subscribes to `/api/watch`.
+    Connected,
+    /// Target Markdown file was modified or recreated on disk; client should re-fetch `/api/document`.
+    Changed,
+    /// Target Markdown file was removed from disk.
+    Deleted,
+}
+
+impl DocumentWatchEvent {
+    /// Returns the wire-format SSE `data:` payload string for this event.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tellit_md_types::DocumentWatchEvent;
+    ///
+    /// assert_eq!(DocumentWatchEvent::Connected.as_str(), "connected");
+    /// assert_eq!(DocumentWatchEvent::Changed.as_str(), "changed");
+    /// assert_eq!(DocumentWatchEvent::Deleted.as_str(), "deleted");
+    /// ```
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Connected => "connected",
+            Self::Changed => "changed",
+            Self::Deleted => "deleted",
+        }
+    }
+}
+
+impl fmt::Display for DocumentWatchEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Error returned when parsing an unrecognized `/api/watch` event payload.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("unrecognized document watch event payload: {payload:?}")]
+pub struct UnknownDocumentWatchEvent {
+    /// Raw SSE `data:` string that did not match any known [`DocumentWatchEvent`].
+    pub payload: String,
+}
+
+impl FromStr for DocumentWatchEvent {
+    type Err = UnknownDocumentWatchEvent;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "connected" => Ok(Self::Connected),
+            "changed" => Ok(Self::Changed),
+            "deleted" => Ok(Self::Deleted),
+            other => Err(UnknownDocumentWatchEvent {
+                payload: String::from(other),
+            }),
+        }
+    }
+}
+
 /// JSON error body returned by `/api/*` endpoints on failure.
 ///
 /// # Examples
@@ -188,6 +262,32 @@ mod tests {
             HeartbeatEvent::from_str("unexpected"),
             Err(UnknownHeartbeatEvent {
                 payload: String::from("unexpected"),
+            })
+        );
+    }
+
+    /// Verifies `DocumentWatchEvent` formatting, parsing, and unknown payload rejection.
+    #[test]
+    fn document_watch_event_parses_known_and_rejects_unknown_payloads() {
+        assert_eq!(DocumentWatchEvent::Connected.to_string(), "connected");
+        assert_eq!(DocumentWatchEvent::Changed.to_string(), "changed");
+        assert_eq!(DocumentWatchEvent::Deleted.to_string(), "deleted");
+        assert_eq!(
+            DocumentWatchEvent::from_str("  changed \n"),
+            Ok(DocumentWatchEvent::Changed)
+        );
+        assert_eq!(
+            DocumentWatchEvent::from_str("deleted"),
+            Ok(DocumentWatchEvent::Deleted)
+        );
+        assert_eq!(
+            DocumentWatchEvent::from_str("connected"),
+            Ok(DocumentWatchEvent::Connected)
+        );
+        assert_eq!(
+            DocumentWatchEvent::from_str("unknown"),
+            Err(UnknownDocumentWatchEvent {
+                payload: String::from("unknown"),
             })
         );
     }

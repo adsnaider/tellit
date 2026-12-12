@@ -10,7 +10,7 @@ use reqwest::header::{
     CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS,
 };
 use tellit_md::{MAX_FILE_BYTES, ServerConfig, ServerError, start_server};
-use tellit_md_types::{ApiErrorResponse, DocumentResponse, HeartbeatEvent};
+use tellit_md_types::{ApiErrorResponse, DocumentResponse, DocumentWatchEvent, HeartbeatEvent};
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -21,6 +21,32 @@ fn extract_sse_heartbeat_events(raw: &str) -> Vec<HeartbeatEvent> {
         .filter_map(|line| line.strip_prefix("data:"))
         .filter_map(|payload| HeartbeatEvent::from_str(payload.trim()).ok())
         .collect()
+}
+
+/// Extracts recognized [`DocumentWatchEvent`] payloads from raw SSE frames.
+fn extract_sse_watch_events(raw: &str) -> Vec<DocumentWatchEvent> {
+    raw.lines()
+        .filter_map(|line| line.strip_prefix("data:"))
+        .filter_map(|payload| DocumentWatchEvent::from_str(payload.trim()).ok())
+        .collect()
+}
+
+/// Reads SSE chunks until the next recognized [`DocumentWatchEvent`] arrives or `timeout` elapses.
+async fn next_watch_event(
+    resp: &mut reqwest::Response,
+    timeout: Duration,
+) -> Option<DocumentWatchEvent> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    while tokio::time::Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let chunk = tokio::time::timeout(remaining, resp.chunk()).await.ok()?;
+        let bytes = chunk.ok()??;
+        let events = extract_sse_watch_events(&String::from_utf8_lossy(&bytes));
+        if let Some(ev) = events.into_iter().next() {
+            return Some(ev);
+        }
+    }
+    None
 }
 
 /// Sends a raw HTTP/1.1 GET request over TCP without client-side URL normalization.
@@ -617,5 +643,145 @@ async fn heartbeat_multi_tab_and_reconnect_cancels_stale_grace_timer() {
     tokio::time::timeout(Duration::from_secs(2), server.wait())
         .await
         .expect("server should shut down after last tab disconnects")
+        .unwrap();
+}
+
+/// Verifies `GET /api/watch` detects in-place writes, atomic renames, deletion, recreation,
+/// ignores unrelated sibling edits, and increments `DocumentResponse.revision`.
+#[tokio::test]
+async fn watch_streams_in_place_atomic_rename_delete_recovery_and_ignores_siblings() {
+    let dir = tempdir().unwrap();
+    let md_path = dir.path().join("README.md");
+    fs::write(&md_path, "# Initial\n").unwrap();
+
+    let server = start_server(
+        ServerConfig::new(md_path.clone())
+            .with_port(Some(0))
+            .with_keep_alive(true)
+            .with_quiet(true),
+    )
+    .await
+    .unwrap();
+
+    let client = reqwest::Client::new();
+    let mut watch_resp = client
+        .get(format!("{}/api/watch", server.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(watch_resp.status(), StatusCode::OK);
+    assert_eq!(
+        header_str(&watch_resp, CACHE_CONTROL),
+        Some("no-cache, no-transform")
+    );
+    assert!(
+        header_str(&watch_resp, CONTENT_TYPE)
+            .unwrap_or_default()
+            .starts_with("text/event-stream")
+    );
+
+    assert_eq!(
+        next_watch_event(&mut watch_resp, Duration::from_secs(2)).await,
+        Some(DocumentWatchEvent::Connected)
+    );
+
+    let initial_doc: DocumentResponse = client
+        .get(format!("{}/api/document", server.url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(initial_doc.revision, 1);
+
+    // Unrelated sibling file edit must NOT emit a watch event or bump revision.
+    fs::write(dir.path().join("sibling.md"), "unrelated edit").unwrap();
+    assert_eq!(
+        next_watch_event(&mut watch_resp, Duration::from_millis(350)).await,
+        None,
+        "unrelated sibling edit should not trigger /api/watch"
+    );
+    let after_sibling: DocumentResponse = client
+        .get(format!("{}/api/document", server.url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after_sibling.revision, 1);
+
+    // 1. In-place write triggers Changed and bumps revision.
+    fs::write(&md_path, "# Updated in place\n").unwrap();
+    assert_eq!(
+        next_watch_event(&mut watch_resp, Duration::from_secs(2)).await,
+        Some(DocumentWatchEvent::Changed)
+    );
+    let doc_v2: DocumentResponse = client
+        .get(format!("{}/api/document", server.url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(doc_v2.revision > initial_doc.revision);
+    assert_eq!(doc_v2.content, "# Updated in place\n");
+
+    // 2. Atomic temp-file rename triggers Changed (not Deleted) and bumps revision.
+    let tmp_path = dir.path().join(".README.md.tmp");
+    fs::write(&tmp_path, "# Atomic rename\n").unwrap();
+    fs::rename(&tmp_path, &md_path).unwrap();
+    assert_eq!(
+        next_watch_event(&mut watch_resp, Duration::from_secs(2)).await,
+        Some(DocumentWatchEvent::Changed)
+    );
+    let doc_v3: DocumentResponse = client
+        .get(format!("{}/api/document", server.url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(doc_v3.revision > doc_v2.revision);
+    assert_eq!(doc_v3.content, "# Atomic rename\n");
+
+    // 3. Deleting the file triggers Deleted.
+    fs::remove_file(&md_path).unwrap();
+    assert_eq!(
+        next_watch_event(&mut watch_resp, Duration::from_secs(2)).await,
+        Some(DocumentWatchEvent::Deleted)
+    );
+    let deleted_resp = client
+        .get(format!("{}/api/document", server.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deleted_resp.status(), StatusCode::NOT_FOUND);
+
+    // 4. Recreating the file triggers Changed and restores /api/document with higher revision.
+    fs::write(&md_path, "# Recreated\n").unwrap();
+    assert_eq!(
+        next_watch_event(&mut watch_resp, Duration::from_secs(2)).await,
+        Some(DocumentWatchEvent::Changed)
+    );
+    let doc_v4: DocumentResponse = client
+        .get(format!("{}/api/document", server.url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(doc_v4.revision > doc_v3.revision);
+    assert_eq!(doc_v4.content, "# Recreated\n");
+
+    drop(watch_resp);
+    server.shutdown();
+    tokio::time::timeout(Duration::from_secs(2), server.wait())
+        .await
+        .expect("server with active watcher should shut down cleanly")
         .unwrap();
 }

@@ -2258,6 +2258,7 @@ dependencies = [
  "axum",
  "clap",
  "mime_guess",
+ "notify",
  "open",
  "reqwest",
  "rust-embed",

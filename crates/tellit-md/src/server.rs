@@ -1,8 +1,9 @@
 //! Local `axum` HTTP and Server-Sent Events server backing `tellit-md`.
 //!
 //! Serves a single local Markdown document at `GET /api/document`, sandboxed relative assets at
-//! `GET /api/assets/{*path}`, tab-lifecycle heartbeats at `GET /api/heartbeat`, and the embedded
-//! Leptos WebAssembly frontend (or an external directory via `TELLIT_MD_WEB_DIR`).
+//! `GET /api/assets/{*path}`, live file-change events at `GET /api/watch`, tab-lifecycle
+//! heartbeats at `GET /api/heartbeat`, and the embedded Leptos WebAssembly frontend (or an
+//! external directory via `TELLIT_MD_WEB_DIR`).
 //!
 //! # Examples
 //!
@@ -20,6 +21,7 @@
 //! ```
 
 mod assets;
+mod watch;
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -36,7 +38,7 @@ use std::path::{Path, PathBuf};
 
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{HeaderValue, StatusCode, header};
-use axum::response::sse::{Event, Sse};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -51,6 +53,7 @@ use self::assets::{
     DocumentAssetError, into_document_asset_response, into_ui_response, load_document_asset,
     load_ui_asset, read_regular_file_bounded,
 };
+use self::watch::DocumentWatchHub;
 
 /// Default preferred TCP port when `--port` is not specified.
 pub const DEFAULT_PORT: u16 = 4967;
@@ -63,6 +66,7 @@ pub const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 const DEFAULT_DISCONNECT_GRACE: Duration = Duration::from_millis(250);
+const WATCH_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
 const API_NO_STORE_CACHE: &str = "no-cache, no-store";
 
 /// Errors returned when validating the target file, configuring, binding, or running `tellit-md`.
@@ -445,6 +449,7 @@ impl RunningServer {
 
 struct AppState {
     target: ValidatedTarget,
+    watch: Arc<DocumentWatchHub>,
     web_dir: Option<PathBuf>,
     keep_alive: bool,
     heartbeat_interval: Duration,
@@ -670,7 +675,7 @@ async fn get_document(State(state): State<Arc<AppState>>) -> Response {
         file_name: state.target.file_name.clone(),
         display_path: state.target.display_path.clone(),
         content,
-        revision: 1,
+        revision: state.watch.revision(),
     };
     let mut resp = (StatusCode::OK, Json(payload)).into_response();
     resp.headers_mut().insert(
@@ -704,6 +709,18 @@ async fn get_heartbeat(State(state): State<Arc<AppState>>) -> Response {
     response
 }
 
+async fn get_watch(State(state): State<Arc<AppState>>) -> Response {
+    let stream = state.watch.subscribe();
+    let mut response = Sse::new(stream)
+        .keep_alive(KeepAlive::new().interval(WATCH_KEEP_ALIVE_INTERVAL))
+        .into_response();
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache, no-transform"),
+    );
+    response
+}
+
 async fn get_index(State(state): State<Arc<AppState>>) -> Response {
     let asset = load_ui_asset("index.html", state.web_dir.as_deref()).await;
     into_ui_response(asset)
@@ -724,6 +741,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/assets/", get(get_empty_document_asset))
         .route("/api/assets/{*path}", get(get_document_asset))
         .route("/api/heartbeat", get(get_heartbeat))
+        .route("/api/watch", get(get_watch))
         .route("/", get(get_index))
         .route("/index.html", get(get_index))
         .route("/{*path}", get(get_static_asset))
@@ -743,8 +761,10 @@ pub async fn start_server(config: ServerConfig) -> Result<RunningServer, ServerE
     let port = bound.addr.port();
 
     let (shutdown_tx, mut shutdown_rx) = tokio_watch::channel(false);
+    let watch = DocumentWatchHub::start(target.clone(), shutdown_tx.clone(), config.quiet);
     let state = Arc::new(AppState {
         target: target.clone(),
+        watch,
         web_dir: config.web_dir,
         keep_alive: config.keep_alive,
         heartbeat_interval: config.heartbeat_interval,

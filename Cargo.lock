@@ -2252,6 +2252,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "tellit-md"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "clap",
+ "mime_guess",
+ "open",
+ "reqwest",
+ "rust-embed",
+ "tellit-md-types",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-stream",
+]
+
+[[package]]
 name = "tellit-md-render"
 version = "0.1.0"
 dependencies = [
@@ -2260,6 +2277,15 @@ dependencies = [
  "pulldown-cmark",
  "thiserror 2.0.21",
  "yaml-rust",
+]
+
+[[package]]
+name = "tellit-md-types"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

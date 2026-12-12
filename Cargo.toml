@@ -1,13 +1,17 @@
 [workspace]
 members = [
     ".",
+    "crates/tellit-md",
     "crates/tellit-md-render",
+    "crates/tellit-md-types",
     "crates/tellit-types",
     "crates/tellit-ui",
 ]
 default-members = [
     ".",
+    "crates/tellit-md",
     "crates/tellit-md-render",
+    "crates/tellit-md-types",
     "crates/tellit-types",
 ]
 resolver = "3"
@@ -21,6 +25,7 @@ license = "MIT"
 serde = { version = "1.0", default-features = false, features = ["alloc", "derive"] }
 serde_json = "1.0"
 tellit-md-render = { path = "crates/tellit-md-render" }
+tellit-md-types = { path = "crates/tellit-md-types" }
 tellit-types = { path = "crates/tellit-types" }
 thiserror = { version = "2.0", default-features = false }
 wasm-bindgen = "=0.2.129"

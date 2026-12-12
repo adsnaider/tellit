@@ -1,0 +1,24 @@
+[package]
+name = "tellit-md"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "tellit-md"
+path = "src/main.rs"
+
+[dependencies]
+axum = "0.8"
+clap = { version = "4.6.7", features = ["derive"] }
+mime_guess = "2.0"
+open = "5.4"
+rust-embed = { version = "8.14", features = ["debug-embed"] }
+tellit-md-types.workspace = true
+thiserror = { workspace = true, features = ["std"] }
+tokio = { version = "1.44", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-stream = "0.1"
+
+[dev-dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
+tempfile = "3.17"

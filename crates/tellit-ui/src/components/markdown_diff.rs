@@ -2,6 +2,7 @@
 
 pub mod comments;
 pub mod scroll_anchor;
+mod structure;
 
 extern crate alloc;
 
@@ -16,14 +17,12 @@ use tellit_md_render::{
     AnnotationSide, BelowRenderer, FrontmatterDiffStatus, FrontmatterDiffTable,
     FrontmatterSnapshotTable, LeafDecoration, LeafDecorator, LeafTarget, MarkdownDocument,
     MarkdownLeafKind, MermaidDiagramBlock, MermaidDiffBlock, MermaidDiffLine, MermaidDiffLineKind,
-    MermaidDiffStatus, RenderOptions, SourceLineAttrs, SourceLineRange, compute_frontmatter_diff,
-    extract_frontmatter, is_mermaid_lang, range_from_line_numbers,
+    MermaidDiffStatus, RenderOptions, SourceLineAttrs, SourceLineRange, TableDiffBlock,
+    compute_frontmatter_diff, extract_frontmatter, is_mermaid_lang, range_from_line_numbers,
     reconstruct_mermaid_diff_sources, render_markdown_with_table_annotated, render_tokens_view,
     tokenize_code_line,
 };
-use tellit_types::{
-    CommentSide, DiffFile, DiffLineKind, FileStatus, JjCommentThread, LineRangeSpec,
-};
+use tellit_types::{CommentSide, DiffFile, FileStatus, JjCommentThread, LineRangeSpec};
 use web_sys::MouseEvent;
 
 use crate::api;
@@ -35,6 +34,11 @@ use crate::components::markdown_diff::comments::{
     assign_threads_to_leaves, composer_host_leaf_id, extend_composer_range_on_shift_click,
     extract_markdown_source_snippet, filter_markdown_threads, format_leaf_action_label,
     is_leaf_selected_by_composer,
+};
+use crate::components::markdown_diff::structure::{
+    DocStructure, FrontmatterStripInput, PreviewBlockKind, PreviewRenderBlock,
+    build_preview_blocks, build_render_blocks_with_context, extract_doc_structure,
+    strip_frontmatter_blocks_with_counts,
 };
 use crate::components::text_diff::expanded::MergedChunk;
 use crate::components::text_diff::{
@@ -51,376 +55,6 @@ pub enum MarkdownTab {
     Full,
     /// Raw unified/split text diff view with inline review commenting.
     Code,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PreviewBlockKind {
-    Add,
-    Delete,
-    Change,
-    Context,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct PreviewSourceLine {
-    content: String,
-    old_line: Option<u32>,
-    new_line: Option<u32>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct PreviewBlock {
-    chunk_index: usize,
-    kind: PreviewBlockKind,
-    lines: Vec<PreviewSourceLine>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct PreviewCodeLine {
-    kind: PreviewBlockKind,
-    content: String,
-    old_line: Option<u32>,
-    new_line: Option<u32>,
-}
-
-impl PreviewCodeLine {
-    fn display_line(&self) -> Option<u32> {
-        self.new_line.or(self.old_line)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum PreviewRenderBlock {
-    Markdown {
-        kind: PreviewBlockKind,
-        lines: Vec<PreviewSourceLine>,
-    },
-    FencedCode {
-        lang: Option<String>,
-        lines: Vec<PreviewCodeLine>,
-        old_line_range: Option<SourceLineRange>,
-        new_line_range: Option<SourceLineRange>,
-    },
-}
-
-#[derive(Debug, Clone)]
-struct FenceInfo {
-    marker: char,
-    length: usize,
-    open_line: PreviewSourceLine,
-    lang: Option<String>,
-}
-
-fn append_preview_line(
-    blocks: &mut Vec<PreviewBlock>,
-    chunk_index: usize,
-    kind: PreviewBlockKind,
-    line: PreviewSourceLine,
-) {
-    if let Some(last) = blocks.last_mut()
-        && last.chunk_index == chunk_index
-        && last.kind == kind
-    {
-        last.lines.push(line);
-        return;
-    }
-    blocks.push(PreviewBlock {
-        chunk_index,
-        kind,
-        lines: alloc::vec![line],
-    });
-}
-
-fn flush_deletes(
-    blocks: &mut Vec<PreviewBlock>,
-    chunk_index: usize,
-    pending: &mut Vec<PreviewSourceLine>,
-) {
-    for line in pending.drain(..) {
-        append_preview_line(blocks, chunk_index, PreviewBlockKind::Delete, line);
-    }
-}
-
-fn build_preview_blocks(chunks: &[MergedChunk]) -> Vec<PreviewBlock> {
-    let mut blocks = Vec::new();
-    let mut pending_deletes = Vec::new();
-    let mut in_change = false;
-
-    for (chunk_index, chunk) in chunks.iter().enumerate() {
-        for line in chunk.iter_lines() {
-            let src_line = PreviewSourceLine {
-                content: line.content.clone(),
-                old_line: line.old_line_number,
-                new_line: line.new_line_number,
-            };
-            match line.kind {
-                DiffLineKind::Delete => {
-                    pending_deletes.push(src_line);
-                }
-                DiffLineKind::Add => {
-                    if !pending_deletes.is_empty() {
-                        flush_deletes(&mut blocks, chunk_index, &mut pending_deletes);
-                        in_change = true;
-                    }
-                    let kind = if in_change {
-                        PreviewBlockKind::Change
-                    } else {
-                        PreviewBlockKind::Add
-                    };
-                    append_preview_line(&mut blocks, chunk_index, kind, src_line);
-                }
-                DiffLineKind::Context => {
-                    flush_deletes(&mut blocks, chunk_index, &mut pending_deletes);
-                    in_change = false;
-                    append_preview_line(
-                        &mut blocks,
-                        chunk_index,
-                        PreviewBlockKind::Context,
-                        src_line,
-                    );
-                }
-            }
-        }
-        flush_deletes(&mut blocks, chunk_index, &mut pending_deletes);
-        in_change = false;
-    }
-
-    blocks
-}
-
-fn strip_frontmatter_blocks(
-    blocks: Vec<PreviewBlock>,
-    base_lines: &[String],
-    target_lines: &[String],
-) -> Vec<PreviewBlock> {
-    if base_lines.is_empty() && target_lines.is_empty() {
-        return blocks;
-    }
-
-    let mut base_idx = 0usize;
-    let mut target_idx = 0usize;
-    let mut stripping = true;
-    let mut result = Vec::new();
-
-    for block in blocks {
-        if !stripping {
-            result.push(block);
-            continue;
-        }
-
-        let mut kept = Vec::new();
-        for src_line in block.lines {
-            if !stripping {
-                kept.push(src_line);
-                continue;
-            }
-            let line = src_line
-                .content
-                .strip_suffix('\r')
-                .unwrap_or(&src_line.content);
-            let base_matches = base_lines.get(base_idx).is_some_and(|b| b == line);
-            let target_matches = target_lines.get(target_idx).is_some_and(|t| t == line);
-
-            let matched = match block.kind {
-                PreviewBlockKind::Delete => {
-                    if base_matches {
-                        base_idx += 1;
-                    }
-                    base_matches
-                }
-                PreviewBlockKind::Add | PreviewBlockKind::Change => {
-                    if target_matches {
-                        target_idx += 1;
-                    }
-                    target_matches
-                }
-                PreviewBlockKind::Context => {
-                    let ok = (base_lines.is_empty() || base_matches)
-                        && (target_lines.is_empty() || target_matches);
-                    if ok {
-                        if base_matches {
-                            base_idx += 1;
-                        }
-                        if target_matches {
-                            target_idx += 1;
-                        }
-                    }
-                    ok
-                }
-            };
-
-            if !matched {
-                stripping = false;
-                kept.push(src_line);
-                continue;
-            }
-
-            if base_idx >= base_lines.len() && target_idx >= target_lines.len() {
-                stripping = false;
-            }
-        }
-
-        if !kept.is_empty() {
-            result.push(PreviewBlock {
-                chunk_index: block.chunk_index,
-                kind: block.kind,
-                lines: kept,
-            });
-        }
-    }
-
-    result
-}
-
-fn parse_fence_start(open_line: &PreviewSourceLine) -> Option<FenceInfo> {
-    let line = open_line.content.as_str();
-    let trimmed = line
-        .strip_prefix("   ")
-        .or_else(|| line.strip_prefix("  "))
-        .or_else(|| line.strip_prefix(' '))
-        .unwrap_or(line);
-    let first = trimmed.chars().next()?;
-    if first != '`' && first != '~' {
-        return None;
-    }
-    let count = trimmed.chars().take_while(|&c| c == first).count();
-    if count < 3 {
-        return None;
-    }
-    let rest = &trimmed[count..];
-    if first == '`' && rest.contains('`') {
-        return None;
-    }
-    let lang = rest
-        .split_whitespace()
-        .next()
-        .filter(|s| !s.is_empty())
-        .map(String::from);
-    Some(FenceInfo {
-        marker: first,
-        length: count,
-        open_line: open_line.clone(),
-        lang,
-    })
-}
-
-fn is_fence_end(line: &str, fence: &FenceInfo) -> bool {
-    let trimmed = line.trim();
-    if trimmed.len() < fence.length {
-        return false;
-    }
-    trimmed.chars().all(|c| c == fence.marker) && trimmed.chars().count() >= fence.length
-}
-
-fn build_render_blocks(blocks: Vec<PreviewBlock>) -> Vec<PreviewRenderBlock> {
-    let mut out = Vec::new();
-    let mut current_md: Option<(PreviewBlockKind, Vec<PreviewSourceLine>)> = None;
-    let mut current_fence: Option<(FenceInfo, Vec<PreviewCodeLine>)> = None;
-    let mut active_chunk_index: Option<usize> = None;
-
-    let flush_md =
-        |out: &mut Vec<PreviewRenderBlock>,
-         current_md: &mut Option<(PreviewBlockKind, Vec<PreviewSourceLine>)>| {
-            if let Some((kind, lines)) = current_md.take() {
-                out.push(PreviewRenderBlock::Markdown { kind, lines });
-            }
-        };
-
-    let push_md_line = |out: &mut Vec<PreviewRenderBlock>,
-                        current_md: &mut Option<(PreviewBlockKind, Vec<PreviewSourceLine>)>,
-                        kind: PreviewBlockKind,
-                        line: PreviewSourceLine| {
-        if let Some((cur_kind, lines)) = current_md.as_mut()
-            && *cur_kind == kind
-        {
-            lines.push(line);
-            return;
-        }
-        flush_md(out, current_md);
-        *current_md = Some((kind, alloc::vec![line]));
-    };
-
-    let flush_fence = |out: &mut Vec<PreviewRenderBlock>,
-                       current_md: &mut Option<(PreviewBlockKind, Vec<PreviewSourceLine>)>,
-                       current_fence: &mut Option<(FenceInfo, Vec<PreviewCodeLine>)>,
-                       closing: Option<PreviewSourceLine>| {
-        let Some((fence, lines)) = current_fence.take() else {
-            return;
-        };
-        let only_ctx = lines.iter().all(|l| l.kind == PreviewBlockKind::Context);
-        if only_ctx && let Some(close_line) = closing {
-            push_md_line(out, current_md, PreviewBlockKind::Context, fence.open_line);
-            for l in lines {
-                push_md_line(
-                    out,
-                    current_md,
-                    PreviewBlockKind::Context,
-                    PreviewSourceLine {
-                        content: l.content,
-                        old_line: l.old_line,
-                        new_line: l.new_line,
-                    },
-                );
-            }
-            push_md_line(out, current_md, PreviewBlockKind::Context, close_line);
-        } else {
-            let mut old_nums = Vec::with_capacity(lines.len() + 2);
-            let mut new_nums = Vec::with_capacity(lines.len() + 2);
-            old_nums.push(fence.open_line.old_line);
-            new_nums.push(fence.open_line.new_line);
-            for l in &lines {
-                old_nums.push(l.old_line);
-                new_nums.push(l.new_line);
-            }
-            if let Some(ref c) = closing {
-                old_nums.push(c.old_line);
-                new_nums.push(c.new_line);
-            }
-            let old_line_range = range_from_line_numbers(&old_nums);
-            let new_line_range = range_from_line_numbers(&new_nums);
-            flush_md(out, current_md);
-            out.push(PreviewRenderBlock::FencedCode {
-                lang: fence.lang,
-                lines,
-                old_line_range,
-                new_line_range,
-            });
-        }
-    };
-
-    for block in blocks {
-        if active_chunk_index.is_some_and(|prev| prev != block.chunk_index) {
-            flush_fence(&mut out, &mut current_md, &mut current_fence, None);
-            flush_md(&mut out, &mut current_md);
-        }
-        active_chunk_index = Some(block.chunk_index);
-
-        for line in block.lines {
-            if let Some((ref fence, ref mut fence_lines)) = current_fence {
-                if is_fence_end(&line.content, fence) {
-                    flush_fence(&mut out, &mut current_md, &mut current_fence, Some(line));
-                } else {
-                    fence_lines.push(PreviewCodeLine {
-                        kind: block.kind,
-                        content: line.content,
-                        old_line: line.old_line,
-                        new_line: line.new_line,
-                    });
-                }
-                continue;
-            }
-            if let Some(fence) = parse_fence_start(&line) {
-                flush_md(&mut out, &mut current_md);
-                current_fence = Some((fence, Vec::new()));
-                continue;
-            }
-            push_md_line(&mut out, &mut current_md, block.kind, line);
-        }
-    }
-
-    flush_fence(&mut out, &mut current_md, &mut current_fence, None);
-    flush_md(&mut out, &mut current_md);
-    out
 }
 
 fn is_non_renderable_md_line(line: &str) -> bool {
@@ -760,7 +394,6 @@ fn render_frontmatter_for_diff(
     base_content: Option<&str>,
     target_content: Option<&str>,
     file_status: FileStatus,
-    diff_starts_at_top: bool,
     decorator: Option<LeafDecorator>,
 ) -> FrontmatterDiffRender {
     let base_ext = base_content.map(extract_frontmatter);
@@ -775,7 +408,7 @@ fn render_frontmatter_for_diff(
     };
 
     if can_diff {
-        let strip_base = if !diff_starts_at_top || file_status == FileStatus::Added {
+        let strip_base = if file_status == FileStatus::Added {
             Vec::new()
         } else {
             base_ext
@@ -783,7 +416,7 @@ fn render_frontmatter_for_diff(
                 .map(|e| e.raw_lines.clone())
                 .unwrap_or_default()
         };
-        let strip_target = if !diff_starts_at_top || file_status == FileStatus::Deleted {
+        let strip_target = if file_status == FileStatus::Deleted {
             Vec::new()
         } else {
             target_ext
@@ -847,7 +480,7 @@ fn render_frontmatter_for_diff(
         return FrontmatterDiffRender {
             table: Some(table),
             strip_base: Vec::new(),
-            strip_target: Vec::new(),
+            strip_target: ext.raw_lines,
         };
     }
     if let Some(ext) = base_ext
@@ -868,7 +501,7 @@ fn render_frontmatter_for_diff(
         .into_any();
         return FrontmatterDiffRender {
             table: Some(table),
-            strip_base: Vec::new(),
+            strip_base: ext.raw_lines,
             strip_target: Vec::new(),
         };
     }
@@ -898,6 +531,12 @@ pub fn MarkdownPreviewBody(
 ) -> impl IntoView {
     let base_content = RwSignal::new(Option::<String>::None);
     let target_content = RwSignal::new(Option::<String>::None);
+    let base_doc: Memo<Option<Arc<DocStructure>>> = Memo::new(move |_| {
+        base_content.with(|opt| opt.as_deref().map(|s| Arc::new(extract_doc_structure(s))))
+    });
+    let target_doc: Memo<Option<Arc<DocStructure>>> = Memo::new(move |_| {
+        target_content.with(|opt| opt.as_deref().map(|s| Arc::new(extract_doc_structure(s))))
+    });
     let loading = RwSignal::new(false);
     let fetch_error = RwSignal::new(Option::<String>::None);
 
@@ -1055,12 +694,7 @@ pub fn MarkdownPreviewBody(
                     return view;
                 }
 
-                let (diff_starts_at_top, raw_blocks) = merged_chunks.with(|chunks| {
-                    let starts_top = chunks
-                        .first()
-                        .is_some_and(|c| c.old_start <= 1 || c.new_start <= 1);
-                    (starts_top, build_preview_blocks(chunks))
-                });
+                let raw_blocks = merged_chunks.with(|chunks| build_preview_blocks(chunks));
                 let session = create_decorator_session(decorator_ctx.clone());
                 let dec = session.decorator.clone();
 
@@ -1068,11 +702,32 @@ pub fn MarkdownPreviewBody(
                     base.as_deref(),
                     target.as_deref(),
                     file.status,
-                    diff_starts_at_top,
                     Some(dec.clone()),
                 );
-                let stripped = strip_frontmatter_blocks(raw_blocks, &fm.strip_base, &fm.strip_target);
-                let render_blocks = build_render_blocks(stripped);
+                let base_doc_opt = (file.status != FileStatus::Added)
+                    .then(|| base_doc.get())
+                    .flatten();
+                let target_doc_opt = (file.status != FileStatus::Deleted)
+                    .then(|| target_doc.get())
+                    .flatten();
+                let stripped = strip_frontmatter_blocks_with_counts(
+                    raw_blocks,
+                    FrontmatterStripInput {
+                        base_fm_lines: base_doc_opt.as_deref().map_or(0, |d| d.frontmatter_lines),
+                        target_fm_lines: target_doc_opt
+                            .as_deref()
+                            .map_or(0, |d| d.frontmatter_lines),
+                        base_known: base_doc_opt.is_some(),
+                        target_known: target_doc_opt.is_some(),
+                        base_raw_lines: &fm.strip_base,
+                        target_raw_lines: &fm.strip_target,
+                    },
+                );
+                let render_blocks = build_render_blocks_with_context(
+                    stripped,
+                    base_doc_opt.as_deref(),
+                    target_doc_opt.as_deref(),
+                );
                 let render_options = RenderOptions::default();
 
                 let preview_view = view! {
@@ -1084,6 +739,8 @@ pub fn MarkdownPreviewBody(
                                 lines,
                                 old_line_range,
                                 new_line_range,
+                                full_old_source,
+                                full_new_source,
                             } => {
                                 if is_mermaid_lang(lang.as_deref()) {
                                     let diff_lines: Vec<MermaidDiffLine> = lines
@@ -1107,7 +764,13 @@ pub fn MarkdownPreviewBody(
                                         })
                                         .collect();
                                     let sources = reconstruct_mermaid_diff_sources(&diff_lines);
-                                    match (sources.is_modified, sources.old_source, sources.new_source) {
+                                    let old_source = full_old_source.or(sources.old_source);
+                                    let new_source = full_new_source.or(sources.new_source);
+                                    let is_modified = sources.is_modified
+                                        || (old_source.is_some()
+                                            && new_source.is_some()
+                                            && old_source != new_source);
+                                    match (is_modified, old_source, new_source) {
                                         (true, Some(old_src), Some(new_src)) => {
                                             return view! {
                                                 <MermaidDiffBlock
@@ -1246,7 +909,22 @@ pub fn MarkdownPreviewBody(
                                     </div>
                                 }.into_any()
                             }
-                            PreviewRenderBlock::Markdown { kind, lines } => {
+                            PreviewRenderBlock::TableDiff { mode, line_range } => {
+                                view! {
+                                    <TableDiffBlock
+                                        mode=mode
+                                        options=render_options.clone()
+                                        decorator=Some(dec.clone())
+                                        line_range=line_range
+                                    />
+                                }
+                                .into_any()
+                            }
+                            PreviewRenderBlock::Markdown {
+                                kind,
+                                lines,
+                                force_plain,
+                            } => {
                                 let joined: String = lines
                                     .iter()
                                     .map(|l| l.content.as_str())
@@ -1276,9 +954,10 @@ pub fn MarkdownPreviewBody(
                                 let old_range = old_nums_opt.and_then(range_from_line_numbers);
                                 let block_attrs = SourceLineAttrs::from_range(primary_range);
                                 let cls = diff_block_border_class(kind);
-                                let plain = lines
-                                    .iter()
-                                    .all(|l| is_non_renderable_md_line(&l.content));
+                                let plain = force_plain
+                                    || lines
+                                        .iter()
+                                        .all(|l| is_non_renderable_md_line(&l.content));
                                 if plain {
                                     let decoration = dec(LeafTarget {
                                         kind: MarkdownLeafKind::Paragraph,
@@ -1357,7 +1036,7 @@ pub fn MarkdownPreviewBody(
 mod tests {
     use super::*;
     use tellit_md_render::{LineMapper, MdNode, parse_markdown};
-    use tellit_types::DiffLine;
+    use tellit_types::{DiffLine, DiffLineKind};
 
     /// Verifies frontmatter stripping and fenced code grouping across diff lines.
     #[test]
@@ -1439,20 +1118,28 @@ mod tests {
         let chunks = crate::components::text_diff::expanded::merge_chunks_for_file(&file, None);
 
         let raw = build_preview_blocks(&chunks);
-        let stripped = strip_frontmatter_blocks(
+        let base_fm = [
+            String::from("---"),
+            String::from("title: Old"),
+            String::from("---"),
+        ];
+        let target_fm = [
+            String::from("---"),
+            String::from("title: New"),
+            String::from("---"),
+        ];
+        let stripped = strip_frontmatter_blocks_with_counts(
             raw,
-            &[
-                String::from("---"),
-                String::from("title: Old"),
-                String::from("---"),
-            ],
-            &[
-                String::from("---"),
-                String::from("title: New"),
-                String::from("---"),
-            ],
+            FrontmatterStripInput {
+                base_fm_lines: 0,
+                target_fm_lines: 0,
+                base_known: false,
+                target_known: false,
+                base_raw_lines: &base_fm,
+                target_raw_lines: &target_fm,
+            },
         );
-        let rendered = build_render_blocks(stripped);
+        let rendered = build_render_blocks_with_context(stripped, None, None);
         assert_eq!(rendered.len(), 1);
         assert!(matches!(
             &rendered[0],
@@ -1461,6 +1148,7 @@ mod tests {
                 lines,
                 old_line_range: Some(SourceLineRange { start: 4, end: 5 }),
                 new_line_range: Some(SourceLineRange { start: 4, end: 6 }),
+                ..
             } if l == "rust" && lines.len() == 1 && lines[0].kind == PreviewBlockKind::Add && lines[0].new_line == Some(5)
         ));
     }
@@ -1501,7 +1189,7 @@ mod tests {
             chunks_loaded: true,
         });
         let chunks = crate::components::text_diff::expanded::merge_chunks_for_file(&file, None);
-        let rendered = build_render_blocks(build_preview_blocks(&chunks));
+        let rendered = build_render_blocks_with_context(build_preview_blocks(&chunks), None, None);
         assert_eq!(rendered.len(), 1);
         assert!(matches!(
             &rendered[0],
@@ -1568,7 +1256,7 @@ mod tests {
         assert_eq!(blocks[2].chunk_index, 1);
         assert_eq!(blocks[3].chunk_index, 1);
 
-        let rendered = build_render_blocks(blocks);
+        let rendered = build_render_blocks_with_context(blocks, None, None);
         assert_eq!(rendered.len(), 4);
 
         // Deleted block preserves old_line (11) with new_line == None.

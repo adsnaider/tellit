@@ -1,5 +1,6 @@
 //! Diff-annotated GFM Markdown viewer delegating parsing, frontmatter, syntax, and Mermaid to `tellit-md-render`.
 
+pub mod comments;
 pub mod scroll_anchor;
 
 extern crate alloc;
@@ -7,21 +8,38 @@ extern crate alloc;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use std::collections::HashMap;
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use tellit_md_render::{
-    AnnotationSide, FrontmatterDiffStatus, FrontmatterDiffTable, FrontmatterSnapshotTable,
-    MarkdownDocument, MermaidDiagramBlock, MermaidDiffBlock, MermaidDiffLine, MermaidDiffLineKind,
+    AnnotationSide, BelowRenderer, FrontmatterDiffStatus, FrontmatterDiffTable,
+    FrontmatterSnapshotTable, LeafDecoration, LeafDecorator, LeafTarget, MarkdownDocument,
+    MarkdownLeafKind, MermaidDiagramBlock, MermaidDiffBlock, MermaidDiffLine, MermaidDiffLineKind,
     MermaidDiffStatus, RenderOptions, SourceLineAttrs, SourceLineRange, compute_frontmatter_diff,
     extract_frontmatter, is_mermaid_lang, range_from_line_numbers,
-    reconstruct_mermaid_diff_sources, render_markdown_with_table, render_tokens_view,
+    reconstruct_mermaid_diff_sources, render_markdown_with_table_annotated, render_tokens_view,
     tokenize_code_line,
 };
-use tellit_types::{DiffFile, DiffLineKind, FileStatus};
+use tellit_types::{
+    CommentSide, DiffFile, DiffLineKind, FileStatus, JjCommentThread, LineRangeSpec,
+};
+use web_sys::MouseEvent;
 
 use crate::api;
+use crate::components::comments::{
+    CommentComposer, CommentReplyEvent, CommentSubmitEvent, CommentThreadCard,
+};
+use crate::components::markdown_diff::comments::{
+    ComposerTarget, FilteredMarkdownThreads, MarkdownLeafSlot, annotation_side_to_comment_side,
+    assign_threads_to_leaves, composer_host_leaf_id, extend_composer_range_on_shift_click,
+    extract_markdown_source_snippet, filter_markdown_threads, format_leaf_action_label,
+    is_leaf_selected_by_composer,
+};
 use crate::components::text_diff::expanded::MergedChunk;
+use crate::components::text_diff::{
+    ActiveComposer, CreateThreadEvent, comment_submit_path, format_composer_title,
+};
 
 /// Active presentation tab on a Markdown file diff card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -48,12 +66,6 @@ struct PreviewSourceLine {
     content: String,
     old_line: Option<u32>,
     new_line: Option<u32>,
-}
-
-impl PreviewSourceLine {
-    fn display_line(&self) -> Option<u32> {
-        self.new_line.or(self.old_line)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -449,11 +461,308 @@ struct FrontmatterDiffRender {
     strip_target: Vec<String>,
 }
 
+#[derive(Clone)]
+struct MarkdownDecoratorContext {
+    submit_old_path: String,
+    submit_new_path: String,
+    base_content: RwSignal<Option<String>>,
+    target_content: RwSignal<Option<String>>,
+    merged_chunks: Signal<Arc<Vec<MergedChunk>>>,
+    filtered_threads: Memo<FilteredMarkdownThreads>,
+    active_composer: RwSignal<Option<ActiveComposer>>,
+    on_create_thread: Callback<CreateThreadEvent>,
+    on_reply: Callback<CommentReplyEvent>,
+    on_toggle_resolve: Callback<(String, bool)>,
+}
+
+struct DecoratorSession {
+    decorator: LeafDecorator,
+    batch_open: StoredValue<bool>,
+    pending_leaves: StoredValue<Vec<MarkdownLeafSlot>>,
+    leaves_sig: RwSignal<Vec<MarkdownLeafSlot>>,
+}
+
+impl DecoratorSession {
+    fn finish_batch(&self) {
+        self.batch_open.set_value(false);
+        let mut collected = Vec::new();
+        self.pending_leaves
+            .update_value(|v| collected = core::mem::take(v));
+        self.leaves_sig.set(collected);
+    }
+}
+
+fn create_decorator_session(ctx: MarkdownDecoratorContext) -> DecoratorSession {
+    let next_leaf_id = StoredValue::new(0usize);
+    let batch_open = StoredValue::new(true);
+    let pending_leaves = StoredValue::new(Vec::<MarkdownLeafSlot>::new());
+    let leaves_sig = RwSignal::new(Vec::<MarkdownLeafSlot>::new());
+
+    let filtered_threads = ctx.filtered_threads;
+    let leaf_threads_map: Memo<Arc<HashMap<usize, Vec<JjCommentThread>>>> = Memo::new(move |_| {
+        leaves_sig.with(|leaves| {
+            if leaves.is_empty() {
+                return Arc::new(HashMap::new());
+            }
+            filtered_threads
+                .with(|filtered| Arc::new(assign_threads_to_leaves(&filtered.inline, leaves)))
+        })
+    });
+
+    let active_composer = ctx.active_composer;
+    let composer_leaf_id: Memo<Option<usize>> = Memo::new(move |_| {
+        leaves_sig.with(|leaves| {
+            if leaves.is_empty() {
+                return None;
+            }
+            active_composer.with(|comp| composer_host_leaf_id(comp.as_ref(), leaves))
+        })
+    });
+
+    let decorator: LeafDecorator = Arc::new(move |target: LeafTarget| {
+        if target.range.is_none() && target.old_range.is_none() {
+            return None;
+        }
+        let mut leaf_id = 0usize;
+        next_leaf_id.update_value(|id| {
+            leaf_id = *id;
+            *id = id.saturating_add(1);
+        });
+        let slot = MarkdownLeafSlot { leaf_id, target };
+        if batch_open.get_value() {
+            pending_leaves.update_value(|list| list.push(slot));
+        } else {
+            let _ = leaves_sig.try_update(|list| list.push(slot));
+            on_cleanup(move || {
+                let _ = leaves_sig.try_update(|list| list.retain(|s| s.leaf_id != leaf_id));
+            });
+        }
+
+        let action = target.range.map(|span| {
+            let label = format_leaf_action_label(span);
+            let title = alloc::format!("Comment on {label} (Shift+click to extend range)");
+            let aria_label = alloc::format!("Comment on {label}");
+            let click_side = annotation_side_to_comment_side(target.side);
+            let click_range = LineRangeSpec {
+                start: span.start,
+                end: span.end,
+            };
+            let base_sig = ctx.base_content;
+            let target_sig = ctx.target_content;
+            let chunks_sig = ctx.merged_chunks;
+            let composer_sig = ctx.active_composer;
+            view! {
+                <button
+                    type="button"
+                    class="md-leaf-action-btn"
+                    title=title
+                    aria-label=aria_label
+                    on:click=move |ev: MouseEvent| {
+                        ev.stop_propagation();
+                        let existing = composer_sig.with_untracked(|c| {
+                            c.as_ref().map(|a| ComposerTarget {
+                                side: a.side,
+                                range: a.range,
+                            })
+                        });
+                        let next = extend_composer_range_on_shift_click(
+                            existing,
+                            ComposerTarget {
+                                side: click_side,
+                                range: click_range,
+                            },
+                            ev.shift_key(),
+                        );
+                        let snippet = base_sig.with_untracked(|b| {
+                            target_sig.with_untracked(|t| {
+                                chunks_sig.with_untracked(|chunks| {
+                                    extract_markdown_source_snippet(
+                                        b.as_deref(),
+                                        t.as_deref(),
+                                        chunks,
+                                        next.side,
+                                        next.range,
+                                    )
+                                })
+                            })
+                        });
+                        composer_sig.set(Some(ActiveComposer {
+                            side: next.side,
+                            range: next.range,
+                            code_snippet: snippet,
+                        }));
+                    }
+                >
+                    <span class="md-leaf-action-btn__plus">"+"</span>
+                    <span class="md-leaf-action-btn__range">{label}</span>
+                </button>
+            }
+            .into_any()
+        });
+
+        let composer_for_cls = ctx.active_composer;
+        let selected_cls = Memo::new(move |_| {
+            composer_for_cls.with(|comp| {
+                if is_leaf_selected_by_composer(target, comp.as_ref()) {
+                    String::from("md-leaf--comment-selected")
+                } else {
+                    String::new()
+                }
+            })
+        });
+
+        let my_threads = Memo::new(move |_| {
+            leaf_threads_map.with(|map| map.get(&leaf_id).cloned().unwrap_or_default())
+        });
+        let my_has_composer = Memo::new(move |_| composer_leaf_id.get() == Some(leaf_id));
+        let my_has_below =
+            Memo::new(move |_| !my_threads.with(Vec::is_empty) || my_has_composer.get());
+        let submit_old_path = ctx.submit_old_path.clone();
+        let submit_new_path = ctx.submit_new_path.clone();
+        let base_sig = ctx.base_content;
+        let target_sig = ctx.target_content;
+        let chunks_sig = ctx.merged_chunks;
+        let composer_sig = ctx.active_composer;
+        let on_create = ctx.on_create_thread;
+        let on_reply = ctx.on_reply;
+        let on_toggle_resolve = ctx.on_toggle_resolve;
+
+        let below: BelowRenderer = Arc::new(move || {
+            if !my_has_below.get() {
+                return None;
+            }
+            let submit_old = submit_old_path.clone();
+            let submit_new = submit_new_path.clone();
+            Some(
+                view! {
+                    <>
+                        {move || {
+                            let threads = my_threads.get();
+                            (!threads.is_empty()).then(|| {
+                                view! {
+                                    <div class="md-inline-threads">
+                                        {threads.into_iter().map(|thread| {
+                                            let snippet = thread.line_range.map(|lr| {
+                                                base_sig.with_untracked(|b| {
+                                                    target_sig.with_untracked(|t| {
+                                                        chunks_sig.with_untracked(|chunks| {
+                                                            extract_markdown_source_snippet(
+                                                                b.as_deref(),
+                                                                t.as_deref(),
+                                                                chunks,
+                                                                thread.side,
+                                                                lr,
+                                                            )
+                                                        })
+                                                    })
+                                                })
+                                            });
+                                            view! {
+                                                <CommentThreadCard
+                                                    thread=thread
+                                                    code_snippet=snippet
+                                                    on_reply=on_reply
+                                                    on_toggle_resolve=on_toggle_resolve
+                                                />
+                                            }
+                                        }).collect_view()}
+                                    </div>
+                                }
+                            })
+                        }}
+                        {move || {
+                            if !my_has_composer.get() {
+                                return None;
+                            }
+                            let submit_old_inner = submit_old.clone();
+                            let submit_new_inner = submit_new.clone();
+                            composer_sig.get().map(|comp| {
+                                let submit_path = match comp.side {
+                                    CommentSide::Old => submit_old_inner,
+                                    CommentSide::New => submit_new_inner,
+                                };
+                                let title = format_composer_title(comp.range, comp.side);
+                                view! {
+                                    <div class="md-inline-composer">
+                                        <CommentComposer
+                                            title=title
+                                            selected_code=Some(comp.code_snippet)
+                                            on_submit=Callback::new(move |evt: CommentSubmitEvent| {
+                                                let on_done = evt.on_done;
+                                                let wrapped = Callback::new(move |res: Result<(), String>| {
+                                                    if res.is_ok() {
+                                                        let _ = composer_sig.try_set(None);
+                                                    }
+                                                    on_done.run(res);
+                                                });
+                                                on_create.run(CreateThreadEvent {
+                                                    file_path: submit_path.clone(),
+                                                    side: comp.side,
+                                                    line_range: Some(comp.range),
+                                                    body: evt.body,
+                                                    on_done: wrapped,
+                                                });
+                                            })
+                                            on_cancel=Callback::new(move |()| composer_sig.set(None))
+                                        />
+                                    </div>
+                                }
+                            })
+                        }}
+                    </>
+                }
+                .into_any(),
+            )
+        });
+
+        Some(LeafDecoration {
+            action,
+            below: Some(below),
+            extra_class: Some(selected_cls.into()),
+        })
+    });
+
+    DecoratorSession {
+        decorator,
+        batch_open,
+        pending_leaves,
+        leaves_sig,
+    }
+}
+
+fn code_diff_line_class_with_wrap(kind: PreviewBlockKind) -> &'static str {
+    match kind {
+        PreviewBlockKind::Add | PreviewBlockKind::Change => {
+            "md-diff-code-line md-diff-code-line--add md-leaf-wrap"
+        }
+        PreviewBlockKind::Delete => "md-diff-code-line md-diff-code-line--del md-leaf-wrap",
+        PreviewBlockKind::Context => "md-diff-code-line md-leaf-wrap",
+    }
+}
+
+fn merge_leaf_class(
+    base_class: &'static str,
+    extra_class: Option<Signal<String>>,
+) -> impl Fn() -> String + Send + Sync + 'static {
+    move || match extra_class {
+        Some(sig) => {
+            let extra = sig.get();
+            if extra.is_empty() {
+                String::from(base_class)
+            } else {
+                alloc::format!("{base_class} {extra}")
+            }
+        }
+        None => String::from(base_class),
+    }
+}
+
 fn render_frontmatter_for_diff(
     base_content: Option<&str>,
     target_content: Option<&str>,
     file_status: FileStatus,
     diff_starts_at_top: bool,
+    decorator: Option<LeafDecorator>,
 ) -> FrontmatterDiffRender {
     let base_ext = base_content.map(extract_frontmatter);
     let target_ext = target_content.map(extract_frontmatter);
@@ -508,6 +817,7 @@ fn render_frontmatter_for_diff(
                     entries=entries
                     label=String::from("Frontmatter")
                     line_end=fm_line_end
+                    decorator=decorator.clone()
                 />
             }
             .into_any()
@@ -531,6 +841,7 @@ fn render_frontmatter_for_diff(
                 line_end=fm_line_end
                 key_line_ranges=key_line_ranges
                 side=AnnotationSide::New
+                decorator=decorator.clone()
             />
         }
         .into_any();
@@ -552,6 +863,7 @@ fn render_frontmatter_for_diff(
                 line_end=fm_line_end
                 key_line_ranges=key_line_ranges
                 side=AnnotationSide::Old
+                decorator=decorator
             />
         }
         .into_any();
@@ -569,7 +881,8 @@ fn render_frontmatter_for_diff(
     }
 }
 
-/// Interactive Markdown preview panel rendering diff blocks or full document with YAML frontmatter.
+/// Interactive Markdown preview panel rendering diff blocks or full document with YAML frontmatter
+/// and inline review commenting.
 #[component]
 pub fn MarkdownPreviewBody(
     file: Arc<DiffFile>,
@@ -577,12 +890,36 @@ pub fn MarkdownPreviewBody(
     base_commit: String,
     target_commit: String,
     #[prop(into)] active_tab: Signal<MarkdownTab>,
+    #[prop(into)] visible_threads: Signal<Vec<JjCommentThread>>,
+    active_composer: RwSignal<Option<ActiveComposer>>,
+    on_create_thread: Callback<CreateThreadEvent>,
+    on_reply: Callback<CommentReplyEvent>,
+    on_toggle_resolve: Callback<(String, bool)>,
     #[prop(optional)] full_ready: Option<RwSignal<bool>>,
 ) -> impl IntoView {
     let base_content = RwSignal::new(Option::<String>::None);
     let target_content = RwSignal::new(Option::<String>::None);
     let loading = RwSignal::new(false);
     let fetch_error = RwSignal::new(Option::<String>::None);
+
+    let file_status = file.status;
+    let submit_old_path = comment_submit_path(&file, CommentSide::Old).to_owned();
+    let submit_new_path = comment_submit_path(&file, CommentSide::New).to_owned();
+
+    let base_commit_for_filter = base_commit.clone();
+    let target_commit_for_filter = target_commit.clone();
+    let filtered_threads = Memo::new(move |_| {
+        let tab = active_tab.get();
+        visible_threads.with(|threads| {
+            filter_markdown_threads(
+                threads,
+                tab,
+                file_status,
+                &base_commit_for_filter,
+                &target_commit_for_filter,
+            )
+        })
+    });
 
     let need_base = file.status != FileStatus::Added && !base_commit.is_empty();
     let need_target = file.status != FileStatus::Deleted && !target_commit.is_empty();
@@ -643,10 +980,43 @@ pub fn MarkdownPreviewBody(
         let _ = sig.try_set(true);
     }
 
+    let decorator_ctx = MarkdownDecoratorContext {
+        submit_old_path,
+        submit_new_path,
+        base_content,
+        target_content,
+        merged_chunks,
+        filtered_threads,
+        active_composer,
+        on_create_thread,
+        on_reply,
+        on_toggle_resolve,
+    };
+
     view! {
         <div class="md-viewer-body">
             {move || {
+                let whole = filtered_threads.with(|f| f.whole_file.clone());
+                (!whole.is_empty()).then(|| view! {
+                    <div class="file-threads-section md-whole-file-threads">
+                        {whole.into_iter().map(|thread| {
+                            view! {
+                                <CommentThreadCard
+                                    thread=thread
+                                    on_reply=on_reply
+                                    on_toggle_resolve=on_toggle_resolve
+                                />
+                            }
+                        }).collect_view()}
+                    </div>
+                })
+            }}
+            {move || {
                 let tab = active_tab.get();
+                if tab == MarkdownTab::Code {
+                    return ().into_any();
+                }
+
                 let base = base_content.get();
                 let target = target_content.get();
 
@@ -665,7 +1035,22 @@ pub fn MarkdownPreviewBody(
                     let Some(doc) = full_text else {
                         return view! { <div class="md-muted">"Full preview unavailable."</div> }.into_any();
                     };
-                    return view! { <MarkdownDocument content=doc /> }.into_any();
+                    let full_side = if file.status == FileStatus::Deleted {
+                        AnnotationSide::Old
+                    } else {
+                        AnnotationSide::New
+                    };
+                    let session = create_decorator_session(decorator_ctx.clone());
+                    let view = view! {
+                        <MarkdownDocument
+                            content=doc
+                            side=full_side
+                            decorator=Some(session.decorator.clone())
+                        />
+                    }
+                    .into_any();
+                    session.finish_batch();
+                    return view;
                 }
 
                 let (diff_starts_at_top, raw_blocks) = merged_chunks.with(|chunks| {
@@ -674,17 +1059,21 @@ pub fn MarkdownPreviewBody(
                         .is_some_and(|c| c.old_start <= 1 || c.new_start <= 1);
                     (starts_top, build_preview_blocks(chunks))
                 });
+                let session = create_decorator_session(decorator_ctx.clone());
+                let dec = session.decorator.clone();
+
                 let fm = render_frontmatter_for_diff(
                     base.as_deref(),
                     target.as_deref(),
                     file.status,
                     diff_starts_at_top,
+                    Some(dec.clone()),
                 );
                 let stripped = strip_frontmatter_blocks(raw_blocks, &fm.strip_base, &fm.strip_target);
                 let render_blocks = build_render_blocks(stripped);
                 let render_options = RenderOptions::default();
 
-                view! {
+                let preview_view = view! {
                     <div class="md-preview-stack">
                         {fm.table}
                         {render_blocks.into_iter().map(|block| match block {
@@ -725,6 +1114,7 @@ pub fn MarkdownPreviewBody(
                                                     diff_lines=diff_lines
                                                     old_line_range=old_line_range
                                                     new_line_range=new_line_range
+                                                    decorator=Some(dec.clone())
                                                 />
                                             }
                                             .into_any();
@@ -741,6 +1131,7 @@ pub fn MarkdownPreviewBody(
                                                     line_range=new_line_range
                                                     old_line_range=old_line_range
                                                     side=AnnotationSide::New
+                                                    decorator=Some(dec.clone())
                                                 />
                                             }
                                             .into_any();
@@ -752,6 +1143,7 @@ pub fn MarkdownPreviewBody(
                                                     diff_status=Some(MermaidDiffStatus::Deleted)
                                                     line_range=old_line_range
                                                     side=AnnotationSide::Old
+                                                    decorator=Some(dec.clone())
                                                 />
                                             }
                                             .into_any();
@@ -766,7 +1158,6 @@ pub fn MarkdownPreviewBody(
                                 let rendered_lines = lines
                                     .into_iter()
                                     .map(|line| {
-                                        let cls = code_diff_line_class(line.kind);
                                         let line_attr = line.display_line().map(|n| n.to_string());
                                         let tokenized = tokenize_code_line(
                                             &line.content,
@@ -774,15 +1165,70 @@ pub fn MarkdownPreviewBody(
                                             in_block_comment,
                                         );
                                         in_block_comment = tokenized.in_block_comment;
+                                        let tokens_view = render_tokens_view(tokenized.tokens);
+
+                                        let (side, range, old_range) = match line.kind {
+                                            PreviewBlockKind::Delete => (
+                                                AnnotationSide::Old,
+                                                line.old_line.map(|n| SourceLineRange::new(n, n)),
+                                                None,
+                                            ),
+                                            PreviewBlockKind::Add | PreviewBlockKind::Change => (
+                                                AnnotationSide::New,
+                                                line.new_line.map(|n| SourceLineRange::new(n, n)),
+                                                None,
+                                            ),
+                                            PreviewBlockKind::Context => (
+                                                AnnotationSide::New,
+                                                line.new_line.map(|n| SourceLineRange::new(n, n)),
+                                                line.old_line.map(|n| SourceLineRange::new(n, n)),
+                                            ),
+                                        };
+                                        let decoration = dec(LeafTarget {
+                                            kind: MarkdownLeafKind::CodeLine,
+                                            side,
+                                            range,
+                                            old_range,
+                                        });
+                                        let Some(LeafDecoration {
+                                            action,
+                                            below,
+                                            extra_class,
+                                        }) = decoration
+                                        else {
+                                            let cls = code_diff_line_class(line.kind);
+                                            return view! {
+                                                <div
+                                                    class=cls
+                                                    data-md-line=line_attr.clone()
+                                                    data-md-line-end=line_attr
+                                                >
+                                                    {tokens_view}
+                                                </div>
+                                            }
+                                            .into_any();
+                                        };
+
+                                        let line_cls = merge_leaf_class(
+                                            code_diff_line_class_with_wrap(line.kind),
+                                            extra_class,
+                                        );
                                         view! {
-                                            <div
-                                                class=cls
-                                                data-md-line=line_attr.clone()
-                                                data-md-line-end=line_attr
-                                            >
-                                                {render_tokens_view(tokenized.tokens)}
-                                            </div>
+                                            <>
+                                                <div
+                                                    class=line_cls
+                                                    data-md-line=line_attr.clone()
+                                                    data-md-line-end=line_attr
+                                                >
+                                                    {tokens_view}
+                                                    {action.map(|a| view! { <span class="md-leaf-action">{a}</span> })}
+                                                </div>
+                                                {below.map(|render_below| {
+                                                    move || render_below().map(|content| view! { <div class="md-leaf-below">{content}</div> })
+                                                })}
+                                            </>
                                         }
+                                        .into_any()
                                     })
                                     .collect_view();
                                 view! {
@@ -807,22 +1253,70 @@ pub fn MarkdownPreviewBody(
                                 if joined.trim().is_empty() {
                                     return ().into_any();
                                 }
-                                let line_nums: Vec<Option<u32>> =
-                                    lines.iter().map(PreviewSourceLine::display_line).collect();
-                                let block_attrs =
-                                    SourceLineAttrs::from_range(range_from_line_numbers(&line_nums));
+                                let old_nums: Vec<Option<u32>> =
+                                    lines.iter().map(|l| l.old_line).collect();
+                                let new_nums: Vec<Option<u32>> =
+                                    lines.iter().map(|l| l.new_line).collect();
+                                let (side, primary_nums, old_nums_opt) = match kind {
+                                    PreviewBlockKind::Delete => {
+                                        (AnnotationSide::Old, old_nums.as_slice(), None)
+                                    }
+                                    PreviewBlockKind::Add | PreviewBlockKind::Change => {
+                                        (AnnotationSide::New, new_nums.as_slice(), None)
+                                    }
+                                    PreviewBlockKind::Context => (
+                                        AnnotationSide::New,
+                                        new_nums.as_slice(),
+                                        Some(old_nums.as_slice()),
+                                    ),
+                                };
+                                let primary_range = range_from_line_numbers(primary_nums);
+                                let old_range = old_nums_opt.and_then(range_from_line_numbers);
+                                let block_attrs = SourceLineAttrs::from_range(primary_range);
                                 let cls = diff_block_border_class(kind);
                                 let plain = lines
                                     .iter()
                                     .all(|l| is_non_renderable_md_line(&l.content));
                                 if plain {
+                                    let decoration = dec(LeafTarget {
+                                        kind: MarkdownLeafKind::Paragraph,
+                                        side,
+                                        range: primary_range,
+                                        old_range,
+                                    });
+                                    let pre_view = match decoration {
+                                        Some(LeafDecoration {
+                                            action,
+                                            below,
+                                            extra_class,
+                                        }) => {
+                                            let wrap_cls =
+                                                merge_leaf_class("md-leaf-wrap", extra_class);
+                                            view! {
+                                                <>
+                                                    <div class=wrap_cls>
+                                                        <pre class="md-plain-def">{joined.trim().to_owned()}</pre>
+                                                        {action.map(|a| view! { <span class="md-leaf-action">{a}</span> })}
+                                                    </div>
+                                                    {below.map(|render_below| {
+                                                        move || render_below().map(|content| view! { <div class="md-leaf-below">{content}</div> })
+                                                    })}
+                                                </>
+                                            }
+                                            .into_any()
+                                        }
+                                        None => view! {
+                                            <pre class="md-plain-def">{joined.trim().to_owned()}</pre>
+                                        }
+                                        .into_any(),
+                                    };
                                     view! {
                                         <div
                                             class=cls
                                             data-md-line=block_attrs.start
                                             data-md-line-end=block_attrs.end
                                         >
-                                            <pre class="md-plain-def">{joined.trim().to_owned()}</pre>
+                                            {pre_view}
                                         </div>
                                     }.into_any()
                                 } else {
@@ -833,7 +1327,14 @@ pub fn MarkdownPreviewBody(
                                             data-md-line-end=block_attrs.end
                                         >
                                             <div class="md-rendered">
-                                                {render_markdown_with_table(&joined, &line_nums, &render_options)}
+                                                {render_markdown_with_table_annotated(
+                                                    &joined,
+                                                    primary_nums,
+                                                    old_nums_opt,
+                                                    side,
+                                                    &render_options,
+                                                    Some(dec.clone()),
+                                                )}
                                             </div>
                                         </div>
                                     }.into_any()
@@ -841,7 +1342,10 @@ pub fn MarkdownPreviewBody(
                             }
                         }).collect_view()}
                     </div>
-                }.into_any()
+                }.into_any();
+
+                session.finish_batch();
+                preview_view
             }}
         </div>
     }
@@ -1065,17 +1569,14 @@ mod tests {
         let rendered = build_render_blocks(blocks);
         assert_eq!(rendered.len(), 4);
 
-        // Deleted block falls back to old_line (11) when new_line is None.
+        // Deleted block preserves old_line (11) with new_line == None.
         let PreviewRenderBlock::Markdown {
             lines: del_lines, ..
         } = &rendered[1]
         else {
             panic!("expected deleted markdown block");
         };
-        let del_nums: Vec<Option<u32>> = del_lines
-            .iter()
-            .map(PreviewSourceLine::display_line)
-            .collect();
+        let del_nums: Vec<Option<u32>> = del_lines.iter().map(|l| l.old_line).collect();
         assert_eq!(del_nums, vec![Some(11)]);
         let del_nodes = parse_markdown("Deleted paragraph", LineMapper::Table(&del_nums), false);
         assert!(matches!(

@@ -1899,9 +1899,6 @@ pub fn TextDiffCard(
                             let md_preview_panel = is_md.then(|| {
                                 view! {
                                     <div style:display=move || show_code.get().then_some("none")>
-                                        {move || (!show_code.get()).then(|| {
-                                            render_file_threads_section(visible_threads.get(), on_reply, on_toggle_resolve)
-                                        })}
                                         {move || {
                                             if !is_near_viewport.get() {
                                                 return view! {
@@ -1920,6 +1917,11 @@ pub fn TextDiffCard(
                                                     base_commit=md_base
                                                     target_commit=md_target
                                                     active_tab=md_tab
+                                                    visible_threads=visible_threads
+                                                    active_composer=active_composer
+                                                    on_create_thread=on_create_thread
+                                                    on_reply=on_reply
+                                                    on_toggle_resolve=on_toggle_resolve
                                                     full_ready=md_full_ready
                                                 />
                                             }.into_any()
@@ -3511,7 +3513,9 @@ fn extract_chunk_line_range_snippet(
         .join("\n")
 }
 
-fn extract_snippet_across_merged(
+/// Extracts the newline-joined source snippet for `range` on `side` across `chunks`.
+#[must_use]
+pub fn extract_snippet_across_merged(
     chunks: &[MergedChunk],
     side: CommentSide,
     range: LineRangeSpec,
@@ -3554,7 +3558,9 @@ fn selection_class(
     ""
 }
 
-fn format_composer_title(range: LineRangeSpec, side: CommentSide) -> String {
+/// Formats the header title of an inline [`CommentComposer`] for `range` on `side`.
+#[must_use]
+pub fn format_composer_title(range: LineRangeSpec, side: CommentSide) -> String {
     let side_tag = if side == CommentSide::Old {
         " (old)"
     } else {

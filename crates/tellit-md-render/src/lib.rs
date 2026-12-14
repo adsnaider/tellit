@@ -225,6 +225,7 @@ mod tests {
         assert!(MARKDOWN_CSS.contains(".md-mermaid .segmented__btn"));
         assert!(MARKDOWN_CSS.contains(".md-leaf-wrap"));
         assert!(MARKDOWN_CSS.contains(".md-leaf-action"));
+        assert!(MARKDOWN_CSS.contains(".md-table tr.md-leaf-wrap > th:first-child"));
         assert!(MARKDOWN_CSS.contains(".md-inline-comment-row"));
     }
 }

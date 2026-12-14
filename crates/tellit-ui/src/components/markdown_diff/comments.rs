@@ -67,7 +67,7 @@ pub const fn leaf_range_for_side(target: LeafTarget, side: CommentSide) -> Optio
     }
 }
 
-/// Formats a compact 1-based line label for a leaf hover trigger (`"L12"` or `"L12-L15"`).
+/// Formats a compact 1-based line label for a leaf hover tooltip and `aria-label` (`"L12"` or `"L12-L15"`).
 #[must_use]
 pub fn format_leaf_action_label(range: SourceLineRange) -> String {
     if range.start == range.end {

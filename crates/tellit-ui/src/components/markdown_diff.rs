@@ -593,8 +593,7 @@ fn create_decorator_session(ctx: MarkdownDecoratorContext) -> DecoratorSession {
                         }));
                     }
                 >
-                    <span class="md-leaf-action-btn__plus">"+"</span>
-                    <span class="md-leaf-action-btn__range">{label}</span>
+                    "+"
                 </button>
             }
             .into_any()

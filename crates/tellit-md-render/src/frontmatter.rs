@@ -835,11 +835,11 @@ pub fn FrontmatterSnapshotTable(
                         view! {
                             <>
                                 <tr class=row_cls data-md-line=row_attrs.start data-md-line-end=row_attrs.end>
-                                    <td class="fm-key">{key}</td>
-                                    <td class="fm-cell">
-                                        {rendered}
+                                    <td class="fm-key">
                                         {action.map(|a| view! { <span class="md-leaf-action">{a}</span> })}
+                                        {key}
                                     </td>
+                                    <td class="fm-cell">{rendered}</td>
                                 </tr>
                                 {below.map(|render_below| {
                                     move || {

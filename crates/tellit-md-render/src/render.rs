@@ -734,17 +734,12 @@ fn render_table_row(
         .into_any();
     };
 
-    let cell_count = cells.len();
     let mut action_slot = action;
     let rendered_cells = cells
         .into_iter()
         .enumerate()
         .map(|(idx, cell)| {
-            let cell_action = if idx + 1 == cell_count {
-                action_slot.take()
-            } else {
-                None
-            };
+            let cell_action = if idx == 0 { action_slot.take() } else { None };
             render_table_cell(
                 cell,
                 alignments.get(idx).copied(),

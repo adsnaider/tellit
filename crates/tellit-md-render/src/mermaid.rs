@@ -1025,29 +1025,27 @@ pub fn MermaidDiagramBlock(
         view! {
             <div class="md-mermaid__header">
                 <div class="md-mermaid__title">
+                    {action.map(|a| view! { <span class="md-leaf-action md-leaf-action--inline">{a}</span> })}
                     <span class="md-mermaid__badge">"Mermaid"</span>
                     {status_pill.map(|(cls, lbl)| view! { <span class=cls>{lbl}</span> })}
                 </div>
-                <div class="md-mermaid__controls">
-                    {action.map(|a| view! { <span class="md-leaf-action md-leaf-action--inline">{a}</span> })}
-                    <div class="segmented" role="group" aria-label="Mermaid view mode">
-                        <button
-                            type="button"
-                            class=move || if !show_source.get() { "segmented__btn segmented__btn--active" } else { "segmented__btn" }
-                            aria-pressed=move || !show_source.get()
-                            on:click=move |_| show_source.set(false)
-                        >
-                            "Diagram"
-                        </button>
-                        <button
-                            type="button"
-                            class=move || if show_source.get() { "segmented__btn segmented__btn--active" } else { "segmented__btn" }
-                            aria-pressed=move || show_source.get()
-                            on:click=move |_| show_source.set(true)
-                        >
-                            "Source"
-                        </button>
-                    </div>
+                <div class="segmented" role="group" aria-label="Mermaid view mode">
+                    <button
+                        type="button"
+                        class=move || if !show_source.get() { "segmented__btn segmented__btn--active" } else { "segmented__btn" }
+                        aria-pressed=move || !show_source.get()
+                        on:click=move |_| show_source.set(false)
+                    >
+                        "Diagram"
+                    </button>
+                    <button
+                        type="button"
+                        class=move || if show_source.get() { "segmented__btn segmented__btn--active" } else { "segmented__btn" }
+                        aria-pressed=move || show_source.get()
+                        on:click=move |_| show_source.set(true)
+                    >
+                        "Source"
+                    </button>
                 </div>
             </div>
         }
@@ -1249,8 +1247,8 @@ fn render_mermaid_diff_pane(
     view! {
         <div class=pane_cls>
             <div class="md-mermaid__pane-label">
-                <span>{label}</span>
                 {action.map(|a| view! { <span class="md-leaf-action md-leaf-action--inline">{a}</span> })}
+                <span>{label}</span>
             </div>
             {panel}
             {below.map(|render_below| {

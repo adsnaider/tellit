@@ -159,12 +159,6 @@
   gap: 8px;
 }
 
-.md-mermaid__controls {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
 .md-mermaid__badge {
   font-family: var(--font-mono);
   font-size: 11px;
@@ -266,8 +260,8 @@
 .md-mermaid__pane-label {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  justify-content: flex-start;
+  gap: 6px;
   padding: 4px 10px;
   border-bottom: 1px solid var(--color-border);
   background-color: var(--color-bg-tertiary);
@@ -553,6 +547,38 @@
   position: relative;
 }
 
+div.md-leaf-wrap:where(:not(.md-mermaid):not(.md-mermaid__diff-pane):not(.md-code-line):not(.md-diff-code-line)) {
+  padding-left: 28px;
+}
+
+.md-list:has(> .md-li:not(.md-li--task) > .md-leaf-wrap) {
+  padding-left: 48px;
+}
+
+.md-li:not(.md-li--task) > div.md-leaf-wrap {
+  margin-left: -6px;
+  padding-left: 6px;
+}
+
+.md-li:not(.md-li--task) > div.md-leaf-wrap::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -42px;
+  width: 42px;
+}
+
+div.md-leaf-wrap:has(> .md-hr) {
+  padding-top: 6px;
+  padding-bottom: 6px;
+  min-height: 22px;
+}
+
+.md-leaf-wrap > .md-hr {
+  margin: 4px 0;
+}
+
 .md-leaf-wrap > .md-h {
   margin: 14px 0 8px;
 }
@@ -569,33 +595,92 @@
   margin-bottom: 0;
 }
 
-.md-table tr.md-leaf-wrap > th:last-child,
-.md-table tr.md-leaf-wrap > td:last-child,
-.fm-table tr.md-leaf-wrap > td:last-child,
+.md-code-line.md-leaf-wrap {
+  padding-left: 28px;
+  min-height: 20px;
+}
+
+.md-diff-code-line.md-leaf-wrap {
+  padding-left: 30px;
+  min-height: 22px;
+}
+
+.md-table tr.md-leaf-wrap > th:first-child,
+.md-table tr.md-leaf-wrap > td:first-child,
+.fm-table tr.md-leaf-wrap > td:first-child,
 .fm-table td.md-leaf-wrap {
   position: relative;
+  padding-left: 30px;
+}
+
+.fm-table:has(tbody tr.md-leaf-wrap) > thead th:first-child,
+.fm-table:has(tbody td.md-leaf-wrap) > thead th:nth-child(2),
+.fm-table:has(tbody td.md-leaf-wrap) > thead th:nth-child(3) {
+  padding-left: 30px;
 }
 
 .md-leaf-action {
   position: absolute;
-  top: 2px;
-  right: 4px;
+  top: 3px;
+  left: 5px;
   z-index: 2;
   opacity: 0;
   pointer-events: none;
   white-space: normal;
   font-family: var(--font-sans);
+  line-height: 1;
   transition: opacity 0.12s ease;
+}
+
+.md-li:not(.md-li--task) > div.md-leaf-wrap > .md-leaf-action {
+  left: -37px;
+}
+
+.md-leaf-wrap:has(> .md-h1) > .md-leaf-action {
+  top: 7px;
+}
+
+.md-leaf-wrap:has(> .md-h2) > .md-leaf-action {
+  top: 4px;
+}
+
+.md-leaf-wrap:has(> .md-footnote-def) > .md-leaf-action {
+  top: 7px;
+}
+
+.md-leaf-wrap:has(> .md-hr) > .md-leaf-action {
+  top: 50%;
+  transform: translateY(-50%);
+}
+
+.md-code-line.md-leaf-wrap > .md-leaf-action {
+  left: 5px;
+  top: 50%;
+  transform: translateY(-50%);
+}
+
+.md-diff-code-line.md-leaf-wrap > .md-leaf-action {
+  left: 6px;
+  top: 50%;
+  transform: translateY(-50%);
+}
+
+.md-table tr.md-leaf-wrap > th:first-child > .md-leaf-action,
+.md-table tr.md-leaf-wrap > td:first-child > .md-leaf-action,
+.fm-table tr.md-leaf-wrap > td:first-child > .md-leaf-action,
+.fm-table td.md-leaf-wrap > .md-leaf-action {
+  left: 6px;
+  top: 6px;
 }
 
 .md-leaf-wrap:hover > .md-leaf-action,
 .md-leaf-wrap:focus-within > .md-leaf-action,
-.md-table tr.md-leaf-wrap:hover > th:last-child > .md-leaf-action,
-.md-table tr.md-leaf-wrap:focus-within > th:last-child > .md-leaf-action,
-.md-table tr.md-leaf-wrap:hover > td:last-child > .md-leaf-action,
-.md-table tr.md-leaf-wrap:focus-within > td:last-child > .md-leaf-action,
-.fm-table tr.md-leaf-wrap:hover > td:last-child > .md-leaf-action,
-.fm-table tr.md-leaf-wrap:focus-within > td:last-child > .md-leaf-action,
+.md-table tr.md-leaf-wrap:hover > th:first-child > .md-leaf-action,
+.md-table tr.md-leaf-wrap:focus-within > th:first-child > .md-leaf-action,
+.md-table tr.md-leaf-wrap:hover > td:first-child > .md-leaf-action,
+.md-table tr.md-leaf-wrap:focus-within > td:first-child > .md-leaf-action,
+.fm-table tr.md-leaf-wrap:hover > td:first-child > .md-leaf-action,
+.fm-table tr.md-leaf-wrap:focus-within > td:first-child > .md-leaf-action,
 .md-leaf-wrap:hover > .md-mermaid__header .md-leaf-action,
 .md-leaf-wrap:focus-within > .md-mermaid__header .md-leaf-action,
 .md-leaf-wrap:hover > .md-mermaid__pane-label .md-leaf-action,
@@ -606,6 +691,8 @@
 
 .md-leaf-action--inline {
   position: static;
+  display: inline-flex;
+  align-items: center;
 }
 
 .md-leaf-below {

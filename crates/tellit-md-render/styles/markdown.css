@@ -159,6 +159,12 @@
   gap: 8px;
 }
 
+.md-mermaid__controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .md-mermaid__badge {
   font-family: var(--font-mono);
   font-size: 11px;
@@ -258,6 +264,10 @@
 }
 
 .md-mermaid__pane-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   padding: 4px 10px;
   border-bottom: 1px solid var(--color-border);
   background-color: var(--color-bg-tertiary);
@@ -536,4 +546,88 @@
 
 .md-tok--typ {
   color: var(--tok-typ);
+}
+
+/* Structural leaf decoration hooks (used when host supplies a LeafDecorator) */
+.md-leaf-wrap {
+  position: relative;
+}
+
+.md-leaf-wrap > .md-h {
+  margin: 14px 0 8px;
+}
+
+.md-rendered > .md-leaf-wrap:first-child > .md-h {
+  margin-top: 0;
+}
+
+.md-leaf-wrap > .md-p {
+  margin: 0 0 10px;
+}
+
+.md-rendered > .md-leaf-wrap:last-child > .md-p {
+  margin-bottom: 0;
+}
+
+.md-table tr.md-leaf-wrap > th:last-child,
+.md-table tr.md-leaf-wrap > td:last-child,
+.fm-table tr.md-leaf-wrap > td:last-child,
+.fm-table td.md-leaf-wrap {
+  position: relative;
+}
+
+.md-leaf-action {
+  position: absolute;
+  top: 2px;
+  right: 4px;
+  z-index: 2;
+  opacity: 0;
+  pointer-events: none;
+  white-space: normal;
+  font-family: var(--font-sans);
+  transition: opacity 0.12s ease;
+}
+
+.md-leaf-wrap:hover > .md-leaf-action,
+.md-leaf-wrap:focus-within > .md-leaf-action,
+.md-table tr.md-leaf-wrap:hover > th:last-child > .md-leaf-action,
+.md-table tr.md-leaf-wrap:focus-within > th:last-child > .md-leaf-action,
+.md-table tr.md-leaf-wrap:hover > td:last-child > .md-leaf-action,
+.md-table tr.md-leaf-wrap:focus-within > td:last-child > .md-leaf-action,
+.fm-table tr.md-leaf-wrap:hover > td:last-child > .md-leaf-action,
+.fm-table tr.md-leaf-wrap:focus-within > td:last-child > .md-leaf-action,
+.md-leaf-wrap:hover > .md-mermaid__header .md-leaf-action,
+.md-leaf-wrap:focus-within > .md-mermaid__header .md-leaf-action,
+.md-leaf-wrap:hover > .md-mermaid__pane-label .md-leaf-action,
+.md-leaf-wrap:focus-within > .md-mermaid__pane-label .md-leaf-action {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.md-leaf-action--inline {
+  position: static;
+}
+
+.md-leaf-below {
+  margin: 6px 0 10px;
+  white-space: normal;
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.md-pre .md-leaf-below,
+.md-diff-code-box .md-leaf-below {
+  margin: 6px 8px;
+}
+
+.md-mermaid__diff-pane .md-leaf-below {
+  margin: 8px 10px;
+}
+
+.md-inline-comment-row > td {
+  padding: 8px 10px;
+  background-color: var(--color-bg-secondary);
+  white-space: normal;
+  font-family: var(--font-sans);
 }

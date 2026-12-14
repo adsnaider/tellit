@@ -11,6 +11,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use leptos::prelude::*;
 use thiserror::Error;
 
+use crate::reactive_class::merge_reactive_class;
+use crate::render::{AnnotationSide, LeafDecoration, LeafDecorator, LeafTarget, MarkdownLeafKind};
 use crate::syntax::{render_tokens_view, tokenize_code_block, tokenize_code_line};
 use crate::url::is_external_http_url;
 use crate::{MarkdownTheme, SourceLineAttrs, SourceLineRange};
@@ -105,8 +107,21 @@ pub struct MermaidDiffLine {
     pub kind: MermaidDiffLineKind,
     /// Raw line text without trailing newline.
     pub content: String,
+    /// 1-based line number in the base revision (present for `Context` and `Delete` lines).
+    pub old_line: Option<u32>,
+    /// 1-based line number in the target revision (present for `Context` and `Add` lines).
+    pub new_line: Option<u32>,
+}
+
+impl MermaidDiffLine {
     /// Preferred 1-based line number (`new_line.or(old_line)`) for scroll anchoring.
-    pub display_line: Option<u32>,
+    #[must_use]
+    pub const fn display_line(&self) -> Option<u32> {
+        match self.new_line {
+            Some(n) => Some(n),
+            None => self.old_line,
+        }
+    }
 }
 
 /// Reconstructed Mermaid diagram sources extracted from a diffed fenced code block.
@@ -166,17 +181,20 @@ pub fn is_mermaid_lang(lang: Option<&str>) -> bool {
 ///     MermaidDiffLine {
 ///         kind: MermaidDiffLineKind::Context,
 ///         content: String::from("flowchart TD"),
-///         display_line: Some(1),
+///         old_line: Some(1),
+///         new_line: Some(1),
 ///     },
 ///     MermaidDiffLine {
 ///         kind: MermaidDiffLineKind::Delete,
 ///         content: String::from("  A --> B"),
-///         display_line: Some(2),
+///         old_line: Some(2),
+///         new_line: None,
 ///     },
 ///     MermaidDiffLine {
 ///         kind: MermaidDiffLineKind::Add,
 ///         content: String::from("  A --> C"),
-///         display_line: Some(2),
+///         old_line: None,
+///         new_line: Some(2),
 ///     },
 /// ]);
 /// assert!(sources.is_modified);
@@ -831,28 +849,94 @@ fn render_mermaid_source_view(source: &str) -> AnyView {
     .into_any()
 }
 
-fn render_mermaid_diff_source_view(lines: &[MermaidDiffLine]) -> AnyView {
+fn render_mermaid_diff_source_view(
+    lines: &[MermaidDiffLine],
+    decorator: Option<&LeafDecorator>,
+) -> AnyView {
     let mut in_block_comment = false;
     let rendered_lines = lines
         .iter()
         .map(|line| {
-            let cls = match line.kind {
+            let base_cls = match line.kind {
                 MermaidDiffLineKind::Add => "md-diff-code-line md-diff-code-line--add",
                 MermaidDiffLineKind::Delete => "md-diff-code-line md-diff-code-line--del",
                 MermaidDiffLineKind::Context => "md-diff-code-line",
             };
-            let line_attr = line.display_line.map(|n| n.to_string());
+            let line_attr = line.display_line().map(|n| n.to_string());
             let tokenized = tokenize_code_line(&line.content, Some("mermaid"), in_block_comment);
             in_block_comment = tokenized.in_block_comment;
+            let tokens_view = render_tokens_view(tokenized.tokens);
+
+            let decoration = decorator.and_then(|dec| {
+                let (side, range, old_range) = match line.kind {
+                    MermaidDiffLineKind::Delete => (
+                        AnnotationSide::Old,
+                        line.old_line.map(|n| SourceLineRange::new(n, n)),
+                        None,
+                    ),
+                    MermaidDiffLineKind::Add => (
+                        AnnotationSide::New,
+                        line.new_line.map(|n| SourceLineRange::new(n, n)),
+                        None,
+                    ),
+                    MermaidDiffLineKind::Context => (
+                        AnnotationSide::New,
+                        line.new_line.map(|n| SourceLineRange::new(n, n)),
+                        line.old_line.map(|n| SourceLineRange::new(n, n)),
+                    ),
+                };
+                dec(LeafTarget {
+                    kind: MarkdownLeafKind::CodeLine,
+                    side,
+                    range,
+                    old_range,
+                })
+            });
+
+            let Some(LeafDecoration {
+                action,
+                below,
+                extra_class,
+            }) = decoration
+            else {
+                return view! {
+                    <div
+                        class=base_cls
+                        data-md-line=line_attr.clone()
+                        data-md-line-end=line_attr
+                    >
+                        {tokens_view}
+                    </div>
+                }
+                .into_any();
+            };
+
+            let wrap_base = match line.kind {
+                MermaidDiffLineKind::Add => {
+                    "md-diff-code-line md-diff-code-line--add md-leaf-wrap"
+                }
+                MermaidDiffLineKind::Delete => {
+                    "md-diff-code-line md-diff-code-line--del md-leaf-wrap"
+                }
+                MermaidDiffLineKind::Context => "md-diff-code-line md-leaf-wrap",
+            };
+            let line_cls = merge_reactive_class(wrap_base, extra_class);
             view! {
-                <div
-                    class=cls
-                    data-md-line=line_attr.clone()
-                    data-md-line-end=line_attr
-                >
-                    {render_tokens_view(tokenized.tokens)}
-                </div>
+                <>
+                    <div
+                        class=line_cls
+                        data-md-line=line_attr.clone()
+                        data-md-line-end=line_attr
+                    >
+                        {tokens_view}
+                        {action.map(|a| view! { <span class="md-leaf-action">{a}</span> })}
+                    </div>
+                    {below.map(|render_below| {
+                        move || render_below().map(|content| view! { <div class="md-leaf-below">{content}</div> })
+                    })}
+                </>
             }
+            .into_any()
         })
         .collect_view();
     view! {
@@ -903,6 +987,9 @@ pub fn MermaidDiagramBlock(
     source: String,
     #[prop(default = None)] diff_status: Option<MermaidDiffStatus>,
     #[prop(default = None)] line_range: Option<SourceLineRange>,
+    #[prop(default = None)] old_line_range: Option<SourceLineRange>,
+    #[prop(default = AnnotationSide::New)] side: AnnotationSide,
+    #[prop(default = None)] decorator: Option<LeafDecorator>,
     #[prop(optional, into)] theme: Option<Signal<MarkdownTheme>>,
 ) -> impl IntoView {
     let show_source = RwSignal::new(false);
@@ -925,44 +1012,98 @@ pub fn MermaidDiagramBlock(
         None => None,
     };
 
-    view! {
-        <div class=container_class data-md-line=line_attrs.start data-md-line-end=line_attrs.end>
+    let decoration = decorator.as_ref().and_then(|dec| {
+        dec(LeafTarget {
+            kind: MarkdownLeafKind::MermaidDiagram,
+            side,
+            range: line_range,
+            old_range: old_line_range,
+        })
+    });
+
+    let header_controls = |action: Option<AnyView>| {
+        view! {
             <div class="md-mermaid__header">
                 <div class="md-mermaid__title">
                     <span class="md-mermaid__badge">"Mermaid"</span>
                     {status_pill.map(|(cls, lbl)| view! { <span class=cls>{lbl}</span> })}
                 </div>
-                <div class="segmented" role="group" aria-label="Mermaid view mode">
-                    <button
-                        type="button"
-                        class=move || if !show_source.get() { "segmented__btn segmented__btn--active" } else { "segmented__btn" }
-                        aria-pressed=move || !show_source.get()
-                        on:click=move |_| show_source.set(false)
-                    >
-                        "Diagram"
-                    </button>
-                    <button
-                        type="button"
-                        class=move || if show_source.get() { "segmented__btn segmented__btn--active" } else { "segmented__btn" }
-                        aria-pressed=move || show_source.get()
-                        on:click=move |_| show_source.set(true)
-                    >
-                        "Source"
-                    </button>
+                <div class="md-mermaid__controls">
+                    {action.map(|a| view! { <span class="md-leaf-action md-leaf-action--inline">{a}</span> })}
+                    <div class="segmented" role="group" aria-label="Mermaid view mode">
+                        <button
+                            type="button"
+                            class=move || if !show_source.get() { "segmented__btn segmented__btn--active" } else { "segmented__btn" }
+                            aria-pressed=move || !show_source.get()
+                            on:click=move |_| show_source.set(false)
+                        >
+                            "Diagram"
+                        </button>
+                        <button
+                            type="button"
+                            class=move || if show_source.get() { "segmented__btn segmented__btn--active" } else { "segmented__btn" }
+                            aria-pressed=move || show_source.get()
+                            on:click=move |_| show_source.set(true)
+                        >
+                            "Source"
+                        </button>
+                    </div>
                 </div>
             </div>
-            <div class="md-mermaid__body">
-                {move || {
-                    if show_source.get() {
-                        source.with_value(|src| render_mermaid_source_view(src))
-                    } else {
-                        let result = rendered.get();
-                        source.with_value(|src| render_mermaid_result_panel(result, src))
-                    }
-                }}
-            </div>
+        }
+    };
+
+    let body_view = view! {
+        <div class="md-mermaid__body">
+            {move || {
+                if show_source.get() {
+                    source.with_value(|src| render_mermaid_source_view(src))
+                } else {
+                    let result = rendered.get();
+                    source.with_value(|src| render_mermaid_result_panel(result, src))
+                }
+            }}
         </div>
+    };
+
+    let Some(LeafDecoration {
+        action,
+        below,
+        extra_class,
+    }) = decoration
+    else {
+        return view! {
+            <div class=container_class data-md-line=line_attrs.start data-md-line-end=line_attrs.end>
+                {header_controls(None)}
+                {body_view}
+            </div>
+        }
+        .into_any();
+    };
+
+    let wrap_base = match diff_status {
+        Some(MermaidDiffStatus::Added) => {
+            "md-mermaid md-diff-block md-diff-block--add md-leaf-wrap"
+        }
+        Some(MermaidDiffStatus::Deleted) => {
+            "md-mermaid md-diff-block md-diff-block--del md-leaf-wrap"
+        }
+        None => "md-mermaid md-leaf-wrap",
+    };
+    let merged_cls = merge_reactive_class(wrap_base, extra_class);
+
+    view! {
+        <>
+            <div class=merged_cls data-md-line=line_attrs.start data-md-line-end=line_attrs.end>
+                {header_controls(action)}
+                {body_view}
+            </div>
+            {below.map(|render_below| {
+                move || render_below().map(|content| view! { <div class="md-leaf-below">{content}</div> })
+            })}
+        </>
     }
+    .into_any()
 }
 
 /// Interactive Before/After Mermaid comparison block for modified diagrams in diff views.
@@ -974,14 +1115,17 @@ pub fn MermaidDiffBlock(
     old_source: String,
     new_source: String,
     diff_lines: Vec<MermaidDiffLine>,
-    #[prop(default = None)] line_range: Option<SourceLineRange>,
+    #[prop(default = None)] old_line_range: Option<SourceLineRange>,
+    #[prop(default = None)] new_line_range: Option<SourceLineRange>,
+    #[prop(default = None)] decorator: Option<LeafDecorator>,
     #[prop(optional, into)] theme: Option<Signal<MarkdownTheme>>,
 ) -> impl IntoView {
     let show_source = RwSignal::new(false);
     let theme_sig = theme.or_else(use_context::<Signal<MarkdownTheme>>);
-    let line_attrs = SourceLineAttrs::from_range(line_range);
+    let line_attrs = SourceLineAttrs::from_range(new_line_range.or(old_line_range));
     let old_source = StoredValue::new(old_source);
     let new_source = StoredValue::new(new_source);
+    let decorator_store = StoredValue::new(decorator);
     let rendered_pair = Memo::new(move |_| {
         let active_theme = theme_sig.map_or(MarkdownTheme::Dark, |sig| sig.get());
         let old_res = old_source.with_value(|src| render_mermaid_svg(src, active_theme));
@@ -1017,8 +1161,9 @@ pub fn MermaidDiffBlock(
             </div>
             <div class="md-mermaid__body">
                 {move || {
+                    let dec = decorator_store.get_value();
                     if show_source.get() {
-                        return render_mermaid_diff_source_view(&diff_lines);
+                        return render_mermaid_diff_source_view(&diff_lines, dec.as_ref());
                     }
                     let (old_res, new_res) = rendered_pair.get();
                     if let (MermaidRenderResult::Error(err), MermaidRenderResult::Error(_)) =
@@ -1028,7 +1173,7 @@ pub fn MermaidDiffBlock(
                         return view! {
                             <div class="md-mermaid__fallback">
                                 <div class="md-mermaid__notice">{notice}</div>
-                                {render_mermaid_diff_source_view(&diff_lines)}
+                                {render_mermaid_diff_source_view(&diff_lines, dec.as_ref())}
                             </div>
                         }
                         .into_any();
@@ -1037,16 +1182,29 @@ pub fn MermaidDiffBlock(
                         old_source.with_value(|src| render_mermaid_result_panel(old_res, src));
                     let new_panel =
                         new_source.with_value(|src| render_mermaid_result_panel(new_res, src));
+
+                    let old_pane = render_mermaid_diff_pane(
+                        "Before",
+                        "md-mermaid__diff-pane md-mermaid__diff-pane--before",
+                        "md-mermaid__diff-pane md-mermaid__diff-pane--before md-leaf-wrap",
+                        AnnotationSide::Old,
+                        old_line_range,
+                        old_panel,
+                        dec.as_ref(),
+                    );
+                    let new_pane = render_mermaid_diff_pane(
+                        "After",
+                        "md-mermaid__diff-pane md-mermaid__diff-pane--after",
+                        "md-mermaid__diff-pane md-mermaid__diff-pane--after md-leaf-wrap",
+                        AnnotationSide::New,
+                        new_line_range,
+                        new_panel,
+                        dec.as_ref(),
+                    );
                     view! {
                         <div class="md-mermaid__diff-grid">
-                            <div class="md-mermaid__diff-pane md-mermaid__diff-pane--before">
-                                <div class="md-mermaid__pane-label">"Before"</div>
-                                {old_panel}
-                            </div>
-                            <div class="md-mermaid__diff-pane md-mermaid__diff-pane--after">
-                                <div class="md-mermaid__pane-label">"After"</div>
-                                {new_panel}
-                            </div>
+                            {old_pane}
+                            {new_pane}
                         </div>
                     }
                     .into_any()
@@ -1054,6 +1212,53 @@ pub fn MermaidDiffBlock(
             </div>
         </div>
     }
+}
+
+fn render_mermaid_diff_pane(
+    label: &'static str,
+    plain_class: &'static str,
+    decorated_base_class: &'static str,
+    side: AnnotationSide,
+    range: Option<SourceLineRange>,
+    panel: AnyView,
+    decorator: Option<&LeafDecorator>,
+) -> AnyView {
+    let decoration = decorator.and_then(|dec| {
+        dec(LeafTarget {
+            kind: MarkdownLeafKind::MermaidDiagram,
+            side,
+            range,
+            old_range: None,
+        })
+    });
+    let Some(LeafDecoration {
+        action,
+        below,
+        extra_class,
+    }) = decoration
+    else {
+        return view! {
+            <div class=plain_class>
+                <div class="md-mermaid__pane-label">{label}</div>
+                {panel}
+            </div>
+        }
+        .into_any();
+    };
+    let pane_cls = merge_reactive_class(decorated_base_class, extra_class);
+    view! {
+        <div class=pane_cls>
+            <div class="md-mermaid__pane-label">
+                <span>{label}</span>
+                {action.map(|a| view! { <span class="md-leaf-action md-leaf-action--inline">{a}</span> })}
+            </div>
+            {panel}
+            {below.map(|render_below| {
+                move || render_below().map(|content| view! { <div class="md-leaf-below">{content}</div> })
+            })}
+        </div>
+    }
+    .into_any()
 }
 
 #[cfg(test)]
@@ -1072,26 +1277,42 @@ mod tests {
         assert!(!is_mermaid_lang(None));
     }
 
-    /// Verifies Before/After diagram reconstruction for pure additions, deletions, and edits.
+    /// Verifies Before/After diagram reconstruction and display_line fallback from diff lines.
     #[test]
     fn reconstructs_before_and_after_sources_from_diff_lines() {
-        let mk = |kind: MermaidDiffLineKind, content: &str| MermaidDiffLine {
+        let mk = |kind: MermaidDiffLineKind,
+                  content: &str,
+                  old_line: Option<u32>,
+                  new_line: Option<u32>| MermaidDiffLine {
             kind,
             content: String::from(content),
-            display_line: Some(1),
+            old_line,
+            new_line,
         };
 
+        let ctx_line = mk(
+            MermaidDiffLineKind::Context,
+            "flowchart TD",
+            Some(4),
+            Some(7),
+        );
+        assert_eq!(ctx_line.display_line(), Some(7));
+        let del_line = mk(MermaidDiffLineKind::Delete, "  A --> B", Some(5), None);
+        assert_eq!(del_line.display_line(), Some(5));
+        let add_line = mk(MermaidDiffLineKind::Add, "  A --> C", None, Some(8));
+        assert_eq!(add_line.display_line(), Some(8));
+
         let added = reconstruct_mermaid_diff_sources(&[
-            mk(MermaidDiffLineKind::Add, "flowchart TD"),
-            mk(MermaidDiffLineKind::Add, "  A --> B"),
+            mk(MermaidDiffLineKind::Add, "flowchart TD", None, Some(1)),
+            mk(MermaidDiffLineKind::Add, "  A --> B", None, Some(2)),
         ]);
         assert!(!added.is_modified);
         assert_eq!(added.old_source, None);
         assert_eq!(added.new_source.as_deref(), Some("flowchart TD\n  A --> B"));
 
         let deleted = reconstruct_mermaid_diff_sources(&[
-            mk(MermaidDiffLineKind::Delete, "flowchart TD"),
-            mk(MermaidDiffLineKind::Delete, "  A --> B"),
+            mk(MermaidDiffLineKind::Delete, "flowchart TD", Some(1), None),
+            mk(MermaidDiffLineKind::Delete, "  A --> B", Some(2), None),
         ]);
         assert!(!deleted.is_modified);
         assert_eq!(
@@ -1100,11 +1321,7 @@ mod tests {
         );
         assert_eq!(deleted.new_source, None);
 
-        let modified = reconstruct_mermaid_diff_sources(&[
-            mk(MermaidDiffLineKind::Context, "flowchart TD"),
-            mk(MermaidDiffLineKind::Delete, "  A --> B"),
-            mk(MermaidDiffLineKind::Add, "  A --> C"),
-        ]);
+        let modified = reconstruct_mermaid_diff_sources(&[ctx_line, del_line, add_line]);
         assert!(modified.is_modified);
         assert_eq!(
             modified.old_source.as_deref(),

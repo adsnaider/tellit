@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use tellit_md_render::{
-    FrontmatterDiffStatus, FrontmatterDiffTable, FrontmatterEntries, FrontmatterSnapshotTable,
+    AnnotationSide, FrontmatterDiffStatus, FrontmatterDiffTable, FrontmatterSnapshotTable,
     MarkdownDocument, MermaidDiagramBlock, MermaidDiffBlock, MermaidDiffLine, MermaidDiffLineKind,
     MermaidDiffStatus, RenderOptions, SourceLineAttrs, SourceLineRange, compute_frontmatter_diff,
     extract_frontmatter, is_mermaid_lang, range_from_line_numbers,
@@ -86,7 +86,8 @@ enum PreviewRenderBlock {
     FencedCode {
         lang: Option<String>,
         lines: Vec<PreviewCodeLine>,
-        line_range: Option<SourceLineRange>,
+        old_line_range: Option<SourceLineRange>,
+        new_line_range: Option<SourceLineRange>,
     },
 }
 
@@ -351,20 +352,26 @@ fn build_render_blocks(blocks: Vec<PreviewBlock>) -> Vec<PreviewRenderBlock> {
             }
             push_md_line(out, current_md, PreviewBlockKind::Context, close_line);
         } else {
-            let mut fence_nums = Vec::with_capacity(lines.len() + 2);
-            fence_nums.push(fence.open_line.display_line());
+            let mut old_nums = Vec::with_capacity(lines.len() + 2);
+            let mut new_nums = Vec::with_capacity(lines.len() + 2);
+            old_nums.push(fence.open_line.old_line);
+            new_nums.push(fence.open_line.new_line);
             for l in &lines {
-                fence_nums.push(l.display_line());
+                old_nums.push(l.old_line);
+                new_nums.push(l.new_line);
             }
             if let Some(ref c) = closing {
-                fence_nums.push(c.display_line());
+                old_nums.push(c.old_line);
+                new_nums.push(c.new_line);
             }
-            let line_range = range_from_line_numbers(&fence_nums);
+            let old_line_range = range_from_line_numbers(&old_nums);
+            let new_line_range = range_from_line_numbers(&new_nums);
             flush_md(out, current_md);
             out.push(PreviewRenderBlock::FencedCode {
                 lang: fence.lang,
                 lines,
-                line_range,
+                old_line_range,
+                new_line_range,
             });
         }
     };
@@ -477,19 +484,18 @@ fn render_frontmatter_for_diff(
                 .unwrap_or_default()
         };
 
-        let old_data: Option<&FrontmatterEntries> = if file_status == FileStatus::Added {
+        let old_ext_for_diff = if file_status == FileStatus::Added {
             None
         } else {
-            base_ext.as_ref().and_then(|e| e.data.as_ref())
+            base_ext.as_ref()
         };
-        let new_data: Option<&FrontmatterEntries> = if file_status == FileStatus::Deleted {
+        let new_ext_for_diff = if file_status == FileStatus::Deleted {
             None
         } else {
-            target_ext.as_ref().and_then(|e| e.data.as_ref())
+            target_ext.as_ref()
         };
 
-        let entries =
-            compute_frontmatter_diff(old_data.map(Vec::as_slice), new_data.map(Vec::as_slice));
+        let entries = compute_frontmatter_diff(old_ext_for_diff, new_ext_for_diff);
         let has_changes = entries
             .iter()
             .any(|e| e.status != FrontmatterDiffStatus::Unchanged);
@@ -517,11 +523,14 @@ fn render_frontmatter_for_diff(
         && let Some(data) = ext.data
     {
         let fm_line_end = u32::try_from(ext.raw_lines.len()).ok().filter(|&n| n > 0);
+        let key_line_ranges = (!ext.key_line_ranges.is_empty()).then_some(ext.key_line_ranges);
         let table = view! {
             <FrontmatterSnapshotTable
                 entries=data
                 label=String::from("Frontmatter (target snapshot)")
                 line_end=fm_line_end
+                key_line_ranges=key_line_ranges
+                side=AnnotationSide::New
             />
         }
         .into_any();
@@ -535,11 +544,14 @@ fn render_frontmatter_for_diff(
         && let Some(data) = ext.data
     {
         let fm_line_end = u32::try_from(ext.raw_lines.len()).ok().filter(|&n| n > 0);
+        let key_line_ranges = (!ext.key_line_ranges.is_empty()).then_some(ext.key_line_ranges);
         let table = view! {
             <FrontmatterSnapshotTable
                 entries=data
                 label=String::from("Frontmatter (base snapshot)")
                 line_end=fm_line_end
+                key_line_ranges=key_line_ranges
+                side=AnnotationSide::Old
             />
         }
         .into_any();
@@ -676,7 +688,12 @@ pub fn MarkdownPreviewBody(
                     <div class="md-preview-stack">
                         {fm.table}
                         {render_blocks.into_iter().map(|block| match block {
-                            PreviewRenderBlock::FencedCode { lang, lines, line_range } => {
+                            PreviewRenderBlock::FencedCode {
+                                lang,
+                                lines,
+                                old_line_range,
+                                new_line_range,
+                            } => {
                                 if is_mermaid_lang(lang.as_deref()) {
                                     let diff_lines: Vec<MermaidDiffLine> = lines
                                         .iter()
@@ -694,7 +711,8 @@ pub fn MarkdownPreviewBody(
                                                 }
                                             },
                                             content: l.content.clone(),
-                                            display_line: l.display_line(),
+                                            old_line: l.old_line,
+                                            new_line: l.new_line,
                                         })
                                         .collect();
                                     let sources = reconstruct_mermaid_diff_sources(&diff_lines);
@@ -705,7 +723,8 @@ pub fn MarkdownPreviewBody(
                                                     old_source=old_src
                                                     new_source=new_src
                                                     diff_lines=diff_lines
-                                                    line_range=line_range
+                                                    old_line_range=old_line_range
+                                                    new_line_range=new_line_range
                                                 />
                                             }
                                             .into_any();
@@ -719,7 +738,9 @@ pub fn MarkdownPreviewBody(
                                                 <MermaidDiagramBlock
                                                     source=new_src
                                                     diff_status=status
-                                                    line_range=line_range
+                                                    line_range=new_line_range
+                                                    old_line_range=old_line_range
+                                                    side=AnnotationSide::New
                                                 />
                                             }
                                             .into_any();
@@ -729,7 +750,8 @@ pub fn MarkdownPreviewBody(
                                                 <MermaidDiagramBlock
                                                     source=old_src
                                                     diff_status=Some(MermaidDiffStatus::Deleted)
-                                                    line_range=line_range
+                                                    line_range=old_line_range
+                                                    side=AnnotationSide::Old
                                                 />
                                             }
                                             .into_any();
@@ -738,7 +760,8 @@ pub fn MarkdownPreviewBody(
                                     }
                                 }
 
-                                let block_attrs = SourceLineAttrs::from_range(line_range);
+                                let block_attrs =
+                                    SourceLineAttrs::from_range(new_line_range.or(old_line_range));
                                 let mut in_block_comment = false;
                                 let rendered_lines = lines
                                     .into_iter()
@@ -930,8 +953,58 @@ mod tests {
             PreviewRenderBlock::FencedCode {
                 lang: Some(l),
                 lines,
-                line_range: Some(SourceLineRange { start: 4, end: 6 }),
+                old_line_range: Some(SourceLineRange { start: 4, end: 5 }),
+                new_line_range: Some(SourceLineRange { start: 4, end: 6 }),
             } if l == "rust" && lines.len() == 1 && lines[0].kind == PreviewBlockKind::Add && lines[0].new_line == Some(5)
+        ));
+    }
+
+    /// Verifies modified fenced code blocks keep shifted old and new line spans strictly separate.
+    #[test]
+    fn fenced_code_blocks_keep_old_and_new_line_ranges_separate() {
+        let mk =
+            |kind: DiffLineKind, content: &str, old_n: Option<u32>, new_n: Option<u32>| DiffLine {
+                kind,
+                content: String::from(content),
+                old_line_number: old_n,
+                new_line_number: new_n,
+                syntax_spans: Vec::new(),
+                word_diff: Vec::new(),
+            };
+        let file = Arc::new(DiffFile {
+            path: String::from("DIAGRAM.md"),
+            old_path: None,
+            status: FileStatus::Modified,
+            additions: 1,
+            deletions: 1,
+            is_generated: false,
+            chunks: alloc::vec![tellit_types::DiffChunk {
+                old_start: 10,
+                old_lines: 4,
+                new_start: 40,
+                new_lines: 4,
+                header: String::from("@@ -10,4 +40,4 @@"),
+                lines: alloc::vec![
+                    mk(DiffLineKind::Context, "```mermaid", Some(10), Some(40)),
+                    mk(DiffLineKind::Context, "flowchart TD", Some(11), Some(41)),
+                    mk(DiffLineKind::Delete, "  A --> B", Some(12), None),
+                    mk(DiffLineKind::Add, "  A --> C", None, Some(42)),
+                    mk(DiffLineKind::Context, "```", Some(13), Some(43)),
+                ],
+            }],
+            chunks_loaded: true,
+        });
+        let chunks = crate::components::text_diff::expanded::merge_chunks_for_file(&file, None);
+        let rendered = build_render_blocks(build_preview_blocks(&chunks));
+        assert_eq!(rendered.len(), 1);
+        assert!(matches!(
+            &rendered[0],
+            PreviewRenderBlock::FencedCode {
+                lang: Some(l),
+                old_line_range: Some(SourceLineRange { start: 10, end: 13 }),
+                new_line_range: Some(SourceLineRange { start: 40, end: 43 }),
+                ..
+            } if l == "mermaid"
         ));
     }
 

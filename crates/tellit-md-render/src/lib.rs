@@ -62,11 +62,12 @@ pub use mermaid::{
 };
 pub use parser::{
     LineMapper, MdNode, MdTableRow, TableAlignment, heading_slug, parse_markdown,
-    range_from_line_numbers,
+    range_from_line_numbers, tight_list_item_leading_range,
 };
 pub use render::{
-    MarkdownDocument, RenderOptions, render_markdown_nodes, render_markdown_with_offset,
-    render_markdown_with_table,
+    AnnotationSide, BelowRenderer, LeafDecoration, LeafDecorator, LeafTarget, MarkdownDocument,
+    MarkdownLeafKind, RenderOptions, render_markdown_nodes, render_markdown_with_offset,
+    render_markdown_with_table, render_markdown_with_table_annotated,
 };
 pub use syntax::{
     CodeToken, TokenKind, TokenizedCodeLine, render_tokens_view, tokenize_code_block,
@@ -134,7 +135,7 @@ impl MarkdownTheme {
 /// assert_eq!(span.start, 4);
 /// assert_eq!(span.end, 7);
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SourceLineRange {
     /// Inclusive 1-based starting line number.
     pub start: u32,
@@ -187,6 +188,28 @@ impl SourceLineAttrs {
     }
 }
 
+mod reactive_class {
+    use alloc::string::String;
+    use leptos::prelude::{Get, Signal};
+
+    pub fn merge_reactive_class(
+        base_class: &'static str,
+        extra_class: Option<Signal<String>>,
+    ) -> impl Fn() -> String + Send + Sync + 'static {
+        move || match extra_class {
+            Some(sig) => {
+                let extra = sig.get();
+                if extra.is_empty() {
+                    String::from(base_class)
+                } else {
+                    alloc::format!("{base_class} {extra}")
+                }
+            }
+            None => String::from(base_class),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,5 +223,8 @@ mod tests {
         assert!(MARKDOWN_CSS.contains(".md-footnote-def"));
         assert!(MARKDOWN_CSS.contains(".fm-inline-code"));
         assert!(MARKDOWN_CSS.contains(".md-mermaid .segmented__btn"));
+        assert!(MARKDOWN_CSS.contains(".md-leaf-wrap"));
+        assert!(MARKDOWN_CSS.contains(".md-leaf-action"));
+        assert!(MARKDOWN_CSS.contains(".md-inline-comment-row"));
     }
 }

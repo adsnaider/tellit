@@ -80,6 +80,9 @@ pub enum MdNode {
         lang: Option<String>,
         /// Raw code text inside the block.
         code: String,
+        /// Per-line 1-based source line numbers aligned with each line of `code` (excluding a
+        /// single trailing newline).
+        code_line_numbers: Vec<Option<u32>>,
         /// 1-based source line span covering this block.
         line_range: Option<SourceLineRange>,
     },
@@ -171,6 +174,107 @@ pub enum MdNode {
     HardBreak,
 }
 
+impl MdNode {
+    /// Returns `true` when this node is a block-level Markdown element.
+    #[must_use]
+    pub const fn is_block(&self) -> bool {
+        matches!(
+            self,
+            Self::Heading { .. }
+                | Self::Paragraph { .. }
+                | Self::BlockQuote { .. }
+                | Self::CodeBlock { .. }
+                | Self::List { .. }
+                | Self::ListItem { .. }
+                | Self::Table { .. }
+                | Self::Rule { .. }
+                | Self::FootnoteDef { .. }
+        )
+    }
+
+    /// Returns the 1-based source line span attached to this node, if it is a block element.
+    #[must_use]
+    pub const fn line_range(&self) -> Option<SourceLineRange> {
+        match self {
+            Self::Heading { line_range, .. }
+            | Self::Paragraph { line_range, .. }
+            | Self::BlockQuote { line_range, .. }
+            | Self::CodeBlock { line_range, .. }
+            | Self::List { line_range, .. }
+            | Self::ListItem { line_range, .. }
+            | Self::Table { line_range, .. }
+            | Self::Rule { line_range }
+            | Self::FootnoteDef { line_range, .. } => *line_range,
+            Self::TableCell { .. }
+            | Self::Text(_)
+            | Self::InlineCode(_)
+            | Self::Strong(_)
+            | Self::Emphasis(_)
+            | Self::Strikethrough(_)
+            | Self::Link { .. }
+            | Self::Image { .. }
+            | Self::FootnoteRef(_)
+            | Self::SoftBreak
+            | Self::HardBreak => None,
+        }
+    }
+}
+
+/// Computes the 1-based leading line span of a tight [`MdNode::ListItem`], or `None` for loose
+/// list items whose children start with a block node (such as [`MdNode::Paragraph`]).
+///
+/// When a tight list item contains leading inline content followed by a nested block (such as a
+/// nested [`MdNode::List`]), the returned span stops on the line immediately before the first
+/// nested block so the parent item and its sub-items can be annotated independently.
+///
+/// # Examples
+///
+/// ```
+/// use tellit_md_render::{
+///     LineMapper, MdNode, SourceLineRange, parse_markdown, tight_list_item_leading_range,
+/// };
+///
+/// let md = "- Parent\n  - Child 1\n  - Child 2\n";
+/// let nodes = parse_markdown(md, LineMapper::Offset(0), false);
+/// let MdNode::List { items, .. } = &nodes[0] else {
+///     panic!("expected list");
+/// };
+/// let MdNode::ListItem {
+///     children,
+///     line_range,
+///     ..
+/// } = &items[0]
+/// else {
+///     panic!("expected list item");
+/// };
+/// assert_eq!(
+///     tight_list_item_leading_range(children, *line_range),
+///     Some(SourceLineRange::new(1, 1)),
+/// );
+/// ```
+#[must_use]
+pub fn tight_list_item_leading_range(
+    children: &[MdNode],
+    item_range: Option<SourceLineRange>,
+) -> Option<SourceLineRange> {
+    let range = item_range?;
+    let first_block_idx = children.iter().position(MdNode::is_block);
+    match first_block_idx {
+        Some(0) => None,
+        Some(idx) => {
+            let next_start = children[idx..]
+                .iter()
+                .find_map(MdNode::line_range)
+                .map(|r| r.start);
+            let end = next_start.map_or(range.end, |s| {
+                s.saturating_sub(1).max(range.start).min(range.end)
+            });
+            Some(SourceLineRange::new(range.start, end))
+        }
+        None => Some(range),
+    }
+}
+
 /// Strategy for translating 0-based line indices within parsed Markdown back to 1-based file lines.
 #[derive(Debug, Clone, Copy)]
 pub enum LineMapper<'a> {
@@ -188,6 +292,17 @@ struct LineIndexRange {
 }
 
 impl LineMapper<'_> {
+    fn map_single_index(self, line_idx: usize) -> Option<u32> {
+        match self {
+            Self::Offset(offset) => Some(
+                offset
+                    .saturating_add(u32::try_from(line_idx).unwrap_or(u32::MAX))
+                    .saturating_add(1),
+            ),
+            Self::Table(lines) => lines.get(line_idx).copied().flatten(),
+        }
+    }
+
     fn map_indices(self, indices: LineIndexRange) -> Option<SourceLineRange> {
         match self {
             Self::Offset(offset) => {
@@ -334,6 +449,8 @@ enum Frame {
     CodeBlock {
         lang: Option<String>,
         code: String,
+        code_line_numbers: Vec<Option<u32>>,
+        at_line_start: bool,
         line_range: Option<SourceLineRange>,
     },
     List {
@@ -469,6 +586,47 @@ fn byte_range_to_line_indices(
     })
 }
 
+struct CodeLineContext<'a> {
+    markdown: &'a str,
+    line_starts: &'a [usize],
+    mapper: LineMapper<'a>,
+}
+
+impl CodeLineContext<'_> {
+    fn push_chunk(
+        &self,
+        range: Range<usize>,
+        text: &str,
+        code: &mut String,
+        code_line_numbers: &mut Vec<Option<u32>>,
+        at_line_start: &mut bool,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        let base_line_idx = if self.markdown.is_empty() {
+            0
+        } else {
+            byte_offset_to_line_index(self.line_starts, range.start.min(self.markdown.len() - 1))
+        };
+        let mut sub_line_offset = 0usize;
+        for part in text.split_inclusive('\n') {
+            if *at_line_start {
+                code_line_numbers.push(
+                    self.mapper
+                        .map_single_index(base_line_idx + sub_line_offset),
+                );
+                *at_line_start = false;
+            }
+            if part.ends_with('\n') {
+                *at_line_start = true;
+                sub_line_offset += 1;
+            }
+        }
+        code.push_str(text);
+    }
+}
+
 fn heading_level_num(level: HeadingLevel) -> u8 {
     match level {
         HeadingLevel::H1 => 1,
@@ -550,6 +708,8 @@ pub fn parse_markdown(markdown: &str, mapper: LineMapper<'_>, heading_ids: bool)
                     stack.push(Frame::CodeBlock {
                         lang,
                         code: String::new(),
+                        code_line_numbers: Vec::new(),
+                        at_line_start: true,
                         line_range: map_range(range),
                     });
                 }
@@ -647,7 +807,22 @@ pub fn parse_markdown(markdown: &str, mapper: LineMapper<'_>, heading_ids: bool)
             }
             Event::Text(text) => {
                 if let Some(top) = stack.last_mut() {
-                    top.push_text(&text);
+                    if let Frame::CodeBlock {
+                        code,
+                        code_line_numbers,
+                        at_line_start,
+                        ..
+                    } = top
+                    {
+                        let code_ctx = CodeLineContext {
+                            markdown,
+                            line_starts: &line_starts,
+                            mapper,
+                        };
+                        code_ctx.push_chunk(range, &text, code, code_line_numbers, at_line_start);
+                    } else {
+                        top.push_text(&text);
+                    }
                 }
             }
             Event::Code(code) => {
@@ -769,10 +944,13 @@ fn frame_into_node(frame: Frame, heading_ids: bool, slugs: &mut SlugRegistry) ->
         Frame::CodeBlock {
             lang,
             code,
+            code_line_numbers,
+            at_line_start: _,
             line_range,
         } => Some(MdNode::CodeBlock {
             lang,
             code,
+            code_line_numbers,
             line_range,
         }),
         Frame::List {
@@ -974,5 +1152,125 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// Verifies per-line source coordinates for fenced, blank-leading, CRLF, blockquote-nested,
+    /// indented, and table-mapped code blocks.
+    #[test]
+    fn maps_per_line_code_block_coordinates_for_fenced_indented_and_crlf() {
+        // Fenced block with leading blank line, interior blank line, and CRLF endings.
+        let fenced = "Intro\r\n\r\n```rust\r\n\r\nlet a = 1;\r\n\r\nlet b = 2;\r\n```\r\n";
+        let nodes = parse_markdown(fenced, LineMapper::Offset(0), false);
+        assert!(matches!(
+            &nodes[1],
+            MdNode::CodeBlock {
+                lang: Some(lang),
+                code_line_numbers,
+                line_range: Some(SourceLineRange { start: 3, end: 8 }),
+                ..
+            } if lang == "rust" && code_line_numbers.as_slice() == [Some(4), Some(5), Some(6), Some(7)]
+        ));
+
+        // Indented code block with blank middle line and frontmatter offset.
+        let indented = "Intro\n\n    line_one()\n\n    line_three()\n";
+        let nodes = parse_markdown(indented, LineMapper::Offset(3), false);
+        assert!(matches!(
+            &nodes[1],
+            MdNode::CodeBlock {
+                lang: None,
+                code_line_numbers,
+                ..
+            } if code_line_numbers.as_slice() == [Some(6), Some(7), Some(8)]
+        ));
+
+        // Blockquote-nested fenced block preserves each line's exact source row.
+        let quoted = "> ```rust\n> fn a() {}\n> fn b() {}\n> ```\n";
+        let nodes = parse_markdown(quoted, LineMapper::Offset(0), false);
+        let MdNode::BlockQuote { children, .. } = &nodes[0] else {
+            panic!("expected blockquote");
+        };
+        assert!(matches!(
+            &children[0],
+            MdNode::CodeBlock {
+                code_line_numbers,
+                ..
+            } if code_line_numbers.as_slice() == [Some(2), Some(3)]
+        ));
+
+        // Sparse LineMapper::Table maps each code line via the table.
+        let table = [Some(20), Some(21), None, Some(23), Some(24)];
+        let nodes = parse_markdown(
+            "```rust\nfirst\nsecond\nthird\n```",
+            LineMapper::Table(&table),
+            false,
+        );
+        assert!(matches!(
+            &nodes[0],
+            MdNode::CodeBlock {
+                code_line_numbers,
+                line_range: Some(SourceLineRange { start: 20, end: 24 }),
+                ..
+            } if code_line_numbers.as_slice() == [Some(21), None, Some(23)]
+        ));
+    }
+
+    /// Verifies tight list items with nested sublists compute leading-only spans while loose items
+    /// delegate to their child blocks.
+    #[test]
+    fn computes_tight_list_item_leading_ranges_and_skips_loose_items() {
+        let md = "- Parent line 1\n  parent line 2\n  - Child 1\n  - Child 2\n- Simple sibling\n";
+        let nodes = parse_markdown(md, LineMapper::Offset(0), false);
+        let MdNode::List { items, .. } = &nodes[0] else {
+            panic!("expected list");
+        };
+
+        let MdNode::ListItem {
+            children: parent_children,
+            line_range: parent_range,
+            ..
+        } = &items[0]
+        else {
+            panic!("expected first item");
+        };
+        assert_eq!(*parent_range, Some(SourceLineRange::new(1, 4)));
+        assert_eq!(
+            tight_list_item_leading_range(parent_children, *parent_range),
+            Some(SourceLineRange::new(1, 2)),
+        );
+
+        let MdNode::ListItem {
+            children: sibling_children,
+            line_range: sibling_range,
+            ..
+        } = &items[1]
+        else {
+            panic!("expected second item");
+        };
+        assert_eq!(
+            tight_list_item_leading_range(sibling_children, *sibling_range),
+            Some(SourceLineRange::new(5, 5)),
+        );
+
+        // Loose list items wrap their content in a Paragraph block and delegate to it.
+        let loose = "- First paragraph\n\n- Second paragraph\n";
+        let loose_nodes = parse_markdown(loose, LineMapper::Offset(0), false);
+        let MdNode::List {
+            items: loose_items, ..
+        } = &loose_nodes[0]
+        else {
+            panic!("expected loose list");
+        };
+        let MdNode::ListItem {
+            children: loose_children,
+            line_range: loose_range,
+            ..
+        } = &loose_items[0]
+        else {
+            panic!("expected loose item");
+        };
+        assert_eq!(
+            tight_list_item_leading_range(loose_children, *loose_range),
+            None,
+        );
     }
 }

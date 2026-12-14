@@ -1092,6 +1092,7 @@ pub fn TextDiffCard(
     drag_state: RwSignal<Option<LineSelectionDrag>>,
     active_composer: RwSignal<Option<ActiveComposer>>,
     md_tab: RwSignal<MarkdownTab>,
+    md_full_ready: RwSignal<bool>,
     pending_md_scroll: RwSignal<Option<TabScrollAnchor>>,
     #[prop(into)] is_near_viewport: Signal<bool>,
     #[prop(into)] loading_chunks: Signal<bool>,
@@ -1145,7 +1146,6 @@ pub fn TextDiffCard(
         Memo::new(move |_| collapsed_files.with(|set| set.contains(&path_for_collapsed)));
 
     let whole_file_composing = RwSignal::new(false);
-    let md_full_ready = RwSignal::new(false);
     let pending_expand_scroll = RwSignal::new(Option::<ExpandBarScrollAnchor>::None);
     let card_ref = NodeRef::<leptos::html::Article>::new();
     let observed_el = StoredValue::new_local(Option::<web_sys::Element>::None);

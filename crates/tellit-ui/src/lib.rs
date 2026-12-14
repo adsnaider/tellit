@@ -49,6 +49,9 @@ use components::file_list::{FileList, FileTreeEntry};
 use components::help_modal::HelpModal;
 use components::keyboard::{self, CursorPosition, NavigationDirection, NavigationTarget};
 use components::markdown_diff::MarkdownTab;
+use components::markdown_diff::comments::{
+    is_thread_line_in_chunks, preferred_markdown_tab_for_thread,
+};
 use components::markdown_diff::scroll_anchor::{TabScrollAnchor, switch_markdown_tab_for_line};
 use components::review_dot::ReviewDot;
 use components::revision_selector::{
@@ -61,8 +64,9 @@ pub use components::revision_tree::{
 use components::settings_modal::SettingsModal;
 use components::single_file_view::{SingleFileNavTarget, SingleFileView, resolve_single_file_step};
 use components::text_diff::expanded::{
-    ExpandedLinesMap, collapse_manual_expansions, record_auto_expand_attempts, record_auto_slices,
-    record_expand_entire_file, record_manual_slice,
+    ExpandedLinesMap, collapse_manual_expansions, merge_chunks_for_file,
+    record_auto_expand_attempts, record_auto_slices, record_expand_entire_file,
+    record_manual_slice,
 };
 use components::text_diff::word_highlight;
 use components::text_diff::{
@@ -113,6 +117,7 @@ pub(crate) struct FileCardSlot {
     pub(crate) drag_state: RwSignal<Option<LineSelectionDrag>>,
     pub(crate) active_composer: RwSignal<Option<ActiveComposer>>,
     pub(crate) md_tab: RwSignal<MarkdownTab>,
+    pub(crate) md_full_ready: RwSignal<bool>,
     pub(crate) pending_md_scroll: RwSignal<Option<TabScrollAnchor>>,
     pub(crate) is_near_viewport: RwSignal<bool>,
     pub(crate) loading_chunks: RwSignal<bool>,
@@ -211,6 +216,12 @@ enum DiffPaneState {
     Ready,
 }
 
+struct PendingThreadScroll {
+    generation: u64,
+    card_file_path: String,
+    thread: JjCommentThread,
+}
+
 #[derive(Clone, Copy)]
 struct AppCtx {
     repo_status: RwSignal<RepoStatusState>,
@@ -260,7 +271,8 @@ struct AppCtx {
     comments_req_id: StoredValue<u64, LocalStorage>,
     diff_generation: StoredValue<u64, LocalStorage>,
     file_fetch_queue: StoredValue<FileFetchQueue, LocalStorage>,
-    pending_thread_scroll: StoredValue<Option<(u64, String, String)>, LocalStorage>,
+    pending_thread_scroll: StoredValue<Option<PendingThreadScroll>, LocalStorage>,
+    thread_jump_seq: StoredValue<u64, LocalStorage>,
     pending_cursor_scroll_block: StoredValue<Option<ScrollLogicalPosition>, LocalStorage>,
     prefetched_line_counts: StoredValue<HashSet<String>, LocalStorage>,
     expand_in_flight: StoredValue<usize, LocalStorage>,
@@ -330,6 +342,7 @@ impl AppCtx {
             diff_generation: StoredValue::new_local(0),
             file_fetch_queue: StoredValue::new_local(FileFetchQueue::default()),
             pending_thread_scroll: StoredValue::new_local(None),
+            thread_jump_seq: StoredValue::new_local(0),
             pending_cursor_scroll_block: StoredValue::new_local(None),
             prefetched_line_counts: StoredValue::new_local(HashSet::new()),
             expand_in_flight: StoredValue::new_local(0),
@@ -531,38 +544,37 @@ fn pump_file_fetch_queue(ctx: AppCtx) {
                             }
 
                             // Complete any pending `jump_to_thread` scroll targeting this file.
-                            let pending_thread_dom = ctx
+                            let pending_thread = ctx
                                 .pending_thread_scroll
                                 .try_update_value(|pending| {
-                                    if let Some((gen_id, ref pending_path, _)) = *pending
-                                        && gen_id == generation
-                                        && *pending_path == path
+                                    if let Some(ref item) = *pending
+                                        && item.generation == generation
+                                        && item.card_file_path == path
                                     {
-                                        pending.take().map(|(_, _, dom_id)| dom_id)
+                                        pending.take().map(|item| item.thread)
                                     } else {
                                         None
                                     }
                                 })
                                 .flatten();
-                            if let Some(thread_dom) = pending_thread_dom {
+                            if let Some(thread) = pending_thread {
+                                let target_md_tab =
+                                    apply_markdown_tab_for_thread(ctx, &slot, &thread);
+                                let thread_dom = state::thread_element_id(&thread.id);
                                 let file_dom = state::file_element_id(&path);
-                                spawn_local(async move {
-                                    let _ = JsFuture::from(js_sys::Promise::resolve(
-                                        &JsValue::UNDEFINED,
-                                    ))
-                                    .await;
-                                    if ctx.diff_generation.try_get_value() == Some(generation)
-                                        && !keyboard::scroll_to_element_id(
-                                            &thread_dom,
-                                            ScrollLogicalPosition::Center,
-                                        )
-                                    {
-                                        let _ = keyboard::scroll_to_element_id(
-                                            &file_dom,
-                                            ScrollLogicalPosition::Start,
-                                        );
-                                    }
-                                });
+                                let jump_seq = next_req_id(ctx.thread_jump_seq);
+                                schedule_scroll_to_thread(
+                                    ctx,
+                                    ThreadScrollRequest {
+                                        generation,
+                                        jump_seq,
+                                        slot: Some(slot.clone()),
+                                        target_md_tab,
+                                        thread_dom,
+                                        file_dom,
+                                        will_render_inline: true,
+                                    },
+                                );
                             }
 
                             let _ = ctx.hydrated_files_rev.try_update(|rev| *rev += 1);
@@ -571,9 +583,9 @@ fn pump_file_fetch_queue(ctx: AppCtx) {
                             let _ = slot.loading_chunks.try_set(false);
                             let _ = slot.load_error.try_set(Some(err.to_string()));
                             let _ = ctx.pending_thread_scroll.try_update_value(|pending| {
-                                if let Some((gen_id, ref pending_path, _)) = *pending
-                                    && gen_id == generation
-                                    && *pending_path == path
+                                if let Some(ref item) = *pending
+                                    && item.generation == generation
+                                    && item.card_file_path == path
                                 {
                                     *pending = None;
                                 }
@@ -637,6 +649,7 @@ fn sync_file_slots(
                     slot.file_index.set(idx);
                 }
                 if !same_commits {
+                    slot.md_full_ready.set(false);
                     slot.pending_md_scroll.set(None);
                     slot.commits
                         .set((loaded.base_commit.clone(), loaded.commit.clone()));
@@ -651,6 +664,7 @@ fn sync_file_slots(
                     drag_state: RwSignal::new(None),
                     active_composer: RwSignal::new(None),
                     md_tab: RwSignal::new(MarkdownTab::Preview),
+                    md_full_ready: RwSignal::new(false),
                     pending_md_scroll: RwSignal::new(None),
                     is_near_viewport: RwSignal::new(false),
                     loading_chunks: RwSignal::new(false),
@@ -1618,6 +1632,145 @@ fn scoped_comments_untracked(ctx: AppCtx) -> Vec<JjCommentThread> {
     })
 }
 
+struct ThreadScrollRequest {
+    generation: u64,
+    jump_seq: u64,
+    slot: Option<FileCardSlot>,
+    target_md_tab: Option<MarkdownTab>,
+    thread_dom: String,
+    file_dom: String,
+    will_render_inline: bool,
+}
+
+fn is_thread_jump_current(ctx: AppCtx, generation: u64, jump_seq: u64) -> bool {
+    ctx.diff_generation.try_get_value() == Some(generation)
+        && ctx.thread_jump_seq.try_get_value() == Some(jump_seq)
+}
+
+async fn sleep_ms(window: &web_sys::Window, ms: i32) {
+    let promise = js_sys::Promise::new(&mut |resolve, _| {
+        let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms);
+    });
+    let _ = JsFuture::from(promise).await;
+}
+
+fn apply_markdown_tab_for_thread(
+    ctx: AppCtx,
+    slot: &FileCardSlot,
+    thread: &JjCommentThread,
+) -> Option<MarkdownTab> {
+    if !state::is_markdown_file(&slot.path) {
+        return None;
+    }
+    let diff = ctx.current_diff()?;
+    let file = slot.file.try_get_untracked()?;
+    let current_tab = slot
+        .md_tab
+        .try_get_untracked()
+        .unwrap_or(MarkdownTab::Preview);
+    let in_preview_hunk = thread.line_range.is_some_and(|lr| {
+        let exp = ctx
+            .expanded_lines
+            .with_untracked(|map| map.get(&slot.path).cloned());
+        let merged = merge_chunks_for_file(&file, exp.as_ref());
+        is_thread_line_in_chunks(&merged, thread.side, lr.end)
+    });
+    let target_tab = preferred_markdown_tab_for_thread(
+        thread,
+        current_tab,
+        file.status,
+        &diff.base_commit,
+        &diff.commit,
+        in_preview_hunk,
+    );
+    let _ = slot.pending_md_scroll.try_set(None);
+    if current_tab != target_tab {
+        let _ = slot.md_tab.try_set(target_tab);
+    }
+    Some(target_tab)
+}
+
+fn schedule_scroll_to_thread(ctx: AppCtx, req: ThreadScrollRequest) {
+    let Some(window) = web_sys::window() else {
+        if !req.will_render_inline
+            || !keyboard::scroll_to_element_id(&req.thread_dom, ScrollLogicalPosition::Center)
+        {
+            let _ = keyboard::scroll_to_element_id(&req.file_dom, ScrollLogicalPosition::Start);
+        }
+        return;
+    };
+
+    spawn_local(async move {
+        sleep_ms(&window, 0).await;
+        if !is_thread_jump_current(ctx, req.generation, req.jump_seq) {
+            return;
+        }
+        if !req.will_render_inline {
+            let _ = keyboard::scroll_to_element_id(&req.file_dom, ScrollLogicalPosition::Start);
+            return;
+        }
+
+        if keyboard::scroll_to_element_id(&req.thread_dom, ScrollLogicalPosition::Center) {
+            return;
+        }
+
+        // Wait briefly for `MarkdownPreviewBody` to finish fetching base/target blobs when jumping
+        // to an out-of-hunk `Full` thread or a `Preview` frontmatter thread whose table mounts
+        // once the blobs load.
+        if matches!(
+            req.target_md_tab,
+            Some(MarkdownTab::Preview | MarkdownTab::Full)
+        ) && let Some(ref slot) = req.slot
+        {
+            for _ in 0..60 {
+                if slot.md_full_ready.try_get_untracked() == Some(true) {
+                    break;
+                }
+                sleep_ms(&window, 50).await;
+                if !is_thread_jump_current(ctx, req.generation, req.jump_seq) {
+                    return;
+                }
+            }
+            sleep_ms(&window, 0).await;
+            if !is_thread_jump_current(ctx, req.generation, req.jump_seq) {
+                return;
+            }
+            if keyboard::scroll_to_element_id(&req.thread_dom, ScrollLogicalPosition::Center) {
+                return;
+            }
+        }
+
+        // Retry after one animation frame in case leaf-registration memos flushed asynchronously.
+        sleep_ms(&window, 16).await;
+        if !is_thread_jump_current(ctx, req.generation, req.jump_seq) {
+            return;
+        }
+        if keyboard::scroll_to_element_id(&req.thread_dom, ScrollLogicalPosition::Center) {
+            return;
+        }
+
+        // If a Markdown thread anchored on a non-leaf line (such as a blank line or fence delimiter)
+        // did not mount on `Preview`/`Full`, switch to `Code` so the jump still lands on its card.
+        if matches!(
+            req.target_md_tab,
+            Some(MarkdownTab::Preview | MarkdownTab::Full)
+        ) && let Some(ref slot) = req.slot
+        {
+            let _ = slot.pending_md_scroll.try_set(None);
+            let _ = slot.md_tab.try_set(MarkdownTab::Code);
+            sleep_ms(&window, 16).await;
+            if !is_thread_jump_current(ctx, req.generation, req.jump_seq) {
+                return;
+            }
+            if keyboard::scroll_to_element_id(&req.thread_dom, ScrollLogicalPosition::Center) {
+                return;
+            }
+        }
+
+        let _ = keyboard::scroll_to_element_id(&req.file_dom, ScrollLogicalPosition::Start);
+    });
+}
+
 fn jump_to_thread(ctx: AppCtx, thread: JjCommentThread) {
     let diff = ctx.current_diff();
     let will_render_inline = diff.as_ref().is_some_and(|d| {
@@ -1651,34 +1804,38 @@ fn jump_to_thread(ctx: AppCtx, thread: JjCommentThread) {
 
     mark_file_near_viewport(ctx, &card_file_path);
     let mut needs_hydration = false;
-    if let Some(slot) = ctx
+    let slot = ctx
         .file_slot_map
         .try_with_value(|map| map.get(&card_file_path).cloned())
-        .flatten()
-    {
+        .flatten();
+    if let Some(ref s) = slot {
         if will_render_inline
-            && slot
-                .visible_line_limit
+            && s.visible_line_limit
                 .try_get_untracked()
                 .unwrap_or(usize::MAX)
                 < usize::MAX
         {
-            let _ = slot.visible_line_limit.try_set(usize::MAX);
+            let _ = s.visible_line_limit.try_set(usize::MAX);
             let _ = ctx.hydrated_files_rev.try_update(|rev| *rev += 1);
         }
-        needs_hydration = slot
+        needs_hydration = s
             .file
             .try_with_untracked(|f| !f.chunks_loaded)
             .unwrap_or(false);
     }
 
+    let generation = ctx.diff_generation.get_value();
+    let jump_seq = next_req_id(ctx.thread_jump_seq);
     let thread_dom = state::thread_element_id(&thread.id);
     let file_dom = state::file_element_id(&card_file_path);
 
     if will_render_inline && needs_hydration {
-        let generation = ctx.diff_generation.get_value();
         ctx.pending_thread_scroll
-            .set_value(Some((generation, card_file_path.clone(), thread_dom)));
+            .set_value(Some(PendingThreadScroll {
+                generation,
+                card_file_path: card_file_path.clone(),
+                thread,
+            }));
         enqueue_file_diff_fetch_priority(ctx, card_file_path);
         if in_overview_expanded {
             let _ = keyboard::scroll_to_element_id(&file_dom, ScrollLogicalPosition::Start);
@@ -1690,24 +1847,24 @@ fn jump_to_thread(ctx: AppCtx, thread: JjCommentThread) {
         enqueue_file_diff_fetch_priority(ctx, card_file_path);
     }
     ctx.pending_thread_scroll.set_value(None);
-    let do_scroll = move || {
-        if !will_render_inline
-            || !keyboard::scroll_to_element_id(&thread_dom, ScrollLogicalPosition::Center)
-        {
-            let _ = keyboard::scroll_to_element_id(&file_dom, ScrollLogicalPosition::Start);
-        }
-    };
-    if let Some(window) = web_sys::window() {
-        let promise = js_sys::Promise::new(&mut |resolve, _| {
-            let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, 0);
-        });
-        spawn_local(async move {
-            let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
-            do_scroll();
-        });
+    let target_md_tab = if will_render_inline {
+        slot.as_ref()
+            .and_then(|s| apply_markdown_tab_for_thread(ctx, s, &thread))
     } else {
-        do_scroll();
-    }
+        None
+    };
+    schedule_scroll_to_thread(
+        ctx,
+        ThreadScrollRequest {
+            generation,
+            jump_seq,
+            slot,
+            target_md_tab,
+            thread_dom,
+            file_dom,
+            will_render_inline,
+        },
+    );
 }
 
 fn prefetch_line_count_for_file(ctx: AppCtx, file: Arc<DiffFile>) {

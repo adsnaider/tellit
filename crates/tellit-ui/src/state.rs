@@ -354,7 +354,7 @@ pub fn save_viewed_files(repo_root: &str, target_commit: &str, viewed: &HashSet<
     }
 }
 
-/// Diff layout mode rendered by [`crate::components::text_diff::TextDiffViewer`].
+/// Diff layout mode rendered by `TextDiffCard`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DiffViewMode {
     /// Unified single-column interleaved diff table.

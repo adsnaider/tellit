@@ -64,7 +64,7 @@ pub struct GraphCellLayout {
     pub dashed_down: bool,
 }
 
-/// Computed SVG cell instructions for a single row in [`JjRevisionTree`].
+/// Computed SVG cell instructions for a single row in `JjRevisionTreePanel`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GraphRowLayout {
     /// Ordered column cells from left to right.

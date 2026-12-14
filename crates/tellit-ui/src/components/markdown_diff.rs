@@ -928,6 +928,9 @@ pub fn MarkdownPreviewBody(
     let alive = StoredValue::new_local(true);
     on_cleanup(move || {
         let _ = alive.try_set_value(false);
+        if let Some(sig) = full_ready {
+            let _ = sig.try_set(false);
+        }
     });
 
     if need_base || need_target {

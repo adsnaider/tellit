@@ -296,6 +296,95 @@ pub fn extract_markdown_source_snippet(
     extract_snippet_across_merged(merged_chunks, side, range)
 }
 
+/// Returns `true` when `line` on `side` appears in any diff chunk of `chunks`.
+#[must_use]
+pub fn is_thread_line_in_chunks(chunks: &[MergedChunk], side: CommentSide, line: u32) -> bool {
+    chunks.iter().any(|chunk| {
+        chunk.iter_lines().any(|dl| match side {
+            CommentSide::Old => dl.old_line_number == Some(line),
+            CommentSide::New => dl.new_line_number == Some(line),
+        })
+    })
+}
+
+/// Selects the best [`MarkdownTab`] to display `thread` when jumping from the Comments Drawer or
+/// Unresolved Jump Menu.
+///
+/// Routing rules:
+/// - Whole-file threads (`line_range: None`) stay on `current_tab` when eligible on rendered tabs
+///   (`target_commit` on non-deleted files; `target_commit` or `base_commit` on deleted files),
+///   falling back to [`MarkdownTab::Code`] otherwise.
+/// - Threads on older evolog commits (matching neither `base_commit` nor `target_commit`) always
+///   fall back to [`MarkdownTab::Code`].
+/// - `target_commit` (`New`) line threads on non-deleted files stay on `Preview` when
+///   `in_preview_hunk` is `true`, stay on `Full` or `Code` when already there, and switch from
+///   `Preview` to `Full` when out of hunk.
+/// - `base_commit` (`Old`) line threads on deleted files stay on `Preview` when `in_preview_hunk`
+///   is `true`, stay on `Full` or `Code` when already there, and switch from `Preview` to `Full`
+///   when out of hunk.
+/// - `base_commit` (`Old`) line threads on non-deleted files stay on `Code` when already there,
+///   switch to (or stay on) `Preview` when `in_preview_hunk` is `true`, and fall back to `Code`
+///   when out of hunk.
+#[must_use]
+pub fn preferred_markdown_tab_for_thread(
+    thread: &JjCommentThread,
+    current_tab: MarkdownTab,
+    file_status: FileStatus,
+    base_commit: &str,
+    target_commit: &str,
+    in_preview_hunk: bool,
+) -> MarkdownTab {
+    let is_deleted = file_status == FileStatus::Deleted;
+    let is_base = commit_oid_matches(&thread.commit_id, base_commit);
+    let is_target = commit_oid_matches(&thread.commit_id, target_commit);
+
+    if thread.line_range.is_none() {
+        let eligible = if is_deleted {
+            is_target || is_base
+        } else {
+            is_target
+        };
+        return if eligible {
+            current_tab
+        } else {
+            MarkdownTab::Code
+        };
+    }
+
+    if !is_base && !is_target {
+        return MarkdownTab::Code;
+    }
+
+    if is_deleted {
+        if is_base && thread.side == CommentSide::Old {
+            return match current_tab {
+                MarkdownTab::Preview if in_preview_hunk => MarkdownTab::Preview,
+                MarkdownTab::Preview | MarkdownTab::Full => MarkdownTab::Full,
+                MarkdownTab::Code => MarkdownTab::Code,
+            };
+        }
+        return MarkdownTab::Code;
+    }
+
+    if is_target && thread.side == CommentSide::New {
+        return match current_tab {
+            MarkdownTab::Preview if in_preview_hunk => MarkdownTab::Preview,
+            MarkdownTab::Preview | MarkdownTab::Full => MarkdownTab::Full,
+            MarkdownTab::Code => MarkdownTab::Code,
+        };
+    }
+
+    if is_base && thread.side == CommentSide::Old {
+        return match current_tab {
+            MarkdownTab::Code => MarkdownTab::Code,
+            MarkdownTab::Preview | MarkdownTab::Full if in_preview_hunk => MarkdownTab::Preview,
+            MarkdownTab::Preview | MarkdownTab::Full => MarkdownTab::Code,
+        };
+    }
+
+    MarkdownTab::Code
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -738,6 +827,273 @@ mod tests {
                 LineRangeSpec { start: 3, end: 3 },
             ),
             "- Old chunk line",
+        );
+
+        assert!(is_thread_line_in_chunks(&chunks, CommentSide::Old, 3));
+        assert!(is_thread_line_in_chunks(&chunks, CommentSide::New, 3));
+        assert!(!is_thread_line_in_chunks(&chunks, CommentSide::New, 99));
+    }
+
+    #[test]
+    fn preferred_markdown_tab_for_thread_covers_all_routing_branches() {
+        let new_line = mk_thread(
+            "t-new",
+            TARGET_OID,
+            CommentSide::New,
+            Some(LineRangeSpec { start: 10, end: 12 }),
+        );
+        let old_line = mk_thread(
+            "t-old",
+            BASE_OID,
+            CommentSide::Old,
+            Some(LineRangeSpec { start: 4, end: 5 }),
+        );
+        let evolog_line = mk_thread(
+            "t-evo",
+            OLDER_OID,
+            CommentSide::New,
+            Some(LineRangeSpec { start: 10, end: 10 }),
+        );
+        let mismatched_side = mk_thread(
+            "t-mismatch",
+            BASE_OID,
+            CommentSide::New,
+            Some(LineRangeSpec { start: 4, end: 4 }),
+        );
+        let head_whole = mk_thread("t-head-file", TARGET_OID, CommentSide::New, None);
+        let base_whole = mk_thread("t-base-file", BASE_OID, CommentSide::Old, None);
+        let evolog_whole = mk_thread("t-evo-file", OLDER_OID, CommentSide::New, None);
+
+        // 1. Target-commit New line thread on modified file:
+        assert_eq!(
+            preferred_markdown_tab_for_thread(
+                &new_line,
+                MarkdownTab::Preview,
+                FileStatus::Modified,
+                BASE_OID,
+                TARGET_OID,
+                true,
+            ),
+            MarkdownTab::Preview,
+        );
+        assert_eq!(
+            preferred_markdown_tab_for_thread(
+                &new_line,
+                MarkdownTab::Preview,
+                FileStatus::Modified,
+                BASE_OID,
+                TARGET_OID,
+                false,
+            ),
+            MarkdownTab::Full,
+        );
+        assert_eq!(
+            preferred_markdown_tab_for_thread(
+                &new_line,
+                MarkdownTab::Full,
+                FileStatus::Modified,
+                BASE_OID,
+                TARGET_OID,
+                false,
+            ),
+            MarkdownTab::Full,
+        );
+        assert_eq!(
+            preferred_markdown_tab_for_thread(
+                &new_line,
+                MarkdownTab::Code,
+                FileStatus::Modified,
+                BASE_OID,
+                TARGET_OID,
+                true,
+            ),
+            MarkdownTab::Code,
+        );
+
+        // 2. Base-commit Old line thread on modified file:
+        assert_eq!(
+            preferred_markdown_tab_for_thread(
+                &old_line,
+                MarkdownTab::Preview,
+                FileStatus::Modified,
+                BASE_OID,
+                TARGET_OID,
+                true,
+            ),
+            MarkdownTab::Preview,
+        );
+        assert_eq!(
+            preferred_markdown_tab_for_thread(
+                &old_line,
+                MarkdownTab::Full,
+                FileStatus::Modified,
+                BASE_OID,
+                TARGET_OID,
+                true,
+            ),
+            MarkdownTab::Preview,
+        );
+        assert_eq!(
+            preferred_markdown_tab_for_thread(
+                &old_line,
+                MarkdownTab::Preview,
+                FileStatus::Modified,
+                BASE_OID,
+                TARGET_OID,
+                false,
+            ),
+            MarkdownTab::Code,
+        );
+        assert_eq!(
+            preferred_markdown_tab_for_thread(
+                &old_line,
+                MarkdownTab::Full,
+                FileStatus::Modified,
+                BASE_OID,
+                TARGET_OID,
+                false,
+            ),
+            MarkdownTab::Code,
+        );
+        assert_eq!(
+            preferred_markdown_tab_for_thread(
+                &old_line,
+                MarkdownTab::Code,
+                FileStatus::Modified,
+                BASE_OID,
+                TARGET_OID,
+                true,
+            ),
+            MarkdownTab::Code,
+        );
+
+        // 3. Deleted file line threads:
+        assert_eq!(
+            preferred_markdown_tab_for_thread(
+                &old_line,
+                MarkdownTab::Preview,
+                FileStatus::Deleted,
+                BASE_OID,
+                TARGET_OID,
+                true,
+            ),
+            MarkdownTab::Preview,
+        );
+        assert_eq!(
+            preferred_markdown_tab_for_thread(
+                &old_line,
+                MarkdownTab::Preview,
+                FileStatus::Deleted,
+                BASE_OID,
+                TARGET_OID,
+                false,
+            ),
+            MarkdownTab::Full,
+        );
+        assert_eq!(
+            preferred_markdown_tab_for_thread(
+                &old_line,
+                MarkdownTab::Full,
+                FileStatus::Deleted,
+                BASE_OID,
+                TARGET_OID,
+                false,
+            ),
+            MarkdownTab::Full,
+        );
+        assert_eq!(
+            preferred_markdown_tab_for_thread(
+                &new_line,
+                MarkdownTab::Preview,
+                FileStatus::Deleted,
+                BASE_OID,
+                TARGET_OID,
+                true,
+            ),
+            MarkdownTab::Code,
+        );
+
+        // 4. Older evolog and mismatched side/commit always fall back to Code:
+        for tab in [MarkdownTab::Preview, MarkdownTab::Full, MarkdownTab::Code] {
+            assert_eq!(
+                preferred_markdown_tab_for_thread(
+                    &evolog_line,
+                    tab,
+                    FileStatus::Modified,
+                    BASE_OID,
+                    TARGET_OID,
+                    true,
+                ),
+                MarkdownTab::Code,
+            );
+            assert_eq!(
+                preferred_markdown_tab_for_thread(
+                    &mismatched_side,
+                    tab,
+                    FileStatus::Modified,
+                    BASE_OID,
+                    TARGET_OID,
+                    true,
+                ),
+                MarkdownTab::Code,
+            );
+        }
+
+        // 5. Whole-file threads:
+        assert_eq!(
+            preferred_markdown_tab_for_thread(
+                &head_whole,
+                MarkdownTab::Preview,
+                FileStatus::Modified,
+                BASE_OID,
+                TARGET_OID,
+                false,
+            ),
+            MarkdownTab::Preview,
+        );
+        assert_eq!(
+            preferred_markdown_tab_for_thread(
+                &base_whole,
+                MarkdownTab::Preview,
+                FileStatus::Modified,
+                BASE_OID,
+                TARGET_OID,
+                false,
+            ),
+            MarkdownTab::Code,
+        );
+        assert_eq!(
+            preferred_markdown_tab_for_thread(
+                &head_whole,
+                MarkdownTab::Full,
+                FileStatus::Deleted,
+                BASE_OID,
+                TARGET_OID,
+                false,
+            ),
+            MarkdownTab::Full,
+        );
+        assert_eq!(
+            preferred_markdown_tab_for_thread(
+                &base_whole,
+                MarkdownTab::Preview,
+                FileStatus::Deleted,
+                BASE_OID,
+                TARGET_OID,
+                false,
+            ),
+            MarkdownTab::Preview,
+        );
+        assert_eq!(
+            preferred_markdown_tab_for_thread(
+                &evolog_whole,
+                MarkdownTab::Preview,
+                FileStatus::Modified,
+                BASE_OID,
+                TARGET_OID,
+                false,
+            ),
+            MarkdownTab::Code,
         );
     }
 }

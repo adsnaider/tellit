@@ -1461,11 +1461,12 @@ impl JujutsuService {
             Some(base_ref) => self.fetch_commit_meta(base_ref).await,
             None => None,
         };
-        let base_commit_id = normalized_base.map(|base_ref| {
-            base_meta
-                .as_ref()
-                .map_or_else(|| String::from(base_ref), |m| m.commit_id.clone())
-        });
+        let base_commit_id = resolve_comment_base_commit_id(
+            normalized_base,
+            base_meta.as_ref(),
+            target_meta.as_ref(),
+            &target_commit_id,
+        );
 
         let store = self.store_dir();
         let change_id_for_store = target_change_id.clone();
@@ -2584,6 +2585,24 @@ fn insert_thread(
     by_id.insert(thread.thread_id.clone(), thread_info_to_wire(thread, side));
 }
 
+fn resolve_comment_base_commit_id(
+    normalized_base: Option<&str>,
+    base_meta: Option<&CommitMeta>,
+    target_meta: Option<&CommitMeta>,
+    target_commit_id: &str,
+) -> Option<String> {
+    let candidate = match normalized_base {
+        Some(base_ref) => {
+            Some(base_meta.map_or_else(|| String::from(base_ref), |m| m.commit_id.clone()))
+        }
+        None => target_meta.and_then(|m| m.parents.first().cloned()),
+    };
+    candidate.filter(|base_cid| {
+        let trimmed = base_cid.trim();
+        !trimmed.is_empty() && !commit_id_matches(trimmed, target_commit_id)
+    })
+}
+
 fn map_threads_for_diff(
     target_commit_id: &str,
     base_commit_id: Option<&str>,
@@ -2939,6 +2958,127 @@ mod tests {
         assert_eq!(mapped[0].side, CommentSide::Old);
         assert_eq!(mapped[1].id, "t-target");
         assert_eq!(mapped[1].side, CommentSide::New);
+    }
+
+    #[test]
+    fn maps_parent_diff_cross_change_base_threads_onto_old_side() {
+        let parent_thread = ThreadInfo {
+            thread_id: String::from("t-parent"),
+            change_id: String::from("chg-parent"),
+            commit_id: String::from("parent1111"),
+            git_commit_hash: String::from("parent1111"),
+            filepath: String::from("docs/guide.md"),
+            line_range: Some(LineRange { start: 3, end: 5 }),
+            comments: alloc::vec![String::from("Why delete this?")],
+            resolved: false,
+        };
+        let head_thread = ThreadInfo {
+            thread_id: String::from("t-head"),
+            change_id: String::from("chg-head"),
+            commit_id: String::from("head2222"),
+            git_commit_hash: String::from("head2222"),
+            filepath: String::from("docs/guide.md"),
+            line_range: Some(LineRange { start: 8, end: 8 }),
+            comments: alloc::vec![String::from("Clarify heading")],
+            resolved: false,
+        };
+
+        // Case 1: head change already has threads alongside a parent-commit deletion thread.
+        let both = map_threads_for_diff(
+            "head2222",
+            Some("parent1111"),
+            alloc::vec![head_thread],
+            Vec::new(),
+            alloc::vec![parent_thread.clone()],
+        );
+        assert_eq!(both.len(), 2);
+        assert_eq!(both[0].id, "t-parent");
+        assert_eq!(both[0].change_id, "chg-parent");
+        assert_eq!(both[0].side, CommentSide::Old);
+        assert_eq!(both[1].id, "t-head");
+        assert_eq!(both[1].change_id, "chg-head");
+        assert_eq!(both[1].side, CommentSide::New);
+
+        // Case 2: head change has no threads yet; parent-commit deletion thread still loads as Old.
+        let base_only = map_threads_for_diff(
+            "head2222",
+            Some("parent1111"),
+            Vec::new(),
+            Vec::new(),
+            alloc::vec![parent_thread],
+        );
+        assert_eq!(base_only.len(), 1);
+        assert_eq!(base_only[0].id, "t-parent");
+        assert_eq!(base_only[0].side, CommentSide::Old);
+    }
+
+    #[test]
+    fn resolves_comment_base_commit_for_parent_interdiff_and_self_diff() {
+        let mk_meta = |commit_id: &str, change_id: &str, parents: Vec<&str>| CommitMeta {
+            commit_id: String::from(commit_id),
+            change_id: String::from(change_id),
+            parents: parents.into_iter().map(String::from).collect(),
+            is_working_copy: false,
+            description: String::new(),
+        };
+
+        let target = mk_meta("head2222", "chg-head", alloc::vec!["parent1111"]);
+        let explicit_base = mk_meta("base0000", "chg-head", alloc::vec!["parent1111"]);
+
+        // Parent diff falls back to the target's first parent.
+        assert_eq!(
+            resolve_comment_base_commit_id(None, None, Some(&target), "head2222").as_deref(),
+            Some("parent1111"),
+        );
+
+        // Explicit interdiff uses the resolved base commit ID.
+        assert_eq!(
+            resolve_comment_base_commit_id(
+                Some("base0000"),
+                Some(&explicit_base),
+                Some(&target),
+                "head2222",
+            )
+            .as_deref(),
+            Some("base0000"),
+        );
+
+        // Self-diff guard suppresses base commit loading when base resolves to target.
+        let self_base = resolve_comment_base_commit_id(
+            Some("head2222"),
+            Some(&target),
+            Some(&target),
+            "head2222",
+        );
+        assert_eq!(self_base, None);
+
+        // Guarded self-diff maps target threads strictly onto New.
+        let target_thread = ThreadInfo {
+            thread_id: String::from("t-self"),
+            change_id: String::from("chg-head"),
+            commit_id: String::from("head2222"),
+            git_commit_hash: String::from("head2222"),
+            filepath: String::from("src/lib.rs"),
+            line_range: Some(LineRange { start: 1, end: 1 }),
+            comments: alloc::vec![String::from("Keep on New")],
+            resolved: false,
+        };
+        let mapped = map_threads_for_diff(
+            "head2222",
+            self_base.as_deref(),
+            alloc::vec![target_thread],
+            Vec::new(),
+            Vec::new(),
+        );
+        assert_eq!(mapped.len(), 1);
+        assert_eq!(mapped[0].side, CommentSide::New);
+
+        // Root commit with no parents returns None.
+        let root = mk_meta("00000000", "chg-root", Vec::new());
+        assert_eq!(
+            resolve_comment_base_commit_id(None, None, Some(&root), "00000000"),
+            None,
+        );
     }
 
     #[test]

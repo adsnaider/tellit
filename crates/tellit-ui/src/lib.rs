@@ -67,7 +67,8 @@ use components::text_diff::expanded::{
 use components::text_diff::word_highlight;
 use components::text_diff::{
     ActiveComposer, CHUNK_WINDOW_STEP_LINES, CreateThreadEvent, ExpandAction, ExpandLinesEvent,
-    LineSelectionDrag, extract_snippet_for_file, is_thread_visible_inline, parse_comment_side,
+    LineSelectionDrag, commit_oid_matches, extract_snippet_for_file, is_thread_visible_inline,
+    parse_comment_side, thread_matches_file,
 };
 use route::{AppRoute, RouteQuery};
 pub use state::{ConnectionState, DiffViewMode, RepoStatusState, ResolvedTheme};
@@ -1552,37 +1553,107 @@ fn connect_watch(
     }
 }
 
+fn select_comment_commit_id<'a>(
+    side: CommentSide,
+    base_commit: &'a str,
+    target_commit: &'a str,
+) -> &'a str {
+    if side == CommentSide::Old && !base_commit.is_empty() {
+        base_commit
+    } else {
+        target_commit
+    }
+}
+
+fn scope_threads_for_diff(
+    threads: &[JjCommentThread],
+    selected_change_id: &str,
+    diff_base_commit: &str,
+    diff_target_commit: &str,
+    files: &[Arc<DiffFile>],
+) -> Vec<JjCommentThread> {
+    threads
+        .iter()
+        .filter(|t| {
+            if !selected_change_id.is_empty() && t.change_id == selected_change_id {
+                return true;
+            }
+            if t.side == CommentSide::New
+                && !diff_target_commit.is_empty()
+                && commit_oid_matches(&t.commit_id, diff_target_commit)
+            {
+                return true;
+            }
+            if t.side == CommentSide::Old
+                && !diff_base_commit.is_empty()
+                && commit_oid_matches(&t.commit_id, diff_base_commit)
+            {
+                return files.iter().any(|f| thread_matches_file(t, f));
+            }
+            selected_change_id.is_empty()
+        })
+        .cloned()
+        .collect()
+}
+
+fn resolve_thread_card_path<'a>(
+    thread: &'a JjCommentThread,
+    files: &'a [Arc<DiffFile>],
+) -> &'a str {
+    files
+        .iter()
+        .find(|f| thread_matches_file(thread, f))
+        .map_or(thread.file_path.as_str(), |f| f.path.as_str())
+}
+
+fn scoped_comments_untracked(ctx: AppCtx) -> Vec<JjCommentThread> {
+    let selected_cid = ctx.selected_change_id.get_untracked();
+    ctx.comments.with_untracked(|threads| {
+        ctx.diff_data.with_untracked(|diff| match diff.as_ref() {
+            Some(d) => {
+                scope_threads_for_diff(threads, &selected_cid, &d.base_commit, &d.commit, &d.files)
+            }
+            None => scope_threads_for_diff(threads, &selected_cid, "", "", &[]),
+        })
+    })
+}
+
 fn jump_to_thread(ctx: AppCtx, thread: JjCommentThread) {
-    let will_render_inline = ctx.current_diff().is_some_and(|diff| {
+    let diff = ctx.current_diff();
+    let will_render_inline = diff.as_ref().is_some_and(|d| {
         is_thread_visible_inline(
             &thread,
             ctx.show_resolved_inline.get_untracked(),
-            &diff.base_commit,
-            &diff.commit,
+            &d.base_commit,
+            &d.commit,
         )
     });
+    let card_file_path = diff.as_ref().map_or_else(
+        || thread.file_path.clone(),
+        |d| String::from(resolve_thread_card_path(&thread, &d.files)),
+    );
 
     let in_overview_expanded = matches!(ctx.route.get_untracked(), AppRoute::ChangeOverview { .. })
         && ctx
             .overview_expanded_files
-            .with_untracked(|set| set.contains(&thread.file_path));
+            .with_untracked(|set| set.contains(&card_file_path));
 
     if in_overview_expanded {
-        ctx.selected_file_path.set(Some(thread.file_path.clone()));
+        ctx.selected_file_path.set(Some(card_file_path.clone()));
     } else {
         let already_on_file = ctx
             .route
-            .with_untracked(|r| r.file_path() == Some(thread.file_path.as_str()));
+            .with_untracked(|r| r.file_path() == Some(card_file_path.as_str()));
         if !already_on_file {
-            navigate_to_file(ctx, thread.file_path.clone(), !will_render_inline);
+            navigate_to_file(ctx, card_file_path.clone(), !will_render_inline);
         }
     }
 
-    mark_file_near_viewport(ctx, &thread.file_path);
+    mark_file_near_viewport(ctx, &card_file_path);
     let mut needs_hydration = false;
     if let Some(slot) = ctx
         .file_slot_map
-        .try_with_value(|map| map.get(&thread.file_path).cloned())
+        .try_with_value(|map| map.get(&card_file_path).cloned())
         .flatten()
     {
         if will_render_inline
@@ -1602,16 +1673,13 @@ fn jump_to_thread(ctx: AppCtx, thread: JjCommentThread) {
     }
 
     let thread_dom = state::thread_element_id(&thread.id);
-    let file_dom = state::file_element_id(&thread.file_path);
+    let file_dom = state::file_element_id(&card_file_path);
 
     if will_render_inline && needs_hydration {
         let generation = ctx.diff_generation.get_value();
-        ctx.pending_thread_scroll.set_value(Some((
-            generation,
-            thread.file_path.clone(),
-            thread_dom,
-        )));
-        enqueue_file_diff_fetch_priority(ctx, thread.file_path);
+        ctx.pending_thread_scroll
+            .set_value(Some((generation, card_file_path.clone(), thread_dom)));
+        enqueue_file_diff_fetch_priority(ctx, card_file_path);
         if in_overview_expanded {
             let _ = keyboard::scroll_to_element_id(&file_dom, ScrollLogicalPosition::Start);
         }
@@ -1619,7 +1687,7 @@ fn jump_to_thread(ctx: AppCtx, thread: JjCommentThread) {
     }
 
     if needs_hydration {
-        enqueue_file_diff_fetch_priority(ctx, thread.file_path);
+        enqueue_file_diff_fetch_priority(ctx, card_file_path);
     }
     ctx.pending_thread_scroll.set_value(None);
     let do_scroll = move || {
@@ -2314,13 +2382,8 @@ pub fn App() -> impl IntoView {
             evt.on_done.run(Err(String::from("No active diff loaded")));
             return;
         };
-        let base_state = ctx.base_commit_id.get_untracked();
-        let is_interdiff = base_state != "parent" && !base_state.is_empty();
-        let commit_id = if evt.side == CommentSide::Old && is_interdiff {
-            diff.base_commit.clone()
-        } else {
-            diff.commit.clone()
-        };
+        let commit_id =
+            select_comment_commit_id(evt.side, &diff.base_commit, &diff.commit).to_owned();
 
         spawn_local(async move {
             let req = CreateCommentRequest {
@@ -2397,13 +2460,33 @@ pub fn App() -> impl IntoView {
     let active_route_query =
         Memo::new(move |_| ctx.route.with(|r| r.query().cloned().unwrap_or_default()));
 
+    let scoped_comments = Memo::new(move |_| {
+        let selected_cid = ctx.selected_change_id.get();
+        ctx.comments.with(|threads| {
+            ctx.diff_data.with(|diff| match diff.as_ref() {
+                Some(d) => scope_threads_for_diff(
+                    threads,
+                    &selected_cid,
+                    &d.base_commit,
+                    &d.commit,
+                    &d.files,
+                ),
+                None => scope_threads_for_diff(threads, &selected_cid, "", "", &[]),
+            })
+        })
+    });
+
     let comment_counts_by_file = Memo::new(move |_| {
-        ctx.comments.with(|list| {
-            let mut counts: HashMap<String, usize> = HashMap::new();
-            for thread in list {
-                *counts.entry(thread.file_path.clone()).or_insert(0) += 1;
-            }
-            counts
+        scoped_comments.with(|list| {
+            ctx.diff_data.with(|diff| {
+                let files: &[Arc<DiffFile>] = diff.as_ref().map_or(&[], |d| d.files.as_slice());
+                let mut counts: HashMap<String, usize> = HashMap::new();
+                for thread in list {
+                    let key = resolve_thread_card_path(thread, files);
+                    *counts.entry(String::from(key)).or_insert(0) += 1;
+                }
+                counts
+            })
         })
     });
 
@@ -2576,7 +2659,7 @@ pub fn App() -> impl IntoView {
                                 </button>
                             </div>
                             <UnresolvedJumpMenu
-                                threads=ctx.comments
+                                threads=scoped_comments
                                 on_jump_to_thread=on_jump_to_thread
                                 on_open_drawer=Callback::new(move |()| ctx.drawer_open.set(true))
                             />
@@ -2873,9 +2956,8 @@ pub fn App() -> impl IntoView {
                                                     })}
                                                 </span>
                                                 {move || {
-                                                    let total_threads = ctx.comments.with(Vec::len);
-                                                    let unresolved_threads = ctx
-                                                        .comments
+                                                    let total_threads = scoped_comments.with(Vec::len);
+                                                    let unresolved_threads = scoped_comments
                                                         .with(|list| list.iter().filter(|t| !t.resolved).count());
                                                     (total_threads > 0).then(|| view! {
                                                         <span class={if unresolved_threads > 0 {
@@ -2921,7 +3003,7 @@ pub fn App() -> impl IntoView {
                                                         file_path=active_route_file_path
                                                         ordered_file_slots=ctx.ordered_file_slots
                                                         reviewed_files=ctx.reviewed_files
-                                                        all_threads=ctx.comments
+                                                        all_threads=scoped_comments
                                                         diff_mode=ctx.diff_mode
                                                         show_resolved_inline=ctx.show_resolved_inline
                                                         expanded_lines=ctx.expanded_lines
@@ -2944,7 +3026,7 @@ pub fn App() -> impl IntoView {
                                                         ordered_file_slots=ctx.ordered_file_slots
                                                         overview_expanded_files=ctx.overview_expanded_files
                                                         reviewed_files=ctx.reviewed_files
-                                                        all_threads=ctx.comments
+                                                        all_threads=scoped_comments
                                                         diff_mode=ctx.diff_mode
                                                         show_resolved_inline=ctx.show_resolved_inline
                                                         expanded_lines=ctx.expanded_lines
@@ -2968,7 +3050,7 @@ pub fn App() -> impl IntoView {
                 {move || is_jj_workspace.get().then(|| view! {
                     <CommentsDrawer
                         is_open=ctx.drawer_open
-                        threads=ctx.comments
+                        threads=scoped_comments
                         show_resolved_inline=ctx.show_resolved_inline
                         target_commit_id=ctx.target_commit_id
                         base_commit_id=ctx.base_commit_id
@@ -3382,9 +3464,10 @@ fn handle_global_keydown(ctx: AppCtx, ev: &KeyboardEvent) {
         }
         "N" | "P" => {
             ev.prevent_default();
-            let unresolved: Vec<JjCommentThread> = ctx
-                .comments
-                .with_untracked(|list| list.iter().filter(|t| !t.resolved).cloned().collect());
+            let unresolved: Vec<JjCommentThread> = scoped_comments_untracked(ctx)
+                .into_iter()
+                .filter(|t| !t.resolved)
+                .collect();
             if unresolved.is_empty() {
                 return;
             }
@@ -3527,13 +3610,12 @@ fn handle_global_keydown(ctx: AppCtx, ev: &KeyboardEvent) {
         }
         "C" => {
             ev.prevent_default();
-            let prompt = ctx.comments.with_untracked(|comments| {
-                state::format_all_comments_prompt(
-                    comments,
-                    &ctx.target_commit_id.get_untracked(),
-                    &ctx.base_commit_id.get_untracked(),
-                )
-            });
+            let comments = scoped_comments_untracked(ctx);
+            let prompt = state::format_all_comments_prompt(
+                &comments,
+                &ctx.target_commit_id.get_untracked(),
+                &ctx.base_commit_id.get_untracked(),
+            );
             if !prompt.is_empty() {
                 spawn_local(async move {
                     let _ = api::copy_to_clipboard(&prompt).await;
@@ -3734,6 +3816,137 @@ mod tests {
         assert_eq!(
             RepoStatusState::Error(String::from("network timeout")).badge_label(),
             "Status unavailable"
+        );
+    }
+
+    #[test]
+    fn select_comment_commit_id_routes_old_side_to_base_on_parent_and_interdiff() {
+        let base = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let target = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        assert_eq!(
+            select_comment_commit_id(CommentSide::Old, base, target),
+            base
+        );
+        assert_eq!(
+            select_comment_commit_id(CommentSide::New, base, target),
+            target
+        );
+        // Empty base falls back to target so submission never sends an empty commit ID.
+        assert_eq!(
+            select_comment_commit_id(CommentSide::Old, "", target),
+            target
+        );
+    }
+
+    #[test]
+    fn scope_threads_for_diff_keeps_change_threads_and_in_diff_base_threads_only() {
+        let base = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let target = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let unrelated_commit = "cccccccccccccccccccccccccccccccccccccccc";
+
+        let mk_file = |path: &str, old_path: Option<&str>, status: tellit_types::FileStatus| {
+            Arc::new(DiffFile {
+                path: String::from(path),
+                old_path: old_path.map(String::from),
+                status,
+                additions: 1,
+                deletions: 1,
+                is_generated: false,
+                chunks: Vec::new(),
+                chunks_loaded: true,
+            })
+        };
+        let files = alloc::vec![
+            mk_file("docs/guide.md", None, tellit_types::FileStatus::Modified),
+            mk_file(
+                "docs/new_name.md",
+                Some("docs/old_name.md"),
+                tellit_types::FileStatus::Renamed,
+            ),
+        ];
+
+        let mk_thread =
+            |id: &str, change_id: &str, commit_id: &str, file_path: &str, side: CommentSide| {
+                JjCommentThread {
+                    id: String::from(id),
+                    change_id: String::from(change_id),
+                    commit_id: String::from(commit_id),
+                    file_path: String::from(file_path),
+                    side,
+                    line_range: Some(LineRangeSpec { start: 3, end: 3 }),
+                    resolved: false,
+                    comments: alloc::vec![String::from("note")],
+                }
+            };
+
+        let threads = alloc::vec![
+            // Selected change thread on a modified file -> kept.
+            mk_thread(
+                "t-head-doc",
+                "chg-head",
+                target,
+                "docs/guide.md",
+                CommentSide::New
+            ),
+            // Selected change thread on a file later reverted out of diff.files -> still kept.
+            mk_thread(
+                "t-head-reverted",
+                "chg-head",
+                target,
+                "src/reverted.rs",
+                CommentSide::New
+            ),
+            // Parent-commit Old thread on a file touched in diff.files -> kept.
+            mk_thread(
+                "t-base-doc",
+                "chg-parent",
+                base,
+                "docs/guide.md",
+                CommentSide::Old
+            ),
+            // Parent-commit Old thread on a renamed file's old_path -> kept.
+            mk_thread(
+                "t-base-renamed",
+                "chg-parent",
+                base,
+                "docs/old_name.md",
+                CommentSide::Old
+            ),
+            // Parent-commit Old thread on an untouched file NOT in diff.files -> dropped.
+            mk_thread(
+                "t-base-untouched",
+                "chg-parent",
+                base,
+                "src/untouched.rs",
+                CommentSide::Old
+            ),
+            // Cross-change Old thread from an unrelated commit -> dropped.
+            mk_thread(
+                "t-other-commit",
+                "chg-other",
+                unrelated_commit,
+                "docs/guide.md",
+                CommentSide::Old
+            ),
+        ];
+
+        let scoped = scope_threads_for_diff(&threads, "chg-head", base, target, &files);
+        let ids: Vec<&str> = scoped.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            alloc::vec![
+                "t-head-doc",
+                "t-head-reverted",
+                "t-base-doc",
+                "t-base-renamed",
+            ]
+        );
+
+        // Renamed file Old-side thread maps onto the file's new card path.
+        assert_eq!(
+            resolve_thread_card_path(&scoped[3], &files),
+            "docs/new_name.md"
         );
     }
 }

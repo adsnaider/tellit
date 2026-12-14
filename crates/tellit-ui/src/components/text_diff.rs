@@ -346,7 +346,8 @@ fn is_hex_commit_ref(raw: &str) -> bool {
 ///
 /// Matches exact 40- or 64-character OIDs case-insensitively and allows legacy short hex prefixes
 /// (at least 6 characters) stored under `.tellit/<change_id>/<commit_id>/`.
-fn commit_oid_matches(a: &str, b: &str) -> bool {
+#[must_use]
+pub fn commit_oid_matches(a: &str, b: &str) -> bool {
     if !is_hex_commit_ref(a) || !is_hex_commit_ref(b) {
         return false;
     }
@@ -354,6 +355,56 @@ fn commit_oid_matches(a: &str, b: &str) -> bool {
     longer
         .get(..shorter.len())
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(shorter))
+}
+
+/// Returns `true` when `thread` targets `file`, matching `file.old_path` for `CommentSide::Old`
+/// threads on renamed files.
+#[must_use]
+pub fn thread_matches_file(thread: &JjCommentThread, file: &DiffFile) -> bool {
+    thread.file_path == file.path
+        || (thread.side == CommentSide::Old
+            && file.old_path.as_deref() == Some(thread.file_path.as_str()))
+}
+
+/// Selects the repository-relative path to submit when creating a comment on `side` of `file`.
+///
+/// For `CommentSide::Old` on a renamed file, comments are anchored against the base commit's
+/// `old_path` so `.tellit/` matches the path that existed in `base_commit`.
+#[must_use]
+pub fn comment_submit_path(file: &DiffFile, side: CommentSide) -> &str {
+    match side {
+        CommentSide::Old => file.old_path.as_deref().unwrap_or(file.path.as_str()),
+        CommentSide::New => file.path.as_str(),
+    }
+}
+
+/// Returns `true` when `thread` is a `CommentSide::Old` thread authored on a different Jujutsu
+/// change than `selected_change_id` (for example, a parent-commit thread from `main`).
+#[must_use]
+pub fn is_cross_change_old_thread(thread: &JjCommentThread, selected_change_id: &str) -> bool {
+    thread.side == CommentSide::Old
+        && !selected_change_id.is_empty()
+        && thread.change_id != selected_change_id
+}
+
+/// Filters `active_threads` to those that were not placed inline on any rendered code row in
+/// `placed_keys`, suppressing cross-change `Old` threads so unrelated base-change comments never
+/// spill into the unplaced header section.
+#[must_use]
+fn collect_unplaced_threads(
+    active_threads: &[JjCommentThread],
+    placed_keys: &HashSet<(CommentSide, u32)>,
+    selected_change_id: &str,
+) -> Vec<JjCommentThread> {
+    active_threads
+        .iter()
+        .filter(|t| !is_cross_change_old_thread(t, selected_change_id))
+        .filter(|t| {
+            t.line_range
+                .is_none_or(|lr| !placed_keys.contains(&(t.side, lr.end)))
+        })
+        .cloned()
+        .collect()
 }
 
 /// Returns `true` when `thread` should appear inline for a diff between `base_commit` and `target_commit`.
@@ -1046,6 +1097,7 @@ pub fn TextDiffCard(
     #[prop(into)] loading_chunks: Signal<bool>,
     #[prop(into)] load_error: Signal<Option<String>>,
     visible_line_limit: RwSignal<usize>,
+    #[prop(into)] change_id: Signal<String>,
     #[prop(into)] all_threads: Signal<Vec<JjCommentThread>>,
     #[prop(into)] reviewed_files: Signal<HashSet<String>>,
     #[prop(into)] collapsed_files: Signal<HashSet<String>>,
@@ -1079,7 +1131,6 @@ pub fn TextDiffCard(
     let path_viewed_and_next = path.clone();
     let path_for_viewed = path.clone();
     let path_for_collapsed = path.clone();
-    let path_for_threads = path.clone();
     let path_for_title = path.clone();
     let path_for_edit = path.clone();
     let path_for_exp = path.clone();
@@ -1139,14 +1190,21 @@ pub fn TextDiffCard(
     let visible_threads = Memo::new(move |_| {
         let show_resolved = show_resolved_inline.get();
         let (base_commit, target_commit) = commits.get();
-        all_threads.with(|list| {
-            list.iter()
-                .filter(|t| {
-                    t.file_path == path_for_threads
-                        && is_thread_visible_inline(t, show_resolved, &base_commit, &target_commit)
-                })
-                .cloned()
-                .collect::<Vec<_>>()
+        file.with(|f| {
+            all_threads.with(|list| {
+                list.iter()
+                    .filter(|t| {
+                        thread_matches_file(t, f)
+                            && is_thread_visible_inline(
+                                t,
+                                show_resolved,
+                                &base_commit,
+                                &target_commit,
+                            )
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
         })
     });
     let total_thread_count = Memo::new(move |_| visible_threads.with(Vec::len));
@@ -1310,9 +1368,11 @@ pub fn TextDiffCard(
         }
         let merged = merged_chunks_memo.get();
         if supports_expansion(&file_arc) {
+            let sel_cid = change_id.get();
             let plan = visible_threads.with(|threads| {
-                file_exp_memo
-                    .with(|exp| compute_auto_expand_plan(&file_arc, &merged, exp.as_ref(), threads))
+                file_exp_memo.with(|exp| {
+                    compute_auto_expand_plan(&file_arc, &merged, exp.as_ref(), threads, &sel_cid)
+                })
             });
             if let Some(plan) = plan {
                 on_expand_lines.run(ExpandLinesEvent {
@@ -1773,7 +1833,6 @@ pub fn TextDiffCard(
                 }).into_any()
             } else {
                 let path_for_whole_submit = path_for_body.clone();
-                let path_for_line_submit = path_for_body.clone();
                 let path_for_code_retry = path_for_retry.clone();
 
                 view! {
@@ -1979,8 +2038,19 @@ pub fn TextDiffCard(
                                             if active_threads.is_empty() {
                                                 return Vec::new();
                                             }
-                                            if !active_threads.iter().any(|t| t.line_range.is_some()) {
-                                                return active_threads;
+                                            let sel_cid = change_id.get();
+                                            let has_eligible_line_threads = active_threads
+                                                .iter()
+                                                .any(|t| {
+                                                    !is_cross_change_old_thread(t, &sel_cid)
+                                                        && t.line_range.is_some()
+                                                });
+                                            if !has_eligible_line_threads {
+                                                return collect_unplaced_threads(
+                                                    &active_threads,
+                                                    &HashSet::new(),
+                                                    &sel_cid,
+                                                );
                                             }
                                             let placed_keys = window_plan_memo.with(|plan| {
                                                 collect_rendered_code_keys(
@@ -1990,14 +2060,11 @@ pub fn TextDiffCard(
                                                     mode,
                                                 )
                                             });
-                                            active_threads
-                                                .into_iter()
-                                                .filter(|t| {
-                                                    t.line_range.is_none_or(|lr| {
-                                                        !placed_keys.contains(&(t.side, lr.end))
-                                                    })
-                                                })
-                                                .collect::<Vec<_>>()
+                                            collect_unplaced_threads(
+                                                &active_threads,
+                                                &placed_keys,
+                                                &sel_cid,
+                                            )
                                         });
 
                                         let chunk_count = merged_chunks.len();
@@ -2087,7 +2154,12 @@ pub fn TextDiffCard(
                                                     let counts_for_for = Arc::clone(&chunk_counts);
                                                     let file_for_for = Arc::clone(&file_snapshot);
                                                     let path_for_for = path_clone.clone();
-                                                    let submit_path_for_for = path_for_line_submit.clone();
+                                                    let submit_old_for_for =
+                                                        comment_submit_path(&file_snapshot, CommentSide::Old)
+                                                            .to_owned();
+                                                    let submit_new_for_for =
+                                                        comment_submit_path(&file_snapshot, CommentSide::New)
+                                                            .to_owned();
 
                                                     view! {
                                                         <For
@@ -2182,7 +2254,10 @@ pub fn TextDiffCard(
                                                                                 mc,
                                                                                 &all_rows[start..end],
                                                                                 &path_for_for,
-                                                                                &submit_path_for_for,
+                                                                                ChunkSubmitPaths {
+                                                                                    old: &submit_old_for_for,
+                                                                                    new: &submit_new_for_for,
+                                                                                },
                                                                                 chunk_ctx,
                                                                             ).into_any()
                                                                         } else {
@@ -2190,7 +2265,10 @@ pub fn TextDiffCard(
                                                                                 mc,
                                                                                 seg.row_start..seg.row_end,
                                                                                 &path_for_for,
-                                                                                &submit_path_for_for,
+                                                                                ChunkSubmitPaths {
+                                                                                    old: &submit_old_for_for,
+                                                                                    new: &submit_new_for_for,
+                                                                                },
                                                                                 chunk_ctx,
                                                                             ).into_any()
                                                                         }}
@@ -2834,11 +2912,18 @@ fn render_line_actions(
     }
 }
 
+/// Repository-relative paths submitted when commenting on the old or new side of a diff chunk.
+#[derive(Clone, Copy)]
+struct ChunkSubmitPaths<'a> {
+    old: &'a str,
+    new: &'a str,
+}
+
 fn render_unified_chunk(
     mc: &MergedChunk,
     row_range: core::ops::Range<usize>,
     file_path: &str,
-    submit_file_path: &str,
+    submit_paths: ChunkSubmitPaths<'_>,
     ctx: ChunkRenderCtx,
 ) -> impl IntoView {
     let start = row_range.start.min(mc.lines.len());
@@ -2905,7 +2990,8 @@ fn render_unified_chunk(
                                     })
                                 }))
                     };
-                    let submit_path = String::from(submit_file_path);
+                    let submit_old = String::from(submit_paths.old);
+                    let submit_new = String::from(submit_paths.new);
 
                     let thread_views = move || {
                         let _ = ctx.thread_notifier.try_update_value(|reg| {
@@ -3003,7 +3089,10 @@ fn render_unified_chunk(
                                     return None;
                                 }
                                 ctx.active_composer.get().map(|comp| {
-                                    let sp = submit_path.clone();
+                                    let sp = match comp.side {
+                                        CommentSide::Old => submit_old.clone(),
+                                        CommentSide::New => submit_new.clone(),
+                                    };
                                     let title = format_composer_title(comp.range, comp.side);
                                     view! {
                                         <tr class="diff-inline-slot">
@@ -3048,7 +3137,7 @@ fn render_split_chunk(
     mc: &MergedChunk,
     rows: &[SideBySideRow],
     file_path: &str,
-    submit_file_path: &str,
+    submit_paths: ChunkSubmitPaths<'_>,
     ctx: ChunkRenderCtx,
 ) -> impl IntoView {
     view! {
@@ -3083,8 +3172,8 @@ fn render_split_chunk(
                     let is_context_pair = old_line.is_some_and(|l| l.kind == DiffLineKind::Context)
                         && new_line.is_some_and(|l| l.kind == DiffLineKind::Context);
 
-                    let submit_old = String::from(submit_file_path);
-                    let submit_new = String::from(submit_file_path);
+                    let submit_old = String::from(submit_paths.old);
+                    let submit_new = String::from(submit_paths.new);
 
                     let old_id = old_src.map(|(oc, ol)| {
                         state::diff_line_element_id(file_path, oc, ol, CommentSide::Old)
@@ -4333,5 +4422,146 @@ mod tests {
             &synthetic_parent,
             head_full
         ));
+    }
+
+    #[test]
+    fn renamed_file_matching_and_submit_path_routing() {
+        let renamed = DiffFile {
+            path: String::from("docs/new_name.md"),
+            old_path: Some(String::from("docs/old_name.md")),
+            status: FileStatus::Renamed,
+            additions: 2,
+            deletions: 1,
+            is_generated: false,
+            chunks: Vec::new(),
+            chunks_loaded: true,
+        };
+        let modified = DiffFile {
+            path: String::from("src/lib.rs"),
+            old_path: None,
+            status: FileStatus::Modified,
+            additions: 1,
+            deletions: 1,
+            is_generated: false,
+            chunks: Vec::new(),
+            chunks_loaded: true,
+        };
+
+        assert_eq!(
+            comment_submit_path(&renamed, CommentSide::Old),
+            "docs/old_name.md"
+        );
+        assert_eq!(
+            comment_submit_path(&renamed, CommentSide::New),
+            "docs/new_name.md"
+        );
+        assert_eq!(
+            comment_submit_path(&modified, CommentSide::Old),
+            "src/lib.rs"
+        );
+        assert_eq!(
+            comment_submit_path(&modified, CommentSide::New),
+            "src/lib.rs"
+        );
+
+        let mk_thread = |file_path: &str, side: CommentSide| JjCommentThread {
+            id: String::from("t-1"),
+            commit_id: String::from("0123456789abcdef0123456789abcdef01234567"),
+            change_id: String::from("chg-1"),
+            file_path: String::from(file_path),
+            side,
+            line_range: Some(LineRangeSpec { start: 2, end: 2 }),
+            resolved: false,
+            comments: alloc::vec![String::from("note")],
+        };
+
+        // Old-side threads match either `old_path` or `path`; New-side threads match only `path`.
+        assert!(thread_matches_file(
+            &mk_thread("docs/old_name.md", CommentSide::Old),
+            &renamed,
+        ));
+        assert!(thread_matches_file(
+            &mk_thread("docs/new_name.md", CommentSide::Old),
+            &renamed,
+        ));
+        assert!(thread_matches_file(
+            &mk_thread("docs/new_name.md", CommentSide::New),
+            &renamed,
+        ));
+        assert!(!thread_matches_file(
+            &mk_thread("docs/old_name.md", CommentSide::New),
+            &renamed,
+        ));
+        assert!(!thread_matches_file(
+            &mk_thread("docs/other.md", CommentSide::Old),
+            &renamed,
+        ));
+    }
+
+    #[test]
+    fn cross_change_old_threads_render_inline_without_polluting_unplaced_header() {
+        let mk_thread =
+            |id: &str, change_id: &str, side: CommentSide, line_range: Option<LineRangeSpec>| {
+                JjCommentThread {
+                    id: String::from(id),
+                    commit_id: String::from("0123456789abcdef0123456789abcdef01234567"),
+                    change_id: String::from(change_id),
+                    file_path: String::from("src/lib.rs"),
+                    side,
+                    line_range,
+                    resolved: false,
+                    comments: alloc::vec![String::from("note")],
+                }
+            };
+
+        let parent_in_hunk = mk_thread(
+            "t-parent-hunk",
+            "chg-parent",
+            CommentSide::Old,
+            Some(LineRangeSpec { start: 5, end: 5 }),
+        );
+        let parent_out_of_hunk = mk_thread(
+            "t-parent-untouched",
+            "chg-parent",
+            CommentSide::Old,
+            Some(LineRangeSpec { start: 90, end: 90 }),
+        );
+        let parent_whole_file = mk_thread("t-parent-file", "chg-parent", CommentSide::Old, None);
+        let same_change_old_unplaced = mk_thread(
+            "t-same-old",
+            "chg-head",
+            CommentSide::Old,
+            Some(LineRangeSpec { start: 70, end: 70 }),
+        );
+        let head_whole_file = mk_thread("t-head-file", "chg-head", CommentSide::New, None);
+
+        assert!(is_cross_change_old_thread(&parent_in_hunk, "chg-head"));
+        assert!(!is_cross_change_old_thread(
+            &same_change_old_unplaced,
+            "chg-head"
+        ));
+        assert!(!is_cross_change_old_thread(&head_whole_file, "chg-head"));
+
+        let active = alloc::vec![
+            parent_in_hunk.clone(),
+            parent_out_of_hunk,
+            parent_whole_file,
+            same_change_old_unplaced,
+            head_whole_file,
+        ];
+
+        // ThreadIndex still indexes the cross-change Old thread so it renders inline on row 5.
+        let index = ThreadIndex::from_threads(&active);
+        let inline_hits = index.unified_line_threads_for(DiffLineKind::Delete, Some(5), None);
+        assert_eq!(inline_hits.len(), 1);
+        assert_eq!(inline_hits[0].id, "t-parent-hunk");
+
+        // Unplaced fallback excludes all cross-change Old threads (out-of-hunk and whole-file),
+        // while keeping same-change Old and head whole-file threads.
+        let mut placed = HashSet::new();
+        placed.insert((CommentSide::Old, 5));
+        let unplaced = collect_unplaced_threads(&active, &placed, "chg-head");
+        let unplaced_ids: Vec<&str> = unplaced.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(unplaced_ids, alloc::vec!["t-same-old", "t-head-file"]);
     }
 }

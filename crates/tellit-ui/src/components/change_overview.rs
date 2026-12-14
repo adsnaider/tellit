@@ -13,8 +13,8 @@ use web_sys::{HtmlInputElement, MouseEvent};
 
 use crate::components::file_list::status_badge_class;
 use crate::components::is_plain_primary_click;
-use crate::components::text_diff::TextDiffCard;
 use crate::components::text_diff::expanded::ExpandedLinesMap;
+use crate::components::text_diff::{TextDiffCard, thread_matches_file};
 use crate::route::{AppRoute, COMMIT_MESSAGE_PATH, RouteQuery};
 use crate::state::{self, AutoCollapseReason, DiffViewMode};
 use crate::{DiffCardCallbacks, FileCardSlot};
@@ -96,16 +96,22 @@ pub fn ChangeOverview(
     let empty_collapsed = Signal::derive(HashSet::<String>::new);
 
     let thread_summaries = Memo::new(move |_| {
-        all_threads.with(|list| {
-            let mut map: HashMap<String, FileThreadSummary> = HashMap::new();
-            for t in list {
-                let entry = map.entry(t.file_path.clone()).or_default();
-                entry.total += 1;
-                if !t.resolved {
-                    entry.unresolved += 1;
+        ordered_file_slots.with(|slots| {
+            all_threads.with(|list| {
+                let mut map: HashMap<String, FileThreadSummary> = HashMap::new();
+                for t in list {
+                    let card_path = slots
+                        .iter()
+                        .find(|slot| slot.file.with(|f| thread_matches_file(t, f)))
+                        .map_or_else(|| t.file_path.clone(), |slot| slot.path.clone());
+                    let entry = map.entry(card_path).or_default();
+                    entry.total += 1;
+                    if !t.resolved {
+                        entry.unresolved += 1;
+                    }
                 }
-            }
-            map
+                map
+            })
         })
     });
 
@@ -467,6 +473,7 @@ pub fn ChangeOverview(
                                                     loading_chunks=card_slot.loading_chunks
                                                     load_error=card_slot.load_error
                                                     visible_line_limit=card_slot.visible_line_limit
+                                                    change_id=change_id
                                                     all_threads=all_threads
                                                     reviewed_files=reviewed_files
                                                     collapsed_files=empty_collapsed

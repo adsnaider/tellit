@@ -2185,3 +2185,104 @@ async fn spa_change_and_file_routes_serve_index_html_without_masking_404s() {
     server.shutdown();
     server.wait().await.unwrap();
 }
+
+#[tokio::test]
+async fn jj_parent_diff_comments_include_base_commit_old_threads_alongside_head_new_threads() {
+    let repo = setup_jj_test_repo();
+    let root = repo.path();
+
+    fs::create_dir_all(root.join("docs")).unwrap();
+    fs::write(
+        root.join("docs/guide.md"),
+        "# Guide\n\nOld paragraph to remove.\n\nKeep this.\n",
+    )
+    .unwrap();
+    run_jj_test(root, &["describe", "-m", "docs: add guide"]);
+    let parent_commit = run_jj_test(root, &["log", "-r", "@", "--no-graph", "-T", "commit_id"]);
+
+    run_jj_test(root, &["new", "-m", "docs: update guide"]);
+    fs::write(
+        root.join("docs/guide.md"),
+        "# Guide\n\nNew replacement paragraph.\n\nKeep this.\n",
+    )
+    .unwrap();
+    let head_commit = run_jj_test(root, &["log", "-r", "@", "--no-graph", "-T", "commit_id"]);
+    assert_ne!(parent_commit, head_commit);
+
+    let server = start_server(
+        ServerConfig::new(root.to_path_buf())
+            .with_port(Some(0))
+            .with_keep_alive(true)
+            .with_quiet(true),
+    )
+    .await
+    .unwrap();
+    let client = reqwest::Client::new();
+
+    // Anchor a deletion comment on the parent commit and an addition comment on the head commit.
+    let base_created: CreateCommentResponse = client
+        .post(format!("{}/api/jj/comments", server.url))
+        .json(&CreateCommentRequest {
+            commit_id: parent_commit.clone(),
+            file_path: String::from("docs/guide.md"),
+            line_range: Some(LineRangeSpec { start: 3, end: 3 }),
+            content: String::from("Why remove the old paragraph?"),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let head_created: CreateCommentResponse = client
+        .post(format!("{}/api/jj/comments", server.url))
+        .json(&CreateCommentRequest {
+            commit_id: head_commit.clone(),
+            file_path: String::from("docs/guide.md"),
+            line_range: Some(LineRangeSpec { start: 3, end: 3 }),
+            content: String::from("Nice replacement."),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Parent-diff query (no `base` parameter) must return the parent-commit thread as `Old`
+    // alongside the head-commit thread as `New`.
+    let comments_resp: JjCommentsResponse = client
+        .get(format!(
+            "{}/api/jj/comments?target={head_commit}",
+            server.url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(comments_resp.threads.len(), 2);
+
+    let old_thread = comments_resp
+        .threads
+        .iter()
+        .find(|t| t.id == base_created.thread_id)
+        .expect("parent-commit thread must be returned for parent diff");
+    assert_eq!(old_thread.side, CommentSide::Old);
+    assert_eq!(old_thread.commit_id, parent_commit);
+    assert_eq!(old_thread.comments, vec!["Why remove the old paragraph?"]);
+
+    let new_thread = comments_resp
+        .threads
+        .iter()
+        .find(|t| t.id == head_created.thread_id)
+        .expect("head-commit thread must be returned for parent diff");
+    assert_eq!(new_thread.side, CommentSide::New);
+    assert_eq!(new_thread.commit_id, head_commit);
+    assert_eq!(new_thread.comments, vec!["Nice replacement."]);
+
+    server.shutdown();
+    server.wait().await.unwrap();
+}

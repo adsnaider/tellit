@@ -179,6 +179,7 @@ pub fn SingleFileView(
                             loading_chunks=slot.loading_chunks
                             load_error=slot.load_error
                             visible_line_limit=slot.visible_line_limit
+                            change_id=change_id
                             all_threads=all_threads
                             reviewed_files=reviewed_files
                             collapsed_files=empty_collapsed

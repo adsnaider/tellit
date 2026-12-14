@@ -24,13 +24,19 @@
         # Must match the `wasm-bindgen` pin in `Cargo.toml` / `Cargo.lock`.
         wasmBindgenCli = pkgs.wasm-bindgen-cli_0_2_129;
 
-        # List `crates/tellit-ui` subpaths explicitly so local `dist/` and `.stage/`
+        # List UI crate subpaths explicitly so local `dist/` and `.stage/`
         # directories never enter path-based evaluations.
         uiSrc = lib.fileset.toSource {
           root = ./.;
           fileset = lib.fileset.unions [
             ./Cargo.lock
             ./Cargo.toml
+            ./crates/tellit-md/Cargo.toml
+            ./crates/tellit-md-render/Cargo.toml
+            ./crates/tellit-md-render/src
+            ./crates/tellit-md-render/styles
+            ./crates/tellit-md-types/Cargo.toml
+            ./crates/tellit-md-ui/Cargo.toml
             ./crates/tellit-types/Cargo.toml
             ./crates/tellit-types/src
             ./crates/tellit-ui/Cargo.toml
@@ -41,6 +47,27 @@
           ];
         };
 
+        mdUiSrc = lib.fileset.toSource {
+          root = ./.;
+          fileset = lib.fileset.unions [
+            ./Cargo.lock
+            ./Cargo.toml
+            ./crates/tellit-md/Cargo.toml
+            ./crates/tellit-md-render/Cargo.toml
+            ./crates/tellit-md-render/src
+            ./crates/tellit-md-render/styles
+            ./crates/tellit-md-types/Cargo.toml
+            ./crates/tellit-md-types/src
+            ./crates/tellit-md-ui/Cargo.toml
+            ./crates/tellit-md-ui/index.html
+            ./crates/tellit-md-ui/styles.css
+            ./crates/tellit-md-ui/public
+            ./crates/tellit-md-ui/src
+            ./crates/tellit-types/Cargo.toml
+            ./crates/tellit-ui/Cargo.toml
+          ];
+        };
+
         cliSrc = lib.fileset.toSource {
           root = ./.;
           fileset = lib.fileset.unions [
@@ -48,8 +75,29 @@
             ./Cargo.toml
             ./build.rs
             ./src
+            ./crates/tellit-md/Cargo.toml
+            ./crates/tellit-md-render/Cargo.toml
+            ./crates/tellit-md-types/Cargo.toml
+            ./crates/tellit-md-ui/Cargo.toml
             ./crates/tellit-types/Cargo.toml
             ./crates/tellit-types/src
+            ./crates/tellit-ui/Cargo.toml
+          ];
+        };
+
+        mdCliSrc = lib.fileset.toSource {
+          root = ./.;
+          fileset = lib.fileset.unions [
+            ./Cargo.lock
+            ./Cargo.toml
+            ./crates/tellit-md/Cargo.toml
+            ./crates/tellit-md/build.rs
+            ./crates/tellit-md/src
+            ./crates/tellit-md-render/Cargo.toml
+            ./crates/tellit-md-types/Cargo.toml
+            ./crates/tellit-md-types/src
+            ./crates/tellit-md-ui/Cargo.toml
+            ./crates/tellit-types/Cargo.toml
             ./crates/tellit-ui/Cargo.toml
           ];
         };
@@ -62,6 +110,17 @@
             ./build.rs
             ./src
             ./tests
+            ./crates/tellit-md/Cargo.toml
+            ./crates/tellit-md/build.rs
+            ./crates/tellit-md/src
+            ./crates/tellit-md/tests
+            ./crates/tellit-md-render/Cargo.toml
+            ./crates/tellit-md-render/src
+            ./crates/tellit-md-render/styles
+            ./crates/tellit-md-types/Cargo.toml
+            ./crates/tellit-md-types/src
+            ./crates/tellit-md-ui/Cargo.toml
+            ./crates/tellit-md-ui/src
             ./crates/tellit-types/Cargo.toml
             ./crates/tellit-types/src
             ./crates/tellit-ui/Cargo.toml
@@ -90,54 +149,81 @@
         wasmCommonArgs =
           commonCargoArgs
           // {
-            pname = "tellit-ui";
             CARGO_BUILD_TARGET = "wasm32-unknown-unknown";
-            cargoExtraArgs = "--locked -p tellit-ui";
             nativeBuildInputs = [
               pkgs.lld
               pkgs.binaryen
             ];
           };
 
-        tellit-ui-deps = craneLib.buildDepsOnly (
+        # Share one wasm32 dependency build across both Trunk UI packages.
+        wasm-ui-deps = craneLib.buildDepsOnly (
           wasmCommonArgs
           // {
+            pname = "tellit-wasm-ui-deps";
             inherit dummySrc;
+            cargoExtraArgs = "--locked -p tellit-ui -p tellit-md-ui";
             cargoCheckCommand = "true";
             doCheck = false;
           }
         );
 
+        trunkCommonArgs = {
+          cargoArtifacts = wasm-ui-deps;
+          wasm-bindgen-cli = wasmBindgenCli;
+          trunkIndexPath = "index.html";
+          # Use env vars instead of `--offline`/`--locked` CLI flags because trunk 0.21+
+          # takes optional bool values on those flags and misparses a trailing index path.
+          TRUNK_OFFLINE = "true";
+          TRUNK_BUILD_LOCKED = "true";
+          TRUNK_BUILD_NO_SRI = "true";
+          TRUNK_TOOLS_WASM_BINDGEN = wasmBindgenCli.version;
+          postBuild = ''
+            for wasm in ./dist/*_bg.wasm; do
+              wasm-opt -Oz "$wasm" -o "$wasm.opt"
+              mv "$wasm.opt" "$wasm"
+            done
+            mv ./dist ../..
+            cd ../..
+          '';
+        };
+
         tellit-ui = craneLib.buildTrunkPackage (
           wasmCommonArgs
+          // trunkCommonArgs
           // {
+            pname = "tellit-ui";
             src = uiSrc;
-            cargoArtifacts = tellit-ui-deps;
-            wasm-bindgen-cli = wasmBindgenCli;
-            trunkIndexPath = "index.html";
-            # Use env vars instead of `--offline`/`--locked` CLI flags because trunk 0.21+
-            # takes optional bool values on those flags and misparses a trailing index path.
-            TRUNK_OFFLINE = "true";
-            TRUNK_BUILD_LOCKED = "true";
-            TRUNK_BUILD_NO_SRI = "true";
-            TRUNK_TOOLS_WASM_BINDGEN = wasmBindgenCli.version;
+            cargoExtraArgs = "--locked -p tellit-ui";
             # Cargo requires every workspace member to have at least one target file on disk.
             postPatch = ''
-              mkdir -p src
-              touch src/main.rs
+              mkdir -p src crates/tellit-md/src crates/tellit-md-types/src crates/tellit-md-ui/src
+              touch src/main.rs crates/tellit-md/src/main.rs crates/tellit-md-types/src/lib.rs crates/tellit-md-ui/src/main.rs
             '';
             preBuild = ''
               export HOME="$TMPDIR"
               export CARGO_TARGET_DIR="$(realpath -m "''${CARGO_TARGET_DIR:-target}")"
               cd crates/tellit-ui
             '';
-            postBuild = ''
-              for wasm in ./dist/*_bg.wasm; do
-                wasm-opt -Oz "$wasm" -o "$wasm.opt"
-                mv "$wasm.opt" "$wasm"
-              done
-              mv ./dist ../..
-              cd ../..
+          }
+        );
+
+        tellit-md-ui = craneLib.buildTrunkPackage (
+          wasmCommonArgs
+          // trunkCommonArgs
+          // {
+            pname = "tellit-md-ui";
+            src = mdUiSrc;
+            cargoExtraArgs = "--locked -p tellit-md-ui";
+            # Cargo requires every workspace member to have at least one target file on disk.
+            postPatch = ''
+              mkdir -p src crates/tellit-md/src crates/tellit-types/src crates/tellit-ui/src
+              touch src/main.rs crates/tellit-md/src/main.rs crates/tellit-types/src/lib.rs crates/tellit-ui/src/main.rs
+            '';
+            preBuild = ''
+              export HOME="$TMPDIR"
+              export CARGO_TARGET_DIR="$(realpath -m "''${CARGO_TARGET_DIR:-target}")"
+              cd crates/tellit-md-ui
             '';
           }
         );
@@ -163,14 +249,40 @@
             doCheck = false;
             # Cargo requires every workspace member to have at least one target file on disk.
             postPatch = ''
-              mkdir -p crates/tellit-ui/src
-              touch crates/tellit-ui/src/main.rs
+              mkdir -p crates/tellit-md/src crates/tellit-md-render/src crates/tellit-md-types/src crates/tellit-md-ui/src crates/tellit-ui/src
+              touch crates/tellit-md/src/main.rs crates/tellit-md-render/src/lib.rs crates/tellit-md-types/src/lib.rs crates/tellit-md-ui/src/main.rs crates/tellit-ui/src/main.rs
             '';
           }
         );
 
-        # Wrap the CLI binary with `TELLIT_WEB_DIR` pointing at `tellit-ui` so UI and
-        # skill edits never rebuild `tellit-cli`.
+        tellit-md-cli-deps = craneLib.buildDepsOnly (
+          commonCargoArgs
+          // {
+            pname = "tellit-md-cli";
+            inherit dummySrc;
+            cargoExtraArgs = "--locked -p tellit-md";
+            cargoCheckCommand = "true";
+            doCheck = false;
+          }
+        );
+
+        tellit-md-cli = craneLib.buildPackage (
+          commonCargoArgs
+          // {
+            pname = "tellit-md-cli";
+            src = mdCliSrc;
+            cargoArtifacts = tellit-md-cli-deps;
+            cargoExtraArgs = "--locked -p tellit-md";
+            doCheck = false;
+            # Cargo requires every workspace member to have at least one target file on disk.
+            postPatch = ''
+              mkdir -p src crates/tellit-md-render/src crates/tellit-md-ui/src crates/tellit-types/src crates/tellit-ui/src
+              touch src/main.rs crates/tellit-md-render/src/lib.rs crates/tellit-md-ui/src/main.rs crates/tellit-types/src/lib.rs crates/tellit-ui/src/main.rs
+            '';
+          }
+        );
+
+        # Wrap the CLI binaries with their UI store paths so UI edits never rebuild the CLIs.
         tellit =
           pkgs.runCommandLocal "tellit-${version}" {
             pname = "tellit";
@@ -186,6 +298,20 @@
             install -Dm644 ${./skills/tellit/SKILL.md} $out/share/tellit/skills/tellit/SKILL.md
           '';
 
+        tellit-md =
+          pkgs.runCommandLocal "tellit-md-${version}" {
+            pname = "tellit-md";
+            inherit version;
+            nativeBuildInputs = [
+              pkgs.makeBinaryWrapper
+            ];
+            meta.mainProgram = "tellit-md";
+          } ''
+            makeBinaryWrapper ${tellit-md-cli}/bin/tellit-md $out/bin/tellit-md \
+              --inherit-argv0 \
+              --set-default TELLIT_MD_WEB_DIR ${tellit-md-ui}
+          '';
+
         # Separate workspace + dev-dependency cache so `nix build` skips dev-dependencies
         # while `nix flake check` reuses cached test artifacts.
         tellit-test-deps = craneLib.buildDepsOnly (
@@ -199,12 +325,12 @@
         );
       in {
         packages = {
-          inherit tellit tellit-ui;
+          inherit tellit tellit-ui tellit-md tellit-md-ui;
           default = tellit;
         };
 
         checks = {
-          inherit tellit;
+          inherit tellit tellit-md;
           tellit-tests = craneLib.cargoTest (
             commonCargoArgs
             // {
@@ -247,9 +373,11 @@
         ...
       }: let
         tellitPkg = self.packages.${pkgs.stdenv.hostPlatform.system}.tellit;
+        tellitMdPkg = self.packages.${pkgs.stdenv.hostPlatform.system}.tellit-md;
       in {
         home.packages = [
           tellitPkg
+          tellitMdPkg
         ];
         skills = lib.mkIf (config ? skills) {
           tellit = "${tellitPkg}/share/tellit/skills/tellit";

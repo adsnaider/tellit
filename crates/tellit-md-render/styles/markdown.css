@@ -450,6 +450,102 @@
   background-color: var(--color-bg-secondary);
 }
 
+/* Diff-aware GFM table blocks (Unified and stacked Split Before/After modes) */
+.md-diff-table-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.md-diff-table__notice {
+  padding: 6px 10px;
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  background-color: var(--tint-warning-bg);
+  color: var(--color-warning-bright);
+  font-size: 12px;
+}
+
+.md-diff-table__pane {
+  min-width: 0;
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  background-color: var(--color-bg-secondary);
+  overflow: hidden;
+}
+
+.md-diff-table__pane--before {
+  border-top: 3px solid var(--diff-del-border);
+}
+
+.md-diff-table__pane--after {
+  border-top: 3px solid var(--diff-add-border);
+}
+
+.md-diff-table__pane-label {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 6px;
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--color-border);
+  background-color: var(--color-bg-tertiary);
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--color-text-secondary);
+}
+
+.md-diff-table__pane > .md-table-wrap {
+  background-color: var(--color-bg-primary);
+}
+
+:where(.md-diff-table__pane .md-diff-table) th:first-child,
+:where(.md-diff-table__pane .md-diff-table) td:first-child {
+  border-left: none;
+}
+
+:where(.md-diff-table__pane .md-diff-table) th:last-child,
+:where(.md-diff-table__pane .md-diff-table) td:last-child {
+  border-right: none;
+}
+
+:where(.md-diff-table__pane .md-diff-table) thead tr:first-child > th,
+:where(.md-diff-table__pane .md-diff-table) tbody:first-child tr:first-child > td {
+  border-top: none;
+}
+
+:where(.md-diff-table__pane .md-diff-table) tbody:last-child tr:last-child > td,
+:where(.md-diff-table__pane .md-diff-table) thead:last-child tr:last-child > th {
+  border-bottom: none;
+}
+
+/* Row tints use :where(...) (0,0,1) so host selection styles always win across themes/color-vision. */
+:where(.md-table tr.md-diff-table-row--add) > th,
+:where(.md-table tr.md-diff-table-row--add) > td {
+  background-color: var(--diff-add-bg);
+}
+
+:where(.md-table tr.md-diff-table-row--del) > th,
+:where(.md-table tr.md-diff-table-row--del) > td {
+  background-color: var(--diff-del-bg);
+}
+
+.md-diff-table tr.md-diff-table-row--add > :first-child {
+  border-left: 4px solid var(--diff-add-border);
+}
+
+.md-diff-table tr.md-diff-table-row--del > :first-child {
+  border-left: 4px solid var(--diff-del-border);
+}
+
+.md-diff-table tr.md-diff-table-row--contextual > th {
+  color: var(--color-text-muted);
+  font-weight: 500;
+  border-bottom: 2px dashed var(--color-border);
+}
+
 .md-footnote-def {
   display: flex;
   gap: 8px;
@@ -613,6 +709,7 @@ div.md-leaf-wrap:has(> .md-hr) {
   padding-left: 30px;
 }
 
+.md-table:has(tbody tr.md-leaf-wrap) > thead > tr:not(.md-leaf-wrap) > th:first-child,
 .fm-table:has(tbody tr.md-leaf-wrap) > thead th:first-child,
 .fm-table:has(tbody td.md-leaf-wrap) > thead th:nth-child(2),
 .fm-table:has(tbody td.md-leaf-wrap) > thead th:nth-child(3) {

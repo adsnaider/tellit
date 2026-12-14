@@ -76,6 +76,8 @@ pub enum MdNode {
     },
     /// Fenced or indented code block.
     CodeBlock {
+        /// `true` for fenced code blocks (` ``` ` / `~~~`), `false` for indented code blocks.
+        is_fenced: bool,
         /// First whitespace-delimited info-string token (such as `"rust"` or `"mermaid"`), if any.
         lang: Option<String>,
         /// Raw code text inside the block.
@@ -447,6 +449,7 @@ enum Frame {
         line_range: Option<SourceLineRange>,
     },
     CodeBlock {
+        is_fenced: bool,
         lang: Option<String>,
         code: String,
         code_line_numbers: Vec<Option<u32>>,
@@ -697,15 +700,18 @@ pub fn parse_markdown(markdown: &str, mapper: LineMapper<'_>, heading_ids: bool)
                     line_range: map_range(range),
                 }),
                 Tag::CodeBlock(kind) => {
-                    let lang = match kind {
-                        CodeBlockKind::Fenced(info) => info
-                            .split_whitespace()
-                            .next()
-                            .filter(|s| !s.is_empty())
-                            .map(String::from),
-                        CodeBlockKind::Indented => None,
+                    let (is_fenced, lang) = match kind {
+                        CodeBlockKind::Fenced(info) => (
+                            true,
+                            info.split_whitespace()
+                                .next()
+                                .filter(|s| !s.is_empty())
+                                .map(String::from),
+                        ),
+                        CodeBlockKind::Indented => (false, None),
                     };
                     stack.push(Frame::CodeBlock {
+                        is_fenced,
                         lang,
                         code: String::new(),
                         code_line_numbers: Vec::new(),
@@ -942,12 +948,14 @@ fn frame_into_node(frame: Frame, heading_ids: bool, slugs: &mut SlugRegistry) ->
             line_range,
         }),
         Frame::CodeBlock {
+            is_fenced,
             lang,
             code,
             code_line_numbers,
             at_line_start: _,
             line_range,
         } => Some(MdNode::CodeBlock {
+            is_fenced,
             lang,
             code,
             code_line_numbers,
@@ -1091,6 +1099,7 @@ mod tests {
         assert!(matches!(
             nodes[3],
             MdNode::CodeBlock {
+                is_fenced: true,
                 line_range: Some(SourceLineRange { start: 12, end: 14 }),
                 ..
             }
@@ -1164,6 +1173,7 @@ mod tests {
         assert!(matches!(
             &nodes[1],
             MdNode::CodeBlock {
+                is_fenced: true,
                 lang: Some(lang),
                 code_line_numbers,
                 line_range: Some(SourceLineRange { start: 3, end: 8 }),
@@ -1177,6 +1187,7 @@ mod tests {
         assert!(matches!(
             &nodes[1],
             MdNode::CodeBlock {
+                is_fenced: false,
                 lang: None,
                 code_line_numbers,
                 ..
@@ -1192,6 +1203,7 @@ mod tests {
         assert!(matches!(
             &children[0],
             MdNode::CodeBlock {
+                is_fenced: true,
                 code_line_numbers,
                 ..
             } if code_line_numbers.as_slice() == [Some(2), Some(3)]
@@ -1207,6 +1219,7 @@ mod tests {
         assert!(matches!(
             &nodes[0],
             MdNode::CodeBlock {
+                is_fenced: true,
                 code_line_numbers,
                 line_range: Some(SourceLineRange { start: 20, end: 24 }),
                 ..

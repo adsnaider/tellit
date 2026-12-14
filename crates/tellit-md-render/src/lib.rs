@@ -11,6 +11,8 @@
 //!   and interactive `Diagram | Source` toggle components.
 //! - [`url`] validates URLs and safely resolves local relative assets with optional cache-busting.
 //! - [`render`] turns Markdown documents into Leptos views via [`MarkdownDocument`].
+//! - [`table_diff`] renders diff-aware GFM tables in Unified or stacked Before / After mode via
+//!   [`TableDiffBlock`].
 //! - [`MARKDOWN_CSS`] and [`MarkdownStyles`] ship the default stylesheet with zero-specificity
 //!   `:where(:root)` / `:where([data-theme="light"])` fallback theme tokens.
 //!
@@ -43,6 +45,7 @@ pub mod mermaid;
 pub mod parser;
 pub mod render;
 pub mod syntax;
+pub mod table_diff;
 pub mod url;
 
 use alloc::string::{String, ToString};
@@ -72,6 +75,9 @@ pub use render::{
 pub use syntax::{
     CodeToken, TokenKind, TokenizedCodeLine, render_tokens_view, tokenize_code_block,
     tokenize_code_line,
+};
+pub use table_diff::{
+    TableDiffBlock, TableDiffMode, TableDiffRow, TableDiffRowKind, TableDiffSection,
 };
 pub use url::{UrlKind, is_external_http_url, is_safe_url, resolve_url};
 
@@ -210,6 +216,57 @@ mod reactive_class {
     }
 }
 
+mod table_cell {
+    use leptos::prelude::*;
+
+    use crate::parser::{MdNode, TableAlignment};
+    use crate::render::{RenderOptions, render_markdown_nodes};
+
+    pub fn alignment_class(align: TableAlignment) -> &'static str {
+        match align {
+            TableAlignment::None => "",
+            TableAlignment::Left => "md-align-left",
+            TableAlignment::Center => "md-align-center",
+            TableAlignment::Right => "md-align-right",
+        }
+    }
+
+    pub fn render_table_cell(
+        cell: MdNode,
+        is_header: bool,
+        align: Option<TableAlignment>,
+        action: Option<AnyView>,
+        options: &RenderOptions,
+    ) -> AnyView {
+        let children = match cell {
+            MdNode::TableCell { children, .. } => children,
+            other => alloc::vec![other],
+        };
+        let cls = alignment_class(align.unwrap_or(TableAlignment::None));
+        let inner = render_markdown_nodes(children, options);
+        let action_view = action.map(|a| view! { <span class="md-leaf-action">{a}</span> });
+        if is_header {
+            view! { <th class=cls>{inner}{action_view}</th> }.into_any()
+        } else {
+            view! { <td class=cls>{inner}{action_view}</td> }.into_any()
+        }
+    }
+
+    pub fn render_empty_table_cell(
+        is_header: bool,
+        align: Option<TableAlignment>,
+        action: Option<AnyView>,
+    ) -> AnyView {
+        let cls = alignment_class(align.unwrap_or(TableAlignment::None));
+        let action_view = action.map(|a| view! { <span class="md-leaf-action">{a}</span> });
+        if is_header {
+            view! { <th class=cls>{action_view}</th> }.into_any()
+        } else {
+            view! { <td class=cls>{action_view}</td> }.into_any()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,5 +284,11 @@ mod tests {
         assert!(MARKDOWN_CSS.contains(".md-leaf-action"));
         assert!(MARKDOWN_CSS.contains(".md-table tr.md-leaf-wrap > th:first-child"));
         assert!(MARKDOWN_CSS.contains(".md-inline-comment-row"));
+        assert!(MARKDOWN_CSS.contains(".md-diff-table"));
+        assert!(MARKDOWN_CSS.contains(":where(.md-table tr.md-diff-table-row--add)"));
+        assert!(MARKDOWN_CSS.contains(":where(.md-table tr.md-diff-table-row--del)"));
+        assert!(MARKDOWN_CSS.contains(".md-diff-table-row--contextual"));
+        assert!(MARKDOWN_CSS.contains(".md-diff-table__notice"));
+        assert!(MARKDOWN_CSS.contains(".md-diff-table__pane"));
     }
 }

@@ -23,6 +23,7 @@ use crate::parser::{
 };
 use crate::reactive_class::merge_reactive_class;
 use crate::syntax::{render_tokens_view, tokenize_code_block};
+use crate::table_cell::render_table_cell;
 use crate::url::{UrlKind, is_external_http_url, resolve_url};
 use crate::{SourceLineAttrs, SourceLineRange};
 
@@ -238,15 +239,6 @@ fn wrap_decorated_block(leaf: AnyView, decoration: Option<LeafDecoration>) -> An
     .into_any()
 }
 
-fn alignment_class(align: TableAlignment) -> &'static str {
-    match align {
-        TableAlignment::None => "",
-        TableAlignment::Left => "md-align-left",
-        TableAlignment::Center => "md-align-center",
-        TableAlignment::Right => "md-align-right",
-    }
-}
-
 /// Renders a pre-parsed [`MdNode`] slice into Leptos views using `options`.
 #[must_use]
 pub fn render_markdown_nodes(nodes: Vec<MdNode>, options: &RenderOptions) -> AnyView {
@@ -369,6 +361,7 @@ fn render_single_node(node: MdNode, ctx: RenderContext<'_>) -> AnyView {
             .into_any()
         }
         MdNode::CodeBlock {
+            is_fenced: _,
             lang,
             code,
             code_line_numbers,
@@ -707,6 +700,7 @@ fn render_table_row(
     kind: MarkdownLeafKind,
     ctx: RenderContext<'_>,
 ) -> AnyView {
+    let is_header = matches!(kind, MarkdownLeafKind::TableHeadRow);
     let col_count = cells.len().max(alignments.len()).max(1);
     let row_attrs = SourceLineAttrs::from_range(range);
     let decoration = ctx.decorate(kind, range);
@@ -722,9 +716,10 @@ fn render_table_row(
             .map(|(idx, cell)| {
                 render_table_cell(
                     cell,
+                    is_header,
                     alignments.get(idx).copied(),
                     None,
-                    ctx.without_decorator(),
+                    ctx.options,
                 )
             })
             .collect_view();
@@ -742,9 +737,10 @@ fn render_table_row(
             let cell_action = if idx == 0 { action_slot.take() } else { None };
             render_table_cell(
                 cell,
+                is_header,
                 alignments.get(idx).copied(),
                 cell_action,
-                ctx.without_decorator(),
+                ctx.options,
             )
         })
         .collect_view();
@@ -768,29 +764,6 @@ fn render_table_row(
         </>
     }
     .into_any()
-}
-
-fn render_table_cell(
-    cell: MdNode,
-    align: Option<TableAlignment>,
-    action: Option<AnyView>,
-    ctx: RenderContext<'_>,
-) -> AnyView {
-    let MdNode::TableCell {
-        is_header,
-        children,
-    } = cell
-    else {
-        return ().into_any();
-    };
-    let cls = alignment_class(align.unwrap_or(TableAlignment::None));
-    let inner = render_nodes_with_ctx(children, ctx);
-    let action_view = action.map(|a| view! { <span class="md-leaf-action">{a}</span> });
-    if is_header {
-        view! { <th class=cls>{inner}{action_view}</th> }.into_any()
-    } else {
-        view! { <td class=cls>{inner}{action_view}</td> }.into_any()
-    }
 }
 
 /// Renders a complete Markdown document including optional YAML frontmatter and GFM body.

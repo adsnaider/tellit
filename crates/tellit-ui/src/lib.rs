@@ -52,7 +52,9 @@ use components::markdown_diff::MarkdownTab;
 use components::markdown_diff::comments::{
     is_thread_line_in_chunks, preferred_markdown_tab_for_thread,
 };
-use components::markdown_diff::scroll_anchor::{TabScrollAnchor, switch_markdown_tab_for_line};
+use components::markdown_diff::scroll_anchor::{
+    TabScrollAnchor, capture_tab_scroll_anchor, switch_markdown_tab_for_line,
+};
 use components::review_dot::ReviewDot;
 use components::revision_selector::{
     JjChangeSelector, JjCommitComparisonSelector, commit_ids_match, pick_initial_change,
@@ -1654,6 +1656,34 @@ async fn sleep_ms(window: &web_sys::Window, ms: i32) {
     let _ = JsFuture::from(promise).await;
 }
 
+fn set_diff_mode(ctx: AppCtx, mode: DiffViewMode) {
+    if ctx.diff_mode.get_untracked() == mode {
+        return;
+    }
+    if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+        let slots = ctx.ordered_file_slots.get_untracked();
+        for slot in slots {
+            if !state::is_markdown_file(&slot.path) {
+                continue;
+            }
+            if slot.md_tab.try_get_untracked() != Some(MarkdownTab::Preview) {
+                continue;
+            }
+            let Some(card_el) = doc.get_element_by_id(&state::file_element_id(&slot.path)) else {
+                continue;
+            };
+            if let Some(anchor) =
+                capture_tab_scroll_anchor(&card_el, MarkdownTab::Preview, MarkdownTab::Preview)
+            {
+                let _ = slot.pending_md_scroll.try_set(Some(anchor));
+                break;
+            }
+        }
+    }
+    ctx.diff_mode.set(mode);
+    state::save_diff_view_mode(mode);
+}
+
 fn apply_markdown_tab_for_thread(
     ctx: AppCtx,
     slot: &FileCardSlot,
@@ -2794,8 +2824,7 @@ pub fn App() -> impl IntoView {
                                         "segmented__btn"
                                     }
                                     on:click=move |_| {
-                                        ctx.diff_mode.set(DiffViewMode::Unified);
-                                        state::save_diff_view_mode(DiffViewMode::Unified);
+                                        set_diff_mode(ctx, DiffViewMode::Unified);
                                     }
                                 >
                                     "Unified"
@@ -2808,8 +2837,7 @@ pub fn App() -> impl IntoView {
                                         "segmented__btn"
                                     }
                                     on:click=move |_| {
-                                        ctx.diff_mode.set(DiffViewMode::Split);
-                                        state::save_diff_view_mode(DiffViewMode::Split);
+                                        set_diff_mode(ctx, DiffViewMode::Split);
                                     }
                                 >
                                     "Split"
@@ -3653,13 +3681,11 @@ fn handle_global_keydown(ctx: AppCtx, ev: &KeyboardEvent) {
         }
         "U" => {
             ev.prevent_default();
-            ctx.diff_mode.set(DiffViewMode::Unified);
-            state::save_diff_view_mode(DiffViewMode::Unified);
+            set_diff_mode(ctx, DiffViewMode::Unified);
         }
         "s" => {
             ev.prevent_default();
-            ctx.diff_mode.set(DiffViewMode::Split);
-            state::save_diff_view_mode(DiffViewMode::Split);
+            set_diff_mode(ctx, DiffViewMode::Split);
         }
         "v" => {
             if let Some(active_path) = ctx

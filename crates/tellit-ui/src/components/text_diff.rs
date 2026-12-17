@@ -1449,6 +1449,7 @@ pub fn TextDiffCard(
                 }
             }
             MarkdownTab::Preview => {
+                diff_mode.track();
                 if !is_near_viewport.get() {
                     return;
                 }
@@ -1917,6 +1918,7 @@ pub fn TextDiffCard(
                                                     base_commit=md_base
                                                     target_commit=md_target
                                                     active_tab=md_tab
+                                                    diff_mode=diff_mode
                                                     visible_threads=visible_threads
                                                     active_composer=active_composer
                                                     on_create_thread=on_create_thread

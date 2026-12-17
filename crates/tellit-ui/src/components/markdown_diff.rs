@@ -2,6 +2,7 @@
 
 pub mod comments;
 pub mod scroll_anchor;
+mod split;
 mod structure;
 
 extern crate alloc;
@@ -14,12 +15,13 @@ use std::collections::HashMap;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use tellit_md_render::{
-    AnnotationSide, BelowRenderer, FrontmatterDiffStatus, FrontmatterDiffTable,
-    FrontmatterSnapshotTable, LeafDecoration, LeafDecorator, LeafTarget, MarkdownDocument,
-    MarkdownLeafKind, MermaidDiagramBlock, MermaidDiffBlock, MermaidDiffLine, MermaidDiffLineKind,
-    MermaidDiffStatus, RenderOptions, SourceLineAttrs, SourceLineRange, TableDiffBlock,
-    compute_frontmatter_diff, extract_frontmatter, is_mermaid_lang, range_from_line_numbers,
-    reconstruct_mermaid_diff_sources, render_markdown_with_table_annotated, render_tokens_view,
+    AnnotatedTableRender, AnnotationSide, BelowRenderer, FrontmatterDiffStatus,
+    FrontmatterDiffTable, FrontmatterSnapshotTable, LeafDecoration, LeafDecorator, LeafTarget,
+    MarkdownDocument, MarkdownLeafKind, MermaidDiagramBlock, MermaidDiffBlock, MermaidDiffLine,
+    MermaidDiffLineKind, MermaidDiffStatus, RenderOptions, SourceLineAttrs, SourceLineRange,
+    TableDiffBlock, TableSplitLayout, compute_frontmatter_diff, extract_frontmatter,
+    is_mermaid_lang, range_from_line_numbers, reconstruct_mermaid_diff_sources,
+    render_markdown_annotated, render_markdown_with_table_annotated, render_tokens_view,
     tokenize_code_line,
 };
 use tellit_types::{CommentSide, DiffFile, FileStatus, JjCommentThread, LineRangeSpec};
@@ -35,15 +37,19 @@ use crate::components::markdown_diff::comments::{
     extract_markdown_source_snippet, filter_markdown_threads, format_leaf_action_label,
     is_leaf_selected_by_composer,
 };
+use crate::components::markdown_diff::split::{
+    SplitMarkdownPane, SplitPreviewRow, SplitTablePlacement, pair_preview_blocks_for_split,
+};
 use crate::components::markdown_diff::structure::{
-    DocStructure, FrontmatterStripInput, PreviewBlockKind, PreviewRenderBlock,
-    build_preview_blocks, build_render_blocks_with_context, extract_doc_structure,
-    strip_frontmatter_blocks_with_counts,
+    DocStructure, FrontmatterStripInput, PreviewBlockKind, PreviewCodeLine, PreviewRenderBlock,
+    TableDiffPreference, build_preview_blocks, build_render_items_with_context,
+    extract_doc_structure, strip_frontmatter_blocks_with_counts,
 };
 use crate::components::text_diff::expanded::MergedChunk;
 use crate::components::text_diff::{
     ActiveComposer, CreateThreadEvent, comment_submit_path, format_composer_title,
 };
+use crate::state::DiffViewMode;
 
 /// Active presentation tab on a Markdown file diff card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -111,6 +117,7 @@ struct MarkdownDecoratorContext {
 
 struct DecoratorSession {
     decorator: LeafDecorator,
+    context_old_decorator: LeafDecorator,
     batch_open: StoredValue<bool>,
     pending_leaves: StoredValue<Vec<MarkdownLeafSlot>>,
     leaves_sig: RwSignal<Vec<MarkdownLeafSlot>>,
@@ -126,34 +133,28 @@ impl DecoratorSession {
     }
 }
 
-fn create_decorator_session(ctx: MarkdownDecoratorContext) -> DecoratorSession {
-    let next_leaf_id = StoredValue::new(0usize);
-    let batch_open = StoredValue::new(true);
-    let pending_leaves = StoredValue::new(Vec::<MarkdownLeafSlot>::new());
-    let leaves_sig = RwSignal::new(Vec::<MarkdownLeafSlot>::new());
+struct SharedDecoratorState {
+    next_leaf_id: StoredValue<usize>,
+    batch_open: StoredValue<bool>,
+    pending_leaves: StoredValue<Vec<MarkdownLeafSlot>>,
+    leaves_sig: RwSignal<Vec<MarkdownLeafSlot>>,
+    leaf_threads_map: Memo<Arc<HashMap<usize, Vec<JjCommentThread>>>>,
+    composer_leaf_id: Memo<Option<usize>>,
+}
 
-    let filtered_threads = ctx.filtered_threads;
-    let leaf_threads_map: Memo<Arc<HashMap<usize, Vec<JjCommentThread>>>> = Memo::new(move |_| {
-        leaves_sig.with(|leaves| {
-            if leaves.is_empty() {
-                return Arc::new(HashMap::new());
-            }
-            filtered_threads
-                .with(|filtered| Arc::new(assign_threads_to_leaves(&filtered.inline, leaves)))
-        })
-    });
+fn build_session_decorator(
+    ctx: MarkdownDecoratorContext,
+    shared: &SharedDecoratorState,
+    include_action: bool,
+) -> LeafDecorator {
+    let next_leaf_id = shared.next_leaf_id;
+    let batch_open = shared.batch_open;
+    let pending_leaves = shared.pending_leaves;
+    let leaves_sig = shared.leaves_sig;
+    let leaf_threads_map = shared.leaf_threads_map;
+    let composer_leaf_id = shared.composer_leaf_id;
 
-    let active_composer = ctx.active_composer;
-    let composer_leaf_id: Memo<Option<usize>> = Memo::new(move |_| {
-        leaves_sig.with(|leaves| {
-            if leaves.is_empty() {
-                return None;
-            }
-            active_composer.with(|comp| composer_host_leaf_id(comp.as_ref(), leaves))
-        })
-    });
-
-    let decorator: LeafDecorator = Arc::new(move |target: LeafTarget| {
+    Arc::new(move |target: LeafTarget| {
         if target.range.is_none() && target.old_range.is_none() {
             return None;
         }
@@ -172,66 +173,69 @@ fn create_decorator_session(ctx: MarkdownDecoratorContext) -> DecoratorSession {
             });
         }
 
-        let action = target.range.map(|span| {
-            let label = format_leaf_action_label(span);
-            let title = alloc::format!("Comment on {label} (Shift+click to extend range)");
-            let aria_label = alloc::format!("Comment on {label}");
-            let click_side = annotation_side_to_comment_side(target.side);
-            let click_range = LineRangeSpec {
-                start: span.start,
-                end: span.end,
-            };
-            let base_sig = ctx.base_content;
-            let target_sig = ctx.target_content;
-            let chunks_sig = ctx.merged_chunks;
-            let composer_sig = ctx.active_composer;
-            view! {
-                <button
-                    type="button"
-                    class="md-leaf-action-btn"
-                    title=title
-                    aria-label=aria_label
-                    on:click=move |ev: MouseEvent| {
-                        ev.stop_propagation();
-                        let existing = composer_sig.with_untracked(|c| {
-                            c.as_ref().map(|a| ComposerTarget {
-                                side: a.side,
-                                range: a.range,
-                            })
-                        });
-                        let next = extend_composer_range_on_shift_click(
-                            existing,
-                            ComposerTarget {
-                                side: click_side,
-                                range: click_range,
-                            },
-                            ev.shift_key(),
-                        );
-                        let snippet = base_sig.with_untracked(|b| {
-                            target_sig.with_untracked(|t| {
-                                chunks_sig.with_untracked(|chunks| {
-                                    extract_markdown_source_snippet(
-                                        b.as_deref(),
-                                        t.as_deref(),
-                                        chunks,
-                                        next.side,
-                                        next.range,
-                                    )
+        let action = include_action
+            .then_some(target.range)
+            .flatten()
+            .map(|span| {
+                let label = format_leaf_action_label(span);
+                let title = alloc::format!("Comment on {label} (Shift+click to extend range)");
+                let aria_label = alloc::format!("Comment on {label}");
+                let click_side = annotation_side_to_comment_side(target.side);
+                let click_range = LineRangeSpec {
+                    start: span.start,
+                    end: span.end,
+                };
+                let base_sig = ctx.base_content;
+                let target_sig = ctx.target_content;
+                let chunks_sig = ctx.merged_chunks;
+                let composer_sig = ctx.active_composer;
+                view! {
+                    <button
+                        type="button"
+                        class="md-leaf-action-btn"
+                        title=title
+                        aria-label=aria_label
+                        on:click=move |ev: MouseEvent| {
+                            ev.stop_propagation();
+                            let existing = composer_sig.with_untracked(|c| {
+                                c.as_ref().map(|a| ComposerTarget {
+                                    side: a.side,
+                                    range: a.range,
                                 })
-                            })
-                        });
-                        composer_sig.set(Some(ActiveComposer {
-                            side: next.side,
-                            range: next.range,
-                            code_snippet: snippet,
-                        }));
-                    }
-                >
-                    "+"
-                </button>
-            }
-            .into_any()
-        });
+                            });
+                            let next = extend_composer_range_on_shift_click(
+                                existing,
+                                ComposerTarget {
+                                    side: click_side,
+                                    range: click_range,
+                                },
+                                ev.shift_key(),
+                            );
+                            let snippet = base_sig.with_untracked(|b| {
+                                target_sig.with_untracked(|t| {
+                                    chunks_sig.with_untracked(|chunks| {
+                                        extract_markdown_source_snippet(
+                                            b.as_deref(),
+                                            t.as_deref(),
+                                            chunks,
+                                            next.side,
+                                            next.range,
+                                        )
+                                    })
+                                })
+                            });
+                            composer_sig.set(Some(ActiveComposer {
+                                side: next.side,
+                                range: next.range,
+                                code_snippet: snippet,
+                            }));
+                        }
+                    >
+                        "+"
+                    </button>
+                }
+                .into_any()
+            });
 
         let composer_for_cls = ctx.active_composer;
         let selected_cls = Memo::new(move |_| {
@@ -353,10 +357,50 @@ fn create_decorator_session(ctx: MarkdownDecoratorContext) -> DecoratorSession {
             below: Some(below),
             extra_class: Some(selected_cls.into()),
         })
+    })
+}
+
+fn create_decorator_session(ctx: MarkdownDecoratorContext) -> DecoratorSession {
+    let next_leaf_id = StoredValue::new(0usize);
+    let batch_open = StoredValue::new(true);
+    let pending_leaves = StoredValue::new(Vec::<MarkdownLeafSlot>::new());
+    let leaves_sig = RwSignal::new(Vec::<MarkdownLeafSlot>::new());
+
+    let filtered_threads = ctx.filtered_threads;
+    let leaf_threads_map: Memo<Arc<HashMap<usize, Vec<JjCommentThread>>>> = Memo::new(move |_| {
+        leaves_sig.with(|leaves| {
+            if leaves.is_empty() {
+                return Arc::new(HashMap::new());
+            }
+            filtered_threads
+                .with(|filtered| Arc::new(assign_threads_to_leaves(&filtered.inline, leaves)))
+        })
     });
+
+    let active_composer = ctx.active_composer;
+    let composer_leaf_id: Memo<Option<usize>> = Memo::new(move |_| {
+        leaves_sig.with(|leaves| {
+            if leaves.is_empty() {
+                return None;
+            }
+            active_composer.with(|comp| composer_host_leaf_id(comp.as_ref(), leaves))
+        })
+    });
+
+    let shared = SharedDecoratorState {
+        next_leaf_id,
+        batch_open,
+        pending_leaves,
+        leaves_sig,
+        leaf_threads_map,
+        composer_leaf_id,
+    };
+    let decorator = build_session_decorator(ctx.clone(), &shared, true);
+    let context_old_decorator = build_session_decorator(ctx, &shared, false);
 
     DecoratorSession {
         decorator,
+        context_old_decorator,
         batch_open,
         pending_leaves,
         leaves_sig,
@@ -513,6 +557,460 @@ fn render_frontmatter_for_diff(
     }
 }
 
+struct SplitCodeCellParams<'a> {
+    lang: Option<&'a str>,
+    side: AnnotationSide,
+    emit_line_attrs: bool,
+    dec: &'a LeafDecorator,
+    ctx_old_dec: &'a LeafDecorator,
+}
+
+fn render_split_code_cell(
+    line: PreviewCodeLine,
+    in_block_comment: &mut bool,
+    params: &SplitCodeCellParams<'_>,
+) -> AnyView {
+    let tokenized = tokenize_code_line(&line.content, params.lang, *in_block_comment);
+    *in_block_comment = tokenized.in_block_comment;
+    let tokens_view = render_tokens_view(tokenized.tokens);
+
+    let line_num = match params.side {
+        AnnotationSide::Old => line.old_line,
+        AnnotationSide::New => line.new_line,
+    };
+    let line_span = line_num.map(|n| SourceLineRange::new(n, n));
+    let line_attrs = if params.emit_line_attrs {
+        SourceLineAttrs::from_range(line_span)
+    } else {
+        SourceLineAttrs::from_range(None)
+    };
+    let active_dec = if params.side == AnnotationSide::Old && line.kind == PreviewBlockKind::Context
+    {
+        params.ctx_old_dec
+    } else {
+        params.dec
+    };
+    let decoration = active_dec(LeafTarget {
+        kind: MarkdownLeafKind::CodeLine,
+        side: params.side,
+        range: line_span,
+        old_range: None,
+    });
+    let Some(LeafDecoration {
+        action,
+        below,
+        extra_class,
+    }) = decoration
+    else {
+        let cls = code_diff_line_class(line.kind);
+        return view! {
+            <div class=cls data-md-line=line_attrs.start data-md-line-end=line_attrs.end>
+                <span class="md-diff-code-line__text">{tokens_view}</span>
+            </div>
+        }
+        .into_any();
+    };
+
+    let line_cls = merge_leaf_class(code_diff_line_class_with_wrap(line.kind), extra_class);
+    view! {
+        <>
+            <div class=line_cls data-md-line=line_attrs.start data-md-line-end=line_attrs.end>
+                <span class="md-diff-code-line__text">{tokens_view}</span>
+                {action.map(|a| view! { <span class="md-leaf-action">{a}</span> })}
+            </div>
+            {below.map(|render_below| {
+                move || {
+                    render_below().map(|content| view! { <div class="md-leaf-below">{content}</div> })
+                }
+            })}
+        </>
+    }
+    .into_any()
+}
+
+fn render_split_markdown_pane(
+    pane: SplitMarkdownPane,
+    render_options: &RenderOptions,
+    dec: &LeafDecorator,
+    ctx_old_dec: &LeafDecorator,
+) -> AnyView {
+    let joined: String = pane
+        .lines
+        .iter()
+        .map(|l| l.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if joined.trim().is_empty() && !pane.force_plain {
+        return ().into_any();
+    }
+    let primary_nums: Vec<Option<u32>> = pane
+        .lines
+        .iter()
+        .map(|l| match pane.side {
+            AnnotationSide::Old => l.old_line,
+            AnnotationSide::New => l.new_line,
+        })
+        .collect();
+    let primary_range = range_from_line_numbers(&primary_nums);
+    let block_attrs = if pane.emit_line_attrs {
+        SourceLineAttrs::from_range(primary_range)
+    } else {
+        SourceLineAttrs::from_range(None)
+    };
+    let cls = diff_block_border_class(pane.kind);
+    let active_dec = if pane.use_context_old_decorator {
+        ctx_old_dec
+    } else {
+        dec
+    };
+    let plain = pane.force_plain
+        || pane
+            .lines
+            .iter()
+            .all(|l| is_non_renderable_md_line(&l.content));
+    if plain {
+        let decoration = active_dec(LeafTarget {
+            kind: MarkdownLeafKind::Paragraph,
+            side: pane.side,
+            range: primary_range,
+            old_range: None,
+        });
+        let pre_view = match decoration {
+            Some(LeafDecoration {
+                action,
+                below,
+                extra_class,
+            }) => {
+                let wrap_cls = merge_leaf_class("md-leaf-wrap", extra_class);
+                view! {
+                    <>
+                        <div class=wrap_cls>
+                            <pre class="md-plain-def">{joined.trim().to_owned()}</pre>
+                            {action.map(|a| view! { <span class="md-leaf-action">{a}</span> })}
+                        </div>
+                        {below.map(|render_below| {
+                            move || {
+                                render_below()
+                                    .map(|content| view! { <div class="md-leaf-below">{content}</div> })
+                            }
+                        })}
+                    </>
+                }
+                .into_any()
+            }
+            None => view! {
+                <pre class="md-plain-def">{joined.trim().to_owned()}</pre>
+            }
+            .into_any(),
+        };
+        view! {
+            <div
+                class=cls
+                data-md-line=block_attrs.start
+                data-md-line-end=block_attrs.end
+            >
+                {pre_view}
+            </div>
+        }
+        .into_any()
+    } else {
+        view! {
+            <div
+                class=cls
+                data-md-line=block_attrs.start
+                data-md-line-end=block_attrs.end
+            >
+                <div class="md-rendered">
+                    {render_markdown_annotated(AnnotatedTableRender {
+                        markdown: &joined,
+                        line_numbers: &primary_nums,
+                        old_line_numbers: None,
+                        side: pane.side,
+                        options: render_options,
+                        decorator: Some(active_dec.clone()),
+                        emit_line_attrs: pane.emit_line_attrs,
+                    })}
+                </div>
+            </div>
+        }
+        .into_any()
+    }
+}
+
+fn render_split_preview(
+    rows: Vec<SplitPreviewRow>,
+    render_options: &RenderOptions,
+    dec: &LeafDecorator,
+    ctx_old_dec: &LeafDecorator,
+) -> AnyView {
+    let show_header = !rows.is_empty();
+    let rendered_rows = rows
+        .into_iter()
+        .map(|row| match row {
+            SplitPreviewRow::Markdown { left, right } => {
+                let left_view = match left {
+                    Some(pane) => view! {
+                        <div class="md-split-cell md-split-cell--before">
+                            {render_split_markdown_pane(pane, render_options, dec, ctx_old_dec)}
+                        </div>
+                    }
+                    .into_any(),
+                    None => view! {
+                        <div class="md-split-cell md-split-cell--before md-split-cell--empty"></div>
+                    }
+                    .into_any(),
+                };
+                let right_view = match right {
+                    Some(pane) => view! {
+                        <div class="md-split-cell md-split-cell--after">
+                            {render_split_markdown_pane(pane, render_options, dec, ctx_old_dec)}
+                        </div>
+                    }
+                    .into_any(),
+                    None => view! {
+                        <div class="md-split-cell md-split-cell--after md-split-cell--empty"></div>
+                    }
+                    .into_any(),
+                };
+                view! {
+                    <div class="md-split-row">
+                        {left_view}
+                        {right_view}
+                    </div>
+                }
+                .into_any()
+            }
+            SplitPreviewRow::Code {
+                lang,
+                rows: code_rows,
+                line_range,
+            } => {
+                let block_attrs = SourceLineAttrs::from_range(line_range);
+                let mut old_in_block_comment = false;
+                let mut new_in_block_comment = false;
+                let rendered_code_rows = code_rows
+                    .into_iter()
+                    .map(|pair| {
+                        let has_right = pair.right.is_some();
+                        let left_cell = match pair.left {
+                            Some(line) => {
+                                let params = SplitCodeCellParams {
+                                    lang: lang.as_deref(),
+                                    side: AnnotationSide::Old,
+                                    emit_line_attrs: !has_right,
+                                    dec,
+                                    ctx_old_dec,
+                                };
+                                let inner = render_split_code_cell(
+                                    line,
+                                    &mut old_in_block_comment,
+                                    &params,
+                                );
+                                view! {
+                                    <div class="md-split-code-cell md-split-code-cell--before">
+                                        {inner}
+                                    </div>
+                                }
+                                .into_any()
+                            }
+                            None => view! {
+                                <div class="md-split-code-cell md-split-code-cell--before md-split-cell--empty"></div>
+                            }
+                            .into_any(),
+                        };
+                        let right_cell = match pair.right {
+                            Some(line) => {
+                                let params = SplitCodeCellParams {
+                                    lang: lang.as_deref(),
+                                    side: AnnotationSide::New,
+                                    emit_line_attrs: true,
+                                    dec,
+                                    ctx_old_dec,
+                                };
+                                let inner = render_split_code_cell(
+                                    line,
+                                    &mut new_in_block_comment,
+                                    &params,
+                                );
+                                view! {
+                                    <div class="md-split-code-cell md-split-code-cell--after">
+                                        {inner}
+                                    </div>
+                                }
+                                .into_any()
+                            }
+                            None => view! {
+                                <div class="md-split-code-cell md-split-code-cell--after md-split-cell--empty"></div>
+                            }
+                            .into_any(),
+                        };
+                        view! {
+                            <div class="md-split-code-row">
+                                {left_cell}
+                                {right_cell}
+                            </div>
+                        }
+                    })
+                    .collect_view();
+                view! {
+                    <div class="md-split-span-full">
+                        <div
+                            class="md-diff-block md-diff-block--code"
+                            data-md-line=block_attrs.start
+                            data-md-line-end=block_attrs.end
+                        >
+                            <div class="md-diff-code-box md-diff-code-box--split">
+                                {lang.map(|l| view! { <div class="md-code-lang">{l}</div> })}
+                                {rendered_code_rows}
+                            </div>
+                        </div>
+                    </div>
+                }
+                .into_any()
+            }
+            SplitPreviewRow::MermaidDiff {
+                old_source,
+                new_source,
+                diff_lines,
+                old_line_range,
+                new_line_range,
+            } => view! {
+                <div class="md-split-span-full">
+                    <MermaidDiffBlock
+                        old_source=old_source
+                        new_source=new_source
+                        diff_lines=diff_lines
+                        old_line_range=old_line_range
+                        new_line_range=new_line_range
+                        decorator=Some(dec.clone())
+                    />
+                </div>
+            }
+            .into_any(),
+            SplitPreviewRow::MermaidMirrored {
+                source,
+                old_line_range,
+                new_line_range,
+            } => view! {
+                <div class="md-split-row">
+                    <div class="md-split-cell md-split-cell--before">
+                        <MermaidDiagramBlock
+                            source=source.clone()
+                            line_range=old_line_range
+                            side=AnnotationSide::Old
+                            decorator=Some(ctx_old_dec.clone())
+                            emit_line_attrs=false
+                        />
+                    </div>
+                    <div class="md-split-cell md-split-cell--after">
+                        <MermaidDiagramBlock
+                            source=source
+                            line_range=new_line_range
+                            side=AnnotationSide::New
+                            decorator=Some(dec.clone())
+                            emit_line_attrs=true
+                        />
+                    </div>
+                </div>
+            }
+            .into_any(),
+            SplitPreviewRow::MermaidSingle {
+                side,
+                source,
+                diff_status,
+                line_range,
+            } => {
+                let diagram = view! {
+                    <MermaidDiagramBlock
+                        source=source
+                        diff_status=diff_status
+                        line_range=line_range
+                        side=side
+                        decorator=Some(dec.clone())
+                        emit_line_attrs=true
+                    />
+                };
+                match side {
+                    AnnotationSide::Old => view! {
+                        <div class="md-split-row">
+                            <div class="md-split-cell md-split-cell--before">{diagram}</div>
+                            <div class="md-split-cell md-split-cell--after md-split-cell--empty"></div>
+                        </div>
+                    }
+                    .into_any(),
+                    AnnotationSide::New => view! {
+                        <div class="md-split-row">
+                            <div class="md-split-cell md-split-cell--before md-split-cell--empty"></div>
+                            <div class="md-split-cell md-split-cell--after">{diagram}</div>
+                        </div>
+                    }
+                    .into_any(),
+                }
+            }
+            SplitPreviewRow::Table {
+                mode,
+                line_range,
+                placement,
+            } => match placement {
+                SplitTablePlacement::FullWidth => view! {
+                    <div class="md-split-span-full">
+                        <TableDiffBlock
+                            mode=mode
+                            options=render_options.clone()
+                            decorator=Some(dec.clone())
+                            context_old_decorator=Some(ctx_old_dec.clone())
+                            split_layout=TableSplitLayout::SideBySide
+                            line_range=line_range
+                        />
+                    </div>
+                }
+                .into_any(),
+                SplitTablePlacement::LeftOnly => view! {
+                    <div class="md-split-row">
+                        <div class="md-split-cell md-split-cell--before">
+                            <TableDiffBlock
+                                mode=mode
+                                options=render_options.clone()
+                                decorator=Some(dec.clone())
+                                line_range=line_range
+                            />
+                        </div>
+                        <div class="md-split-cell md-split-cell--after md-split-cell--empty"></div>
+                    </div>
+                }
+                .into_any(),
+                SplitTablePlacement::RightOnly => view! {
+                    <div class="md-split-row">
+                        <div class="md-split-cell md-split-cell--before md-split-cell--empty"></div>
+                        <div class="md-split-cell md-split-cell--after">
+                            <TableDiffBlock
+                                mode=mode
+                                options=render_options.clone()
+                                decorator=Some(dec.clone())
+                                line_range=line_range
+                            />
+                        </div>
+                    </div>
+                }
+                .into_any(),
+            },
+        })
+        .collect_view();
+
+    view! {
+        <div class="md-split-preview">
+            {show_header.then(|| view! {
+                <div class="md-split-header">
+                    <div class="md-split-header__cell">"Before"</div>
+                    <div class="md-split-header__cell">"After"</div>
+                </div>
+            })}
+            {rendered_rows}
+        </div>
+    }
+    .into_any()
+}
+
 /// Interactive Markdown preview panel rendering diff blocks or full document with YAML frontmatter
 /// and inline review commenting.
 #[component]
@@ -522,6 +1020,7 @@ pub fn MarkdownPreviewBody(
     base_commit: String,
     target_commit: String,
     #[prop(into)] active_tab: Signal<MarkdownTab>,
+    #[prop(into)] diff_mode: Signal<DiffViewMode>,
     #[prop(into)] visible_threads: Signal<Vec<JjCommentThread>>,
     active_composer: RwSignal<Option<ActiveComposer>>,
     on_create_thread: Callback<CreateThreadEvent>,
@@ -694,9 +1193,11 @@ pub fn MarkdownPreviewBody(
                     return view;
                 }
 
+                let mode = diff_mode.get();
                 let raw_blocks = merged_chunks.with(|chunks| build_preview_blocks(chunks));
                 let session = create_decorator_session(decorator_ctx.clone());
                 let dec = session.decorator.clone();
+                let ctx_old_dec = session.context_old_decorator.clone();
 
                 let fm = render_frontmatter_for_diff(
                     base.as_deref(),
@@ -723,12 +1224,35 @@ pub fn MarkdownPreviewBody(
                         target_raw_lines: &fm.strip_target,
                     },
                 );
-                let render_blocks = build_render_blocks_with_context(
+                let table_pref = match mode {
+                    DiffViewMode::Unified => TableDiffPreference::UnifiedWhenCompatible,
+                    DiffViewMode::Split => TableDiffPreference::PreferSplit,
+                };
+                let render_items = build_render_items_with_context(
                     stripped,
                     base_doc_opt.as_deref(),
                     target_doc_opt.as_deref(),
+                    table_pref,
                 );
                 let render_options = RenderOptions::default();
+
+                if mode == DiffViewMode::Split {
+                    let split_rows = pair_preview_blocks_for_split(render_items);
+                    let split_body =
+                        render_split_preview(split_rows, &render_options, &dec, &ctx_old_dec);
+                    let preview_view = view! {
+                        <div class="md-preview-stack">
+                            {fm.table}
+                            {split_body}
+                        </div>
+                    }
+                    .into_any();
+                    session.finish_batch();
+                    return preview_view;
+                }
+
+                let render_blocks: Vec<PreviewRenderBlock> =
+                    render_items.into_iter().map(|item| item.block).collect();
 
                 let preview_view = view! {
                     <div class="md-preview-stack">
@@ -1034,6 +1558,7 @@ pub fn MarkdownPreviewBody(
 
 #[cfg(test)]
 mod tests {
+    use super::structure::build_render_blocks_with_context;
     use super::*;
     use tellit_md_render::{LineMapper, MdNode, parse_markdown};
     use tellit_types::{DiffLine, DiffLineKind};

@@ -2207,6 +2207,115 @@ tr:hover .diff-gutter--actions .diff-line-actions,
   margin: -16px -20px 14px;
 }
 
+/* Side-by-side (Split) Markdown Preview layout */
+.md-split-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.md-split-header {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 10px;
+}
+
+.md-split-header__cell {
+  padding: 4px 10px;
+  border: 1px solid var(--color-border);
+  border-radius: 4px;
+  background-color: var(--color-bg-tertiary);
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--color-text-secondary);
+}
+
+.md-split-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 10px;
+  align-items: stretch;
+}
+
+.md-split-cell {
+  min-width: 0;
+}
+
+.md-split-cell .md-rendered {
+  min-width: 0;
+  overflow-wrap: break-word;
+}
+
+.md-split-cell--before {
+  min-width: 0;
+}
+
+.md-split-cell--after {
+  min-width: 0;
+}
+
+.md-split-cell--empty {
+  background-color: var(--diff-blank-bg);
+  border-radius: 4px;
+  min-height: 24px;
+}
+
+.md-split-span-full {
+  min-width: 0;
+}
+
+.md-diff-code-box--split {
+  overflow-x: hidden;
+}
+
+.md-split-code-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+
+.md-split-code-cell {
+  min-width: 0;
+  overflow: hidden;
+}
+
+.md-split-code-cell--before {
+  border-right: 1px solid var(--color-border-subtle);
+}
+
+.md-split-code-cell .md-diff-code-line {
+  min-width: 0;
+  white-space: normal;
+}
+
+.md-diff-code-line__text {
+  display: block;
+  min-height: 1.4em;
+  overflow-x: auto;
+  white-space: pre;
+  scrollbar-width: thin;
+}
+
+@media (max-width: 760px) {
+  .md-split-header {
+    display: none;
+  }
+
+  .md-split-row,
+  .md-split-code-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .md-split-cell--empty {
+    display: none;
+  }
+
+  .md-split-code-cell--before {
+    border-right: none;
+  }
+}
+
 .md-leaf-action-btn {
   width: 18px;
   height: 18px;

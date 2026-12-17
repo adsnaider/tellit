@@ -106,11 +106,33 @@ pub enum PreviewRenderBlock {
     },
     /// Diff-aware GFM table rendered via `TableDiffBlock`.
     TableDiff {
-        /// Unified or stacked Before/After table diff payload.
+        /// Unified or Before/After table diff payload.
         mode: TableDiffMode,
         /// 1-based line span attached to the outer wrapper for scroll-anchor restoration.
         line_range: Option<SourceLineRange>,
     },
+}
+
+/// Controls whether same-column-count table diffs stay unified or emit Before / After Split panes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TableDiffPreference {
+    /// Emit `TableDiffMode::Unified` when column counts match, splitting only on column-count
+    /// changes.
+    #[default]
+    UnifiedWhenCompatible,
+    /// Emit `TableDiffMode::Split` whenever both base and target tables exist (used in Split
+    /// Markdown Preview).
+    PreferSplit,
+}
+
+/// Render-ready Preview block paired with its originating [`MergedChunk`] index so Split pairing
+/// never crosses hidden gaps between diff hunks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewRenderItem {
+    /// Zero-based index of the originating [`MergedChunk`].
+    pub chunk_index: usize,
+    /// Structural block to render.
+    pub block: PreviewRenderBlock,
 }
 
 /// Structural metadata for one fenced or indented code block in a parsed Markdown document.
@@ -1223,13 +1245,53 @@ fn build_split_table_section(
     }
 }
 
+#[derive(Clone, Copy)]
+struct TableEmitFlags {
+    base_verified: bool,
+    target_verified: bool,
+    table_pref: TableDiffPreference,
+}
+
+fn compute_dual_table_notice(
+    old_t: &DocTable,
+    new_t: &DocTable,
+    lines: &[ChunkLine],
+) -> Option<String> {
+    if old_t.alignments != new_t.alignments {
+        return Some(String::from("Column alignment updated"));
+    }
+    let mut delimiter_changed = false;
+    let mut has_row_edits = false;
+    for line in lines {
+        if line.kind == PreviewBlockKind::Context {
+            continue;
+        }
+        let is_delim = match line.kind {
+            PreviewBlockKind::Delete => line.old_lookup == Some(old_t.delimiter_line),
+            PreviewBlockKind::Add | PreviewBlockKind::Change => {
+                line.new_lookup == Some(new_t.delimiter_line)
+            }
+            PreviewBlockKind::Context => false,
+        };
+        if is_delim {
+            delimiter_changed = true;
+        } else {
+            has_row_edits = true;
+        }
+    }
+    if delimiter_changed && !has_row_edits {
+        Some(String::from("Table separator formatting updated"))
+    } else {
+        None
+    }
+}
+
 fn emit_table_group(
     out: &mut Vec<PreviewRenderBlock>,
     old_table: Option<&DocTable>,
     new_table: Option<&DocTable>,
     lines: Vec<ChunkLine>,
-    base_verified: bool,
-    target_verified: bool,
+    flags: TableEmitFlags,
 ) {
     if lines.is_empty() {
         return;
@@ -1241,7 +1303,7 @@ fn emit_table_group(
         && new_table.is_none()
         && lines.iter().any(|l| l.kind == PreviewBlockKind::Context)
     {
-        flush_markdown_chunk_lines(out, lines, base_verified, target_verified);
+        flush_markdown_chunk_lines(out, lines, flags.base_verified, flags.target_verified);
         return;
     }
 
@@ -1273,7 +1335,8 @@ fn emit_table_group(
                 ln == Some(table.delimiter_line)
             });
             if has_head && has_delim {
-                let verified = side_verified(first_kind, base_verified, target_verified);
+                let verified =
+                    side_verified(first_kind, flags.base_verified, flags.target_verified);
                 emit_markdown_run(out, first_kind, lines, false, verified);
                 return;
             }
@@ -1285,23 +1348,30 @@ fn emit_table_group(
     let line_range =
         range_from_line_numbers(&new_nums).or_else(|| range_from_line_numbers(&old_nums));
 
-    // Column count changed between base and target -> stacked Before / After Split mode.
+    // Emit Before / After Split mode whenever column count changed, or when Split Preview
+    // prefers side-by-side tables and both sides exist.
     if let (Some(old_t), Some(new_t)) = (old_table, new_table)
-        && old_t.col_count() != new_t.col_count()
+        && (flags.table_pref == TableDiffPreference::PreferSplit
+            || old_t.col_count() != new_t.col_count())
     {
         let before = build_split_table_section(old_t, &lines, true);
         let after = build_split_table_section(new_t, &lines, false);
+        let notice = if old_t.col_count() == new_t.col_count() {
+            compute_dual_table_notice(old_t, new_t, &lines)
+        } else {
+            None
+        };
         let has_real_rows = |section: &TableDiffSection| {
             !section.body_rows.is_empty() || section.head_rows.iter().any(|r| !r.is_contextual)
         };
-        if !has_real_rows(&before) && !has_real_rows(&after) {
+        if !has_real_rows(&before) && !has_real_rows(&after) && notice.is_none() {
             return;
         }
         out.push(PreviewRenderBlock::TableDiff {
             mode: TableDiffMode::Split {
                 before,
                 after,
-                notice: None,
+                notice,
             },
             line_range,
         });
@@ -1411,10 +1481,12 @@ fn emit_table_group(
 }
 
 fn process_chunk(
+    chunk_index: usize,
     chunk_blocks: Vec<PreviewBlock>,
     base_doc: Option<&DocStructure>,
     target_doc: Option<&DocStructure>,
-    out: &mut Vec<PreviewRenderBlock>,
+    table_pref: TableDiffPreference,
+    out: &mut Vec<PreviewRenderItem>,
 ) {
     let mut raw_old_lines: Vec<&str> = Vec::new();
     let mut raw_new_lines: Vec<&str> = Vec::new();
@@ -1594,11 +1666,12 @@ fn process_chunk(
         }
     }
 
+    let mut chunk_out = Vec::new();
     for group in groups {
         match group {
             LineGroup::Markdown { kind, lines } => {
                 let verified = side_verified(kind, base_verified, target_verified);
-                emit_markdown_run(out, kind, lines, false, verified);
+                emit_markdown_run(&mut chunk_out, kind, lines, false, verified);
             }
             LineGroup::CodeBlock {
                 old_id,
@@ -1607,7 +1680,14 @@ fn process_chunk(
             } => {
                 let old_cb = old_id.and_then(|id| eff_base.and_then(|d| d.code_blocks.get(id)));
                 let new_cb = new_id.and_then(|id| eff_target.and_then(|d| d.code_blocks.get(id)));
-                emit_code_group(out, old_cb, new_cb, lines, base_verified, target_verified);
+                emit_code_group(
+                    &mut chunk_out,
+                    old_cb,
+                    new_cb,
+                    lines,
+                    base_verified,
+                    target_verified,
+                );
             }
             LineGroup::Table {
                 old_id,
@@ -1616,30 +1696,51 @@ fn process_chunk(
             } => {
                 let old_t = old_id.and_then(|id| eff_base.and_then(|d| d.tables.get(id)));
                 let new_t = new_id.and_then(|id| eff_target.and_then(|d| d.tables.get(id)));
-                emit_table_group(out, old_t, new_t, lines, base_verified, target_verified);
+                emit_table_group(
+                    &mut chunk_out,
+                    old_t,
+                    new_t,
+                    lines,
+                    TableEmitFlags {
+                        base_verified,
+                        target_verified,
+                        table_pref,
+                    },
+                );
             }
         }
     }
+
+    out.extend(
+        chunk_out
+            .into_iter()
+            .map(|block| PreviewRenderItem { chunk_index, block }),
+    );
 }
 
-/// Transforms Preview blocks into render-ready Markdown, Code, and Table diff blocks grounded in
+/// Transforms Preview blocks into render-ready items tagged with `chunk_index` and grounded in
 /// full-document [`DocStructure`] context (with chunk-local fallback while blobs are loading).
 #[must_use]
-pub fn build_render_blocks_with_context(
+pub fn build_render_items_with_context(
     blocks: Vec<PreviewBlock>,
     base_doc: Option<&DocStructure>,
     target_doc: Option<&DocStructure>,
-) -> Vec<PreviewRenderBlock> {
+    table_pref: TableDiffPreference,
+) -> Vec<PreviewRenderItem> {
     let mut out = Vec::new();
     let mut current_chunk_id: Option<usize> = None;
     let mut current_chunk_blocks: Vec<PreviewBlock> = Vec::new();
 
     for block in blocks {
-        if current_chunk_id.is_some_and(|prev| prev != block.chunk_index) {
+        if let Some(prev) = current_chunk_id
+            && prev != block.chunk_index
+        {
             process_chunk(
+                prev,
                 core::mem::take(&mut current_chunk_blocks),
                 base_doc,
                 target_doc,
+                table_pref,
                 &mut out,
             );
         }
@@ -1647,11 +1748,40 @@ pub fn build_render_blocks_with_context(
         current_chunk_blocks.push(block);
     }
 
-    if !current_chunk_blocks.is_empty() {
-        process_chunk(current_chunk_blocks, base_doc, target_doc, &mut out);
+    if let Some(chunk_id) = current_chunk_id
+        && !current_chunk_blocks.is_empty()
+    {
+        process_chunk(
+            chunk_id,
+            current_chunk_blocks,
+            base_doc,
+            target_doc,
+            table_pref,
+            &mut out,
+        );
     }
 
     out
+}
+
+/// Transforms Preview blocks into render-ready Markdown, Code, and Table diff blocks grounded in
+/// full-document [`DocStructure`] context (using unified tables when column counts match).
+#[cfg(test)]
+#[must_use]
+pub fn build_render_blocks_with_context(
+    blocks: Vec<PreviewBlock>,
+    base_doc: Option<&DocStructure>,
+    target_doc: Option<&DocStructure>,
+) -> Vec<PreviewRenderBlock> {
+    build_render_items_with_context(
+        blocks,
+        base_doc,
+        target_doc,
+        TableDiffPreference::UnifiedWhenCompatible,
+    )
+    .into_iter()
+    .map(|item| item.block)
+    .collect()
 }
 
 #[cfg(test)]
@@ -2566,5 +2696,115 @@ mod tests {
                 .all(|b| matches!(b, PreviewRenderBlock::Markdown { .. })),
             "expected no phantom TableDiff for context-only delimiter, got {rendered:?}"
         );
+    }
+
+    /// Verifies `TableDiffPreference::PreferSplit` emits `TableDiffMode::Split` for same-column
+    /// table edits, preserves alignment/separator notices, and keeps single-side mid-tables
+    /// unified for single-column placement.
+    #[test]
+    fn prefer_split_emits_split_tables_with_notices_and_preserves_single_side_tables() {
+        let build_pref =
+            |lines: Vec<DiffLine>, base_content: Option<&str>, target_content: Option<&str>| {
+                let file = Arc::new(DiffFile {
+                    path: String::from("T.md"),
+                    old_path: None,
+                    status: FileStatus::Modified,
+                    additions: 1,
+                    deletions: 1,
+                    is_generated: false,
+                    chunks: alloc::vec![DiffChunk {
+                        old_start: 1,
+                        old_lines: lines.len() as u32,
+                        new_start: 1,
+                        new_lines: lines.len() as u32,
+                        header: String::from("@@"),
+                        lines,
+                    }],
+                    chunks_loaded: true,
+                });
+                let chunks = merge_chunks_for_file(&file, None);
+                let raw = build_preview_blocks(&chunks);
+                let base_doc = base_content.map(extract_doc_structure);
+                let target_doc = target_content.map(extract_doc_structure);
+                build_render_items_with_context(
+                    raw,
+                    base_doc.as_ref(),
+                    target_doc.as_ref(),
+                    TableDiffPreference::PreferSplit,
+                )
+            };
+
+        // Same-column body edit -> TableDiffMode::Split with notice == None.
+        let base = "| K | V |\n| --- | --- |\n| a | 1 |\n| b | 2 |\n";
+        let target = "| K | V |\n| --- | --- |\n| a | 1 |\n| b | 9 |\n";
+        let items = build_pref(
+            alloc::vec![
+                mk_line(DiffLineKind::Context, "| K | V |", Some(1), Some(1)),
+                mk_line(DiffLineKind::Context, "| --- | --- |", Some(2), Some(2)),
+                mk_line(DiffLineKind::Context, "| a | 1 |", Some(3), Some(3)),
+                mk_line(DiffLineKind::Delete, "| b | 2 |", Some(4), None),
+                mk_line(DiffLineKind::Add, "| b | 9 |", None, Some(4)),
+            ],
+            Some(base),
+            Some(target),
+        );
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].chunk_index, 0);
+        let PreviewRenderBlock::TableDiff {
+            mode:
+                TableDiffMode::Split {
+                    before,
+                    after,
+                    notice,
+                },
+            ..
+        } = &items[0].block
+        else {
+            panic!("expected Split TableDiff, got {:?}", items[0].block);
+        };
+        assert_eq!(notice, &None);
+        assert_eq!(before.col_count(), 2);
+        assert_eq!(after.col_count(), 2);
+        assert_eq!(before.body_rows.len(), 2);
+        assert_eq!(after.body_rows.len(), 2);
+
+        // Alignment edit in PreferSplit preserves "Column alignment updated" notice.
+        let aligned_target = "| K | V |\n| :--- | ---: |\n| a | 1 |\n| b | 2 |\n";
+        let align_items = build_pref(
+            alloc::vec![
+                mk_line(DiffLineKind::Context, "| K | V |", Some(1), Some(1)),
+                mk_line(DiffLineKind::Delete, "| --- | --- |", Some(2), None),
+                mk_line(DiffLineKind::Add, "| :--- | ---: |", None, Some(2)),
+                mk_line(DiffLineKind::Context, "| a | 1 |", Some(3), Some(3)),
+            ],
+            Some(base),
+            Some(aligned_target),
+        );
+        assert!(matches!(
+            &align_items[0].block,
+            PreviewRenderBlock::TableDiff {
+                mode: TableDiffMode::Split { notice: Some(msg), .. },
+                ..
+            } if msg == "Column alignment updated"
+        ));
+
+        // Single-side mid-table hunk (added rows only, no old table) stays Unified for single-side
+        // Split column placement.
+        let added_doc = "| K | V |\n| --- | --- |\n| a | 1 |\n| b | 2 |\n";
+        let single_items = build_pref(
+            alloc::vec![mk_line(DiffLineKind::Add, "| b | 2 |", None, Some(4))],
+            None,
+            Some(added_doc),
+        );
+        assert!(matches!(
+            &single_items[0].block,
+            PreviewRenderBlock::TableDiff {
+                mode: TableDiffMode::Unified { section, .. },
+                ..
+            } if section.head_rows.len() == 1
+                && section.head_rows[0].is_contextual
+                && section.body_rows.len() == 1
+                && section.body_rows[0].kind == TableDiffRowKind::Add
+        ));
     }
 }

@@ -1082,6 +1082,14 @@ pub struct SingleFileHeaderProps {
     pub on_viewed_and_next: Callback<String>,
 }
 
+const fn card_columns_attr(is_md: bool, tab: MarkdownTab) -> &'static str {
+    if is_md && matches!(tab, MarkdownTab::Full) {
+        "1"
+    } else {
+        "auto"
+    }
+}
+
 /// Interactive diff card supporting Text, Markdown, Image views, expansion, drag selection, and threads.
 #[component]
 pub fn TextDiffCard(
@@ -1543,7 +1551,7 @@ pub fn TextDiffCard(
             id=path_for_id
             data-file=path_attr
             data-file-idx=move || file_index.get().to_string()
-            data-card-columns=move || if is_md && !show_code.get() { "1" } else { "auto" }
+            data-card-columns=move || card_columns_attr(is_md, md_tab.get())
             class=move || {
                 match (is_single_file, is_viewed_sig.get()) {
                     (true, true) => "diff-card diff-card--single diff-card--viewed",
@@ -4571,5 +4579,17 @@ mod tests {
         let unplaced = collect_unplaced_threads(&active, &placed, "chg-head");
         let unplaced_ids: Vec<&str> = unplaced.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(unplaced_ids, alloc::vec!["t-same-old", "t-head-file"]);
+    }
+
+    /// Verifies `data-card-columns` constrains only single-column Markdown `Full` views to `"1"`
+    /// while letting Markdown `Preview`, Markdown `Code`, and non-Markdown cards use `"auto"`.
+    #[test]
+    fn card_columns_attr_constrains_only_markdown_full_tab() {
+        assert_eq!(card_columns_attr(false, MarkdownTab::Preview), "auto");
+        assert_eq!(card_columns_attr(false, MarkdownTab::Full), "auto");
+        assert_eq!(card_columns_attr(false, MarkdownTab::Code), "auto");
+        assert_eq!(card_columns_attr(true, MarkdownTab::Preview), "auto");
+        assert_eq!(card_columns_attr(true, MarkdownTab::Code), "auto");
+        assert_eq!(card_columns_attr(true, MarkdownTab::Full), "1");
     }
 }

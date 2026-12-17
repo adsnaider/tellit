@@ -1332,7 +1332,7 @@ button {
   max-width: min(calc(var(--diff-code-ch) * 2ch + 184px), 100%);
 }
 
-/* Keep single-column Markdown previews at one column width even when global mode is Split. */
+/* Keep single-column Markdown Full views at one column width even when global mode is Split. */
 .diff-main[data-diff-width="fixed"][data-diff-mode="split"] .diff-card[data-card-columns="1"] {
   max-width: min(calc(var(--diff-code-ch) * 1ch + 140px), 100%);
 }

@@ -661,6 +661,7 @@ button {
   left: 0;
   top: calc(100% + 4px);
   z-index: 50;
+  max-width: calc(100vw - 24px);
   background-color: var(--color-bg-secondary);
   border: 1px solid var(--color-border);
   border-radius: 6px;
@@ -672,12 +673,20 @@ button {
   width: 340px;
 }
 
+.dropdown-popover--comments {
+  width: min(340px, calc(100vw - 24px));
+}
+
 .dropdown-popover--right {
   left: auto;
   right: 0;
 }
 
 .dropdown-popover__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   padding: 6px 10px;
   font-size: 11px;
   font-weight: 600;
@@ -690,6 +699,7 @@ button {
 .dropdown-popover__list {
   max-height: 260px;
   overflow-y: auto;
+  overflow-x: hidden;
 }
 
 .dropdown-popover__footer {
@@ -2118,6 +2128,8 @@ tr:hover .diff-gutter--actions .diff-line-actions,
 
 .jump-thread-item {
   width: 100%;
+  max-width: 100%;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   align-items: flex-start;
@@ -2127,6 +2139,7 @@ tr:hover .diff-gutter--actions .diff-line-actions,
   border: none;
   border-bottom: 1px solid var(--color-border-subtle);
   text-align: left;
+  overflow: hidden;
 }
 
 .jump-thread-item:hover {
@@ -2134,15 +2147,25 @@ tr:hover .diff-gutter--actions .diff-line-actions,
 }
 
 .jump-thread-item__loc {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
   font-family: var(--font-mono);
   font-size: 11px;
   color: var(--color-warning-bright);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .jump-thread-item__preview {
+  display: block;
   font-size: 12px;
   color: var(--color-text-secondary);
   width: 100%;
+  max-width: 100%;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -2153,11 +2176,6 @@ tr:hover .diff-gutter--actions .diff-line-actions,
   text-align: center;
   font-size: 12px;
   color: var(--color-text-muted);
-}
-
-.dropdown-popover--right {
-  right: 0;
-  left: auto;
 }
 
 /* Markdown diff wrapper and status messages (shared Markdown/Mermaid/frontmatter rules live in `tellit-md-render`). */

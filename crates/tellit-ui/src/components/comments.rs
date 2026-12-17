@@ -614,6 +614,89 @@ pub fn CommentsDrawer(
     }
 }
 
+const COMMENTS_DROPDOWN_WIDTH_PX: f64 = 340.0;
+const COMMENTS_DROPDOWN_VIEWPORT_MARGIN_PX: f64 = 12.0;
+const MAX_COMMENT_PREVIEW_CHARS: usize = 240;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PopoverClampInput {
+    anchor_left: f64,
+    anchor_right: f64,
+    viewport_width: f64,
+    preferred_width: f64,
+    viewport_margin: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PopoverHorizontalLayout {
+    width: f64,
+    left_offset: f64,
+}
+
+fn compute_clamped_popover_layout(input: PopoverClampInput) -> PopoverHorizontalLayout {
+    let margin = input.viewport_margin.max(0.0);
+    let max_width = (input.viewport_width - 2.0 * margin).max(0.0);
+    let width = input.preferred_width.min(max_width).max(0.0);
+    let desired_left = input.anchor_right - width;
+    let max_left = (input.viewport_width - margin - width).max(margin);
+    let clamped_left = desired_left.clamp(margin, max_left);
+    PopoverHorizontalLayout {
+        width,
+        left_offset: clamped_left - input.anchor_left,
+    }
+}
+
+fn measure_comments_popover_layout(
+    anchor_ref: NodeRef<leptos::html::Div>,
+) -> Option<PopoverHorizontalLayout> {
+    let el = anchor_ref.get_untracked()?;
+    let window = web_sys::window()?;
+    let viewport_width = window.inner_width().ok()?.as_f64()?;
+    if !viewport_width.is_finite() || viewport_width <= 0.0 {
+        return None;
+    }
+    let rect = el.get_bounding_client_rect();
+    Some(compute_clamped_popover_layout(PopoverClampInput {
+        anchor_left: rect.left(),
+        anchor_right: rect.right(),
+        viewport_width,
+        preferred_width: COMMENTS_DROPDOWN_WIDTH_PX,
+        viewport_margin: COMMENTS_DROPDOWN_VIEWPORT_MARGIN_PX,
+    }))
+}
+
+fn format_comment_preview(body: &str) -> String {
+    let mut out = String::new();
+    let mut chars_written = 0usize;
+    let mut truncated = false;
+
+    for word in body.split_whitespace() {
+        if !out.is_empty() {
+            if chars_written >= MAX_COMMENT_PREVIEW_CHARS {
+                truncated = true;
+                break;
+            }
+            out.push(' ');
+            chars_written += 1;
+        }
+        for ch in word.chars() {
+            if chars_written >= MAX_COMMENT_PREVIEW_CHARS {
+                truncated = true;
+                break;
+            }
+            out.push(ch);
+            chars_written += 1;
+        }
+        if truncated {
+            break;
+        }
+    }
+    if truncated {
+        out.push_str("...");
+    }
+    out
+}
+
 /// Top-bar quick jump menu listing unresolved review threads for rapid navigation.
 #[component]
 pub fn UnresolvedJumpMenu(
@@ -622,6 +705,7 @@ pub fn UnresolvedJumpMenu(
     on_open_drawer: Callback<()>,
 ) -> impl IntoView {
     let is_open = RwSignal::new(false);
+    let popover_layout = RwSignal::new(Option::<PopoverHorizontalLayout>::None);
     let anchor_ref = NodeRef::<leptos::html::Div>::new();
 
     let listener = window_event_listener(ev::mousedown, move |ev| {
@@ -640,7 +724,15 @@ pub fn UnresolvedJumpMenu(
             is_open.set(false);
         }
     });
-    on_cleanup(move || listener.remove());
+    let resize_listener = window_event_listener(ev::resize, move |_| {
+        if is_open.get_untracked() {
+            popover_layout.set(measure_comments_popover_layout(anchor_ref));
+        }
+    });
+    on_cleanup(move || {
+        listener.remove();
+        resize_listener.remove();
+    });
 
     view! {
         <div class="dropdown-anchor" node_ref=anchor_ref>
@@ -655,7 +747,13 @@ pub fn UnresolvedJumpMenu(
                     }
                 }
                 title="Jump to unresolved review threads"
-                on:click=move |_| is_open.update(|v| *v = !*v)
+                on:click=move |_| {
+                    let next_open = !is_open.get_untracked();
+                    if next_open {
+                        popover_layout.set(measure_comments_popover_layout(anchor_ref));
+                    }
+                    is_open.set(next_open);
+                }
             >
                 {move || {
                     let all = threads.get();
@@ -679,7 +777,18 @@ pub fn UnresolvedJumpMenu(
                     .collect();
 
                 view! {
-                    <div class="dropdown-popover dropdown-popover--right">
+                    <div
+                        class="dropdown-popover dropdown-popover--right dropdown-popover--comments"
+                        style=move || {
+                            popover_layout.get().map(|layout| {
+                                alloc::format!(
+                                    "width: {:.1}px; left: {:.1}px; right: auto;",
+                                    layout.width,
+                                    layout.left_offset
+                                )
+                            })
+                        }
+                    >
                         <div class="dropdown-popover__header">
                             <span>"Unresolved Threads"</span>
                             <button
@@ -701,12 +810,13 @@ pub fn UnresolvedJumpMenu(
                             } else {
                                 unresolved.into_iter().map(|thread| {
                                     let loc = state::format_thread_location(&thread);
+                                    let loc_title = loc.clone();
                                     let preview = thread
                                         .comments
                                         .first()
-                                        .and_then(|c| c.lines().next())
-                                        .unwrap_or("")
-                                        .to_owned();
+                                        .map(|c| format_comment_preview(c))
+                                        .unwrap_or_default();
+                                    let preview_title = preview.clone();
                                     let jump_thread = thread;
                                     view! {
                                         <button
@@ -717,8 +827,8 @@ pub fn UnresolvedJumpMenu(
                                                 on_jump_to_thread.run(jump_thread.clone());
                                             }
                                         >
-                                            <span class="jump-thread-item__loc">{loc}</span>
-                                            <span class="jump-thread-item__preview">{preview}</span>
+                                            <span class="jump-thread-item__loc" title=loc_title>{loc}</span>
+                                            <span class="jump-thread-item__preview" title=preview_title>{preview}</span>
                                         </button>
                                     }
                                 }).collect_view().into_any()
@@ -806,5 +916,86 @@ mod tests {
         let sorted = sort_threads_for_drawer(&[resolved, open]);
         assert_eq!(sorted[0].id, "2");
         assert_eq!(sorted[1].id, "1");
+    }
+
+    /// Verifies comment previews collapse multi-line whitespace cleanly and bound oversized bodies
+    /// on valid UTF-8 boundaries while leaving short text intact for CSS ellipsis truncation.
+    #[test]
+    fn formats_single_line_comment_previews_and_caps_oversized_bodies() {
+        assert_eq!(format_comment_preview(""), "");
+        assert_eq!(format_comment_preview("  \n\t\r\n  "), "");
+        assert_eq!(
+            format_comment_preview("\n\n  First line\n  Second\tline  "),
+            "First line Second line"
+        );
+        assert_eq!(format_comment_preview("Short note"), "Short note");
+
+        let long_ascii = "a".repeat(MAX_COMMENT_PREVIEW_CHARS + 50);
+        let preview_ascii = format_comment_preview(&long_ascii);
+        assert!(preview_ascii.ends_with("..."));
+        assert_eq!(
+            preview_ascii.strip_suffix("...").unwrap().chars().count(),
+            MAX_COMMENT_PREVIEW_CHARS
+        );
+
+        let long_unicode = "あ".repeat(MAX_COMMENT_PREVIEW_CHARS + 10);
+        let preview_unicode = format_comment_preview(&long_unicode);
+        assert!(preview_unicode.ends_with("..."));
+        assert_eq!(
+            preview_unicode.strip_suffix("...").unwrap().chars().count(),
+            MAX_COMMENT_PREVIEW_CHARS
+        );
+    }
+
+    /// Verifies popover horizontal clamping keeps the comments dropdown within viewport margins on
+    /// desktop, wrapped narrow headers, far-right anchors, and tiny mobile viewports.
+    #[test]
+    fn clamps_comments_popover_within_viewport_bounds() {
+        // Wide desktop: right-aligns cleanly with anchor.
+        let desktop = compute_clamped_popover_layout(PopoverClampInput {
+            anchor_left: 980.0,
+            anchor_right: 1100.0,
+            viewport_width: 1440.0,
+            preferred_width: 340.0,
+            viewport_margin: 12.0,
+        });
+        assert_eq!(desktop.width, 340.0);
+        assert_eq!(desktop.left_offset, -220.0);
+        assert_eq!(980.0 + desktop.left_offset + desktop.width, 1100.0);
+
+        // Wrapped topbar near left edge: clamps to 12px left margin instead of overflowing left.
+        let wrapped_left = compute_clamped_popover_layout(PopoverClampInput {
+            anchor_left: 100.0,
+            anchor_right: 210.0,
+            viewport_width: 600.0,
+            preferred_width: 340.0,
+            viewport_margin: 12.0,
+        });
+        assert_eq!(wrapped_left.width, 340.0);
+        assert_eq!(wrapped_left.left_offset, -88.0);
+        assert_eq!(100.0 + wrapped_left.left_offset, 12.0);
+
+        // Anchor flush against right edge: respects 12px right margin.
+        let far_right = compute_clamped_popover_layout(PopoverClampInput {
+            anchor_left: 1320.0,
+            anchor_right: 1435.0,
+            viewport_width: 1440.0,
+            preferred_width: 340.0,
+            viewport_margin: 12.0,
+        });
+        assert_eq!(far_right.width, 340.0);
+        assert_eq!(1320.0 + far_right.left_offset + far_right.width, 1428.0);
+
+        // Tiny viewport narrower than preferred width: shrinks width and clamps to both margins.
+        let narrow = compute_clamped_popover_layout(PopoverClampInput {
+            anchor_left: 150.0,
+            anchor_right: 280.0,
+            viewport_width: 320.0,
+            preferred_width: 340.0,
+            viewport_margin: 12.0,
+        });
+        assert_eq!(narrow.width, 296.0);
+        assert_eq!(150.0 + narrow.left_offset, 12.0);
+        assert_eq!(150.0 + narrow.left_offset + narrow.width, 308.0);
     }
 }

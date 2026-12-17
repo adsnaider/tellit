@@ -68,9 +68,10 @@ pub use parser::{
     range_from_line_numbers, tight_list_item_leading_range,
 };
 pub use render::{
-    AnnotationSide, BelowRenderer, LeafDecoration, LeafDecorator, LeafTarget, MarkdownDocument,
-    MarkdownLeafKind, RenderOptions, render_markdown_nodes, render_markdown_with_offset,
-    render_markdown_with_table, render_markdown_with_table_annotated,
+    AnnotatedTableRender, AnnotationSide, BelowRenderer, LeafDecoration, LeafDecorator, LeafTarget,
+    MarkdownDocument, MarkdownLeafKind, RenderOptions, render_markdown_annotated,
+    render_markdown_nodes, render_markdown_with_offset, render_markdown_with_table,
+    render_markdown_with_table_annotated,
 };
 pub use syntax::{
     CodeToken, TokenKind, TokenizedCodeLine, render_tokens_view, tokenize_code_block,
@@ -78,6 +79,7 @@ pub use syntax::{
 };
 pub use table_diff::{
     TableDiffBlock, TableDiffMode, TableDiffRow, TableDiffRowKind, TableDiffSection,
+    TableSplitLayout,
 };
 pub use url::{UrlKind, is_external_http_url, is_safe_url, resolve_url};
 
@@ -290,5 +292,6 @@ mod tests {
         assert!(MARKDOWN_CSS.contains(".md-diff-table-row--contextual"));
         assert!(MARKDOWN_CSS.contains(".md-diff-table__notice"));
         assert!(MARKDOWN_CSS.contains(".md-diff-table__pane"));
+        assert!(MARKDOWN_CSS.contains(".md-diff-table__grid"));
     }
 }

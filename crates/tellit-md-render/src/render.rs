@@ -136,6 +136,46 @@ pub struct RenderOptions {
     pub heading_ids: bool,
 }
 
+/// Parameters for [`render_markdown_annotated`] when rendering line-mapped Markdown diff slices.
+///
+/// # Examples
+///
+/// ```
+/// use tellit_md_render::{AnnotatedTableRender, AnnotationSide, RenderOptions};
+///
+/// let lines = [Some(10), Some(11)];
+/// let opts = RenderOptions::default();
+/// let params = AnnotatedTableRender {
+///     markdown: "Hello\nworld",
+///     line_numbers: &lines,
+///     old_line_numbers: None,
+///     side: AnnotationSide::Old,
+///     options: &opts,
+///     decorator: None,
+///     emit_line_attrs: false,
+/// };
+/// assert!(!params.emit_line_attrs);
+/// ```
+pub struct AnnotatedTableRender<'a> {
+    /// Markdown source slice to parse and render.
+    pub markdown: &'a str,
+    /// Per-line 1-based source line numbers mapped to `side`.
+    pub line_numbers: &'a [Option<u32>],
+    /// Optional parallel base-revision line numbers for `Context` blocks present on both sides.
+    pub old_line_numbers: Option<&'a [Option<u32>]>,
+    /// Primary revision side for leaf annotations.
+    pub side: AnnotationSide,
+    /// URL rewriting and heading slug options.
+    pub options: &'a RenderOptions,
+    /// Optional host leaf decorator callback.
+    pub decorator: Option<LeafDecorator>,
+    /// Whether to emit `data-md-line` / `data-md-line-end` HTML attributes on rendered blocks.
+    ///
+    /// Set to `false` on mirrored or split Left (`Before`) panes so scroll-anchor restoration
+    /// deterministically tracks Right (`After`) target lines while preserving [`LeafTarget::range`].
+    pub emit_line_attrs: bool,
+}
+
 #[derive(Clone, Copy)]
 struct RenderContext<'a> {
     options: &'a RenderOptions,
@@ -143,6 +183,7 @@ struct RenderContext<'a> {
     primary_lines: Option<&'a [Option<u32>]>,
     old_lines: Option<&'a [Option<u32>]>,
     decorator: Option<&'a LeafDecorator>,
+    emit_line_attrs: bool,
 }
 
 impl<'a> RenderContext<'a> {
@@ -153,6 +194,7 @@ impl<'a> RenderContext<'a> {
             primary_lines: None,
             old_lines: None,
             decorator: None,
+            emit_line_attrs: true,
         }
     }
 
@@ -160,6 +202,14 @@ impl<'a> RenderContext<'a> {
         Self {
             decorator: None,
             ..self
+        }
+    }
+
+    fn line_attrs(self, range: Option<SourceLineRange>) -> SourceLineAttrs {
+        if self.emit_line_attrs {
+            SourceLineAttrs::from_range(range)
+        } else {
+            SourceLineAttrs::from_range(None)
         }
     }
 
@@ -277,6 +327,26 @@ pub fn render_markdown_with_table(
     )
 }
 
+/// Parses and renders a line-mapped Markdown slice with configurable leaf annotations and
+/// optional `data-md-line` attribute emission.
+#[must_use]
+pub fn render_markdown_annotated(params: AnnotatedTableRender<'_>) -> AnyView {
+    let nodes = parse_markdown(
+        params.markdown,
+        LineMapper::Table(params.line_numbers),
+        params.options.heading_ids,
+    );
+    let ctx = RenderContext {
+        options: params.options,
+        side: params.side,
+        primary_lines: Some(params.line_numbers),
+        old_lines: params.old_line_numbers,
+        decorator: params.decorator.as_ref(),
+        emit_line_attrs: params.emit_line_attrs,
+    };
+    render_nodes_with_ctx(nodes, ctx)
+}
+
 /// Parses and renders a Markdown slice whose lines map to explicit 1-based numbers in
 /// `line_numbers`, optionally invoking `decorator` on every structural leaf.
 ///
@@ -292,19 +362,15 @@ pub fn render_markdown_with_table_annotated(
     options: &RenderOptions,
     decorator: Option<LeafDecorator>,
 ) -> AnyView {
-    let nodes = parse_markdown(
+    render_markdown_annotated(AnnotatedTableRender {
         markdown,
-        LineMapper::Table(line_numbers),
-        options.heading_ids,
-    );
-    let ctx = RenderContext {
-        options,
+        line_numbers,
+        old_line_numbers,
         side,
-        primary_lines: Some(line_numbers),
-        old_lines: old_line_numbers,
-        decorator: decorator.as_ref(),
-    };
-    render_nodes_with_ctx(nodes, ctx)
+        options,
+        decorator,
+        emit_line_attrs: true,
+    })
 }
 
 fn render_nodes_with_ctx(nodes: Vec<MdNode>, ctx: RenderContext<'_>) -> AnyView {
@@ -324,7 +390,7 @@ fn render_single_node(node: MdNode, ctx: RenderContext<'_>) -> AnyView {
             line_range,
         } => {
             let inner = render_nodes_with_ctx(children, ctx.without_decorator());
-            let attrs = SourceLineAttrs::from_range(line_range);
+            let attrs = ctx.line_attrs(line_range);
             let heading = match level {
                 1 => view! { <h1 class="md-h md-h1" id=id data-md-line=attrs.start data-md-line-end=attrs.end>{inner}</h1> }.into_any(),
                 2 => view! { <h2 class="md-h md-h2" id=id data-md-line=attrs.start data-md-line-end=attrs.end>{inner}</h2> }.into_any(),
@@ -339,7 +405,7 @@ fn render_single_node(node: MdNode, ctx: RenderContext<'_>) -> AnyView {
             children,
             line_range,
         } => {
-            let attrs = SourceLineAttrs::from_range(line_range);
+            let attrs = ctx.line_attrs(line_range);
             let para = view! {
                 <p class="md-p" data-md-line=attrs.start data-md-line-end=attrs.end>
                     {render_nodes_with_ctx(children, ctx.without_decorator())}
@@ -352,7 +418,7 @@ fn render_single_node(node: MdNode, ctx: RenderContext<'_>) -> AnyView {
             children,
             line_range,
         } => {
-            let attrs = SourceLineAttrs::from_range(line_range);
+            let attrs = ctx.line_attrs(line_range);
             view! {
                 <blockquote class="md-blockquote" data-md-line=attrs.start data-md-line-end=attrs.end>
                     {render_nodes_with_ctx(children, ctx)}
@@ -379,12 +445,13 @@ fn render_single_node(node: MdNode, ctx: RenderContext<'_>) -> AnyView {
                         old_line_range=ctx.map_old_range(line_range)
                         side=ctx.side
                         decorator=ctx.decorator.cloned()
+                        emit_line_attrs=ctx.emit_line_attrs
                     />
                 }
                 .into_any();
             }
             let lines = tokenize_code_block(normalized, lang.as_deref());
-            let attrs = SourceLineAttrs::from_range(line_range);
+            let attrs = ctx.line_attrs(line_range);
             let rendered_lines = lines
                 .into_iter()
                 .enumerate()
@@ -394,7 +461,7 @@ fn render_single_node(node: MdNode, ctx: RenderContext<'_>) -> AnyView {
                         .copied()
                         .flatten()
                         .map(|n| SourceLineRange::new(n, n));
-                    let line_attrs = SourceLineAttrs::from_range(line_span);
+                    let line_attrs = ctx.line_attrs(line_span);
                     let tokens_view = render_tokens_view(toks);
                     let Some(LeafDecoration {
                         action,
@@ -449,7 +516,7 @@ fn render_single_node(node: MdNode, ctx: RenderContext<'_>) -> AnyView {
                 .into_iter()
                 .map(|item| render_single_node(item, ctx))
                 .collect_view();
-            let attrs = SourceLineAttrs::from_range(line_range);
+            let attrs = ctx.line_attrs(line_range);
             match ordered_start {
                 Some(start) => view! {
                     <ol class="md-list md-ol" start=start.to_string() data-md-line=attrs.start data-md-line-end=attrs.end>
@@ -475,7 +542,7 @@ fn render_single_node(node: MdNode, ctx: RenderContext<'_>) -> AnyView {
             } else {
                 "md-li"
             };
-            let attrs = SourceLineAttrs::from_range(line_range);
+            let attrs = ctx.line_attrs(line_range);
             let leading_range = if ctx.decorator.is_some() {
                 tight_list_item_leading_range(&children, line_range)
             } else {
@@ -524,7 +591,7 @@ fn render_single_node(node: MdNode, ctx: RenderContext<'_>) -> AnyView {
             let lead_attrs = if nested_blocks.is_empty() {
                 SourceLineAttrs::from_range(None)
             } else {
-                SourceLineAttrs::from_range(Some(lead_range))
+                ctx.line_attrs(Some(lead_range))
             };
             let leading_view = match decoration {
                 Some(LeafDecoration {
@@ -569,7 +636,7 @@ fn render_single_node(node: MdNode, ctx: RenderContext<'_>) -> AnyView {
             body,
             line_range,
         } => {
-            let table_attrs = SourceLineAttrs::from_range(line_range);
+            let table_attrs = ctx.line_attrs(line_range);
             let head_row = render_table_row(
                 head,
                 &alignments,
@@ -601,7 +668,7 @@ fn render_single_node(node: MdNode, ctx: RenderContext<'_>) -> AnyView {
         }
         MdNode::TableCell { .. } => ().into_any(),
         MdNode::Rule { line_range } => {
-            let attrs = SourceLineAttrs::from_range(line_range);
+            let attrs = ctx.line_attrs(line_range);
             let rule =
                 view! { <hr class="md-hr" data-md-line=attrs.start data-md-line-end=attrs.end /> }
                     .into_any();
@@ -675,7 +742,7 @@ fn render_single_node(node: MdNode, ctx: RenderContext<'_>) -> AnyView {
             children,
             line_range,
         } => {
-            let attrs = SourceLineAttrs::from_range(line_range);
+            let attrs = ctx.line_attrs(line_range);
             let def = view! {
                 <div class="md-footnote-def" data-md-line=attrs.start data-md-line-end=attrs.end>
                     <span class="md-footnote-label">{alloc::format!("[^{label}]:")}</span>
@@ -702,7 +769,7 @@ fn render_table_row(
 ) -> AnyView {
     let is_header = matches!(kind, MarkdownLeafKind::TableHeadRow);
     let col_count = cells.len().max(alignments.len()).max(1);
-    let row_attrs = SourceLineAttrs::from_range(range);
+    let row_attrs = ctx.line_attrs(range);
     let decoration = ctx.decorate(kind, range);
     let Some(LeafDecoration {
         action,
@@ -797,6 +864,7 @@ pub fn MarkdownDocument(
         primary_lines: None,
         old_lines: None,
         decorator: decorator.as_ref(),
+        emit_line_attrs: true,
     };
     let body_view = render_nodes_with_ctx(nodes, body_ctx);
     view! {
@@ -843,6 +911,35 @@ mod tests {
         assert_eq!(
             map_primary_range_to_old(Some(SourceLineRange::new(10, 11)), &primary, &[]),
             None,
+        );
+    }
+
+    /// Verifies `RenderContext::line_attrs` emits `data-md-line` attributes only when
+    /// `emit_line_attrs` is enabled.
+    #[test]
+    fn render_context_respects_emit_line_attrs_flag() {
+        let opts = RenderOptions::default();
+        let span = Some(SourceLineRange::new(4, 7));
+
+        let emitting = RenderContext::plain(&opts);
+        assert_eq!(
+            emitting.line_attrs(span),
+            SourceLineAttrs {
+                start: Some(String::from("4")),
+                end: Some(String::from("7")),
+            }
+        );
+
+        let suppressed = RenderContext {
+            emit_line_attrs: false,
+            ..emitting
+        };
+        assert_eq!(
+            suppressed.line_attrs(span),
+            SourceLineAttrs {
+                start: None,
+                end: None,
+            }
         );
     }
 }

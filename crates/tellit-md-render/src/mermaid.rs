@@ -990,11 +990,16 @@ pub fn MermaidDiagramBlock(
     #[prop(default = None)] old_line_range: Option<SourceLineRange>,
     #[prop(default = AnnotationSide::New)] side: AnnotationSide,
     #[prop(default = None)] decorator: Option<LeafDecorator>,
+    #[prop(default = true)] emit_line_attrs: bool,
     #[prop(optional, into)] theme: Option<Signal<MarkdownTheme>>,
 ) -> impl IntoView {
     let show_source = RwSignal::new(false);
     let theme_sig = theme.or_else(use_context::<Signal<MarkdownTheme>>);
-    let line_attrs = SourceLineAttrs::from_range(line_range);
+    let line_attrs = if emit_line_attrs {
+        SourceLineAttrs::from_range(line_range)
+    } else {
+        SourceLineAttrs::from_range(None)
+    };
     let source = StoredValue::new(source);
     let rendered = Memo::new(move |_| {
         let active_theme = theme_sig.map_or(MarkdownTheme::Dark, |sig| sig.get());

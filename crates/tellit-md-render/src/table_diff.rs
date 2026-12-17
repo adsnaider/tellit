@@ -1,4 +1,4 @@
-//! Diff-aware GFM table rendering for Unified and stacked Split (Before / After) views.
+//! Diff-aware GFM table rendering for Unified and Split (Before / After) views.
 //!
 //! [`TableDiffBlock`] renders row-level table diffs using parsed [`MdNode::TableCell`] nodes so
 //! inline Markdown formatting, links, images, and column alignments remain intact while supporting
@@ -151,6 +151,26 @@ impl TableDiffSection {
     }
 }
 
+/// Visual arrangement for [`TableDiffMode::Split`] panes inside [`TableDiffBlock`].
+///
+/// # Examples
+///
+/// ```
+/// use tellit_md_render::TableSplitLayout;
+///
+/// assert_eq!(TableSplitLayout::default(), TableSplitLayout::Stacked);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TableSplitLayout {
+    /// Full-width Before pane stacked vertically above the After pane (used in Unified mode when
+    /// column counts differ).
+    #[default]
+    Stacked,
+    /// Side-by-side Before and After panes in a 2-column grid (collapses to 1 column on narrow
+    /// viewports).
+    SideBySide,
+}
+
 /// Layout mode for [`TableDiffBlock`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TableDiffMode {
@@ -162,7 +182,7 @@ pub enum TableDiffMode {
         /// Optional banner text (for example, alignment or delimiter formatting changes).
         notice: Option<String>,
     },
-    /// Stacked full-width Before and After tables when the column count changed between revisions.
+    /// Before and After tables arranged according to [`TableSplitLayout`].
     Split {
         /// Base revision rows scoped to the diff hunk.
         before: TableDiffSection,
@@ -239,28 +259,69 @@ fn row_leaf_target(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SplitPaneLabels {
+    before: String,
+    after: String,
+}
+
 fn format_pane_label(prefix: &str, col_count: usize) -> String {
     let unit = if col_count == 1 { "column" } else { "columns" };
     alloc::format!("{prefix} ({col_count} {unit})")
 }
 
-fn render_diff_row(
-    row: TableDiffRow,
-    alignments: &[TableAlignment],
-    col_count: usize,
-    is_header: bool,
+fn format_split_pane_labels(
+    before_cols: usize,
+    after_cols: usize,
+    split_layout: TableSplitLayout,
+) -> SplitPaneLabels {
+    if split_layout == TableSplitLayout::SideBySide && before_cols == after_cols {
+        SplitPaneLabels {
+            before: String::from("Before"),
+            after: String::from("After"),
+        }
+    } else {
+        SplitPaneLabels {
+            before: format_pane_label("Before", before_cols),
+            after: format_pane_label("After", after_cols),
+        }
+    }
+}
+
+fn select_row_decorator<'a>(
+    row_kind: TableDiffRowKind,
     mode: RowRenderMode,
-    options: &RenderOptions,
-    decorator: Option<&LeafDecorator>,
-) -> AnyView {
+    decorator: Option<&'a LeafDecorator>,
+    context_old_decorator: Option<&'a LeafDecorator>,
+) -> Option<&'a LeafDecorator> {
+    if mode == RowRenderMode::SplitBefore && row_kind == TableDiffRowKind::Context {
+        context_old_decorator.or(decorator)
+    } else {
+        decorator
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DiffSectionCtx<'a> {
+    alignments: &'a [TableAlignment],
+    col_count: usize,
+    mode: RowRenderMode,
+    options: &'a RenderOptions,
+    decorator: Option<&'a LeafDecorator>,
+    context_old_decorator: Option<&'a LeafDecorator>,
+}
+
+fn render_diff_row(row: TableDiffRow, is_header: bool, ctx: DiffSectionCtx<'_>) -> AnyView {
     let leaf_kind = if is_header {
         MarkdownLeafKind::TableHeadRow
     } else {
         MarkdownLeafKind::TableBodyRow
     };
-    let row_attrs = SourceLineAttrs::from_range(row_data_line_range(&row, mode));
-    let decoration = decorator
-        .and_then(|dec| row_leaf_target(&row, leaf_kind, mode).and_then(|target| dec(target)));
+    let row_attrs = SourceLineAttrs::from_range(row_data_line_range(&row, ctx.mode));
+    let active_decorator =
+        select_row_decorator(row.kind, ctx.mode, ctx.decorator, ctx.context_old_decorator);
+    let decoration = active_decorator
+        .and_then(|dec| row_leaf_target(&row, leaf_kind, ctx.mode).and_then(|target| dec(target)));
 
     let Some(LeafDecoration {
         action,
@@ -270,11 +331,11 @@ fn render_diff_row(
     else {
         let row_cls = row.kind.row_class(row.is_contextual, false);
         let mut cells_iter = row.cells.into_iter();
-        let rendered_cells = (0..col_count)
+        let rendered_cells = (0..ctx.col_count)
             .map(|idx| {
-                let align = alignments.get(idx).copied();
+                let align = ctx.alignments.get(idx).copied();
                 match cells_iter.next() {
-                    Some(cell) => render_table_cell(cell, is_header, align, None, options),
+                    Some(cell) => render_table_cell(cell, is_header, align, None, ctx.options),
                     None => render_empty_table_cell(is_header, align, None),
                 }
             })
@@ -289,12 +350,12 @@ fn render_diff_row(
 
     let mut action_slot = action;
     let mut cells_iter = row.cells.into_iter();
-    let rendered_cells = (0..col_count)
+    let rendered_cells = (0..ctx.col_count)
         .map(|idx| {
-            let align = alignments.get(idx).copied();
+            let align = ctx.alignments.get(idx).copied();
             let cell_action = if idx == 0 { action_slot.take() } else { None };
             match cells_iter.next() {
-                Some(cell) => render_table_cell(cell, is_header, align, cell_action, options),
+                Some(cell) => render_table_cell(cell, is_header, align, cell_action, ctx.options),
                 None => render_empty_table_cell(is_header, align, cell_action),
             }
         })
@@ -302,6 +363,7 @@ fn render_diff_row(
 
     let base_cls = row.kind.row_class(row.is_contextual, true);
     let row_cls = merge_reactive_class(base_cls, extra_class);
+    let col_count = ctx.col_count;
     view! {
         <>
             <tr class=row_cls data-md-line=row_attrs.start data-md-line-end=row_attrs.end>
@@ -328,17 +390,26 @@ fn render_diff_section(
     mode: RowRenderMode,
     options: &RenderOptions,
     decorator: Option<&LeafDecorator>,
+    context_old_decorator: Option<&LeafDecorator>,
 ) -> AnyView {
     let col_count = section.col_count();
     let alignments = section.alignments;
     let has_head = !section.head_rows.is_empty();
     let has_body = !section.body_rows.is_empty();
+    let ctx = DiffSectionCtx {
+        alignments: &alignments,
+        col_count,
+        mode,
+        options,
+        decorator,
+        context_old_decorator,
+    };
 
     let head_view = has_head.then(|| {
         let rows = section
             .head_rows
             .into_iter()
-            .map(|row| render_diff_row(row, &alignments, col_count, true, mode, options, decorator))
+            .map(|row| render_diff_row(row, true, ctx))
             .collect_view();
         view! { <thead>{rows}</thead> }
     });
@@ -347,9 +418,7 @@ fn render_diff_section(
         let rows = section
             .body_rows
             .into_iter()
-            .map(|row| {
-                render_diff_row(row, &alignments, col_count, false, mode, options, decorator)
-            })
+            .map(|row| render_diff_row(row, false, ctx))
             .collect_view();
         view! { <tbody>{rows}</tbody> }
     });
@@ -365,27 +434,34 @@ fn render_diff_section(
     .into_any()
 }
 
-/// Renders a diff-aware GFM table in either unified row-diff mode or stacked Before / After mode.
+/// Renders a diff-aware GFM table in unified row-diff mode or Before / After split mode.
 ///
 /// Contextual headers (`is_contextual: true`) and Split `Before` rows omit `data-md-line`
 /// attributes so scroll-anchor restoration tracks target-side positions cleanly. Contextual
 /// headers also skip `decorator` so multiple hunks within one table never register duplicate leaf
 /// IDs, and Split `After` rows pass `old_range: None` so unchanged rows never duplicate base-side
 /// leaf coordinates across both panes.
+///
+/// When `context_old_decorator` is provided, `Split` `Before` `Context` rows use it instead of
+/// `decorator` (allowing hosts to render existing `Old` threads on unchanged Left rows without
+/// showing a duplicate `+` button).
 #[component]
 pub fn TableDiffBlock(
     mode: TableDiffMode,
     #[prop(optional)] options: RenderOptions,
     #[prop(default = None)] decorator: Option<LeafDecorator>,
+    #[prop(default = None)] context_old_decorator: Option<LeafDecorator>,
+    #[prop(default = TableSplitLayout::Stacked)] split_layout: TableSplitLayout,
     #[prop(default = None)] line_range: Option<SourceLineRange>,
 ) -> impl IntoView {
     let wrap_attrs = SourceLineAttrs::from_range(line_range);
     let dec_ref = decorator.as_ref();
+    let ctx_old_dec_ref = context_old_decorator.as_ref();
 
     match mode {
         TableDiffMode::Unified { section, notice } => {
             let table_view =
-                render_diff_section(section, RowRenderMode::Unified, &options, dec_ref);
+                render_diff_section(section, RowRenderMode::Unified, &options, dec_ref, None);
             view! {
                 <div
                     class="md-diff-table-wrap"
@@ -403,12 +479,35 @@ pub fn TableDiffBlock(
             after,
             notice,
         } => {
-            let before_label = format_pane_label("Before", before.col_count());
-            let after_label = format_pane_label("After", after.col_count());
-            let before_view =
-                render_diff_section(before, RowRenderMode::SplitBefore, &options, dec_ref);
+            let labels =
+                format_split_pane_labels(before.col_count(), after.col_count(), split_layout);
+            let before_view = render_diff_section(
+                before,
+                RowRenderMode::SplitBefore,
+                &options,
+                dec_ref,
+                ctx_old_dec_ref,
+            );
             let after_view =
-                render_diff_section(after, RowRenderMode::SplitAfter, &options, dec_ref);
+                render_diff_section(after, RowRenderMode::SplitAfter, &options, dec_ref, None);
+            let panes = view! {
+                <>
+                    <div class="md-diff-table__pane md-diff-table__pane--before">
+                        <div class="md-diff-table__pane-label">{labels.before}</div>
+                        {before_view}
+                    </div>
+                    <div class="md-diff-table__pane md-diff-table__pane--after">
+                        <div class="md-diff-table__pane-label">{labels.after}</div>
+                        {after_view}
+                    </div>
+                </>
+            };
+            let body = match split_layout {
+                TableSplitLayout::Stacked => panes.into_any(),
+                TableSplitLayout::SideBySide => {
+                    view! { <div class="md-diff-table__grid">{panes}</div> }.into_any()
+                }
+            };
             view! {
                 <div
                     class="md-diff-table-wrap md-diff-table-wrap--split"
@@ -416,14 +515,7 @@ pub fn TableDiffBlock(
                     data-md-line-end=wrap_attrs.end
                 >
                     {notice.map(|msg| view! { <div class="md-diff-table__notice">{msg}</div> })}
-                    <div class="md-diff-table__pane md-diff-table__pane--before">
-                        <div class="md-diff-table__pane-label">{before_label}</div>
-                        {before_view}
-                    </div>
-                    <div class="md-diff-table__pane md-diff-table__pane--after">
-                        <div class="md-diff-table__pane-label">{after_label}</div>
-                        {after_view}
-                    </div>
+                    {body}
                 </div>
             }
             .into_any()
@@ -716,5 +808,89 @@ mod tests {
         );
         assert_eq!(format_pane_label("Before", 1), "Before (1 column)");
         assert_eq!(format_pane_label("After", 4), "After (4 columns)");
+        assert_eq!(
+            format_split_pane_labels(3, 3, TableSplitLayout::SideBySide),
+            SplitPaneLabels {
+                before: String::from("Before"),
+                after: String::from("After"),
+            }
+        );
+        assert_eq!(
+            format_split_pane_labels(2, 3, TableSplitLayout::SideBySide),
+            SplitPaneLabels {
+                before: String::from("Before (2 columns)"),
+                after: String::from("After (3 columns)"),
+            }
+        );
+        assert_eq!(
+            format_split_pane_labels(2, 2, TableSplitLayout::Stacked),
+            SplitPaneLabels {
+                before: String::from("Before (2 columns)"),
+                after: String::from("After (2 columns)"),
+            }
+        );
+    }
+
+    /// Verifies `context_old_decorator` applies exclusively to `SplitBefore` `Context` rows and
+    /// falls back to `decorator` when absent.
+    #[test]
+    fn selects_context_old_decorator_only_for_split_before_context_rows() {
+        use alloc::sync::Arc;
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        let primary_hits = Arc::new(AtomicUsize::new(0));
+        let ctx_hits = Arc::new(AtomicUsize::new(0));
+
+        let p_counter = primary_hits.clone();
+        let primary: LeafDecorator = Arc::new(move |_| {
+            p_counter.fetch_add(1, Ordering::Relaxed);
+            None
+        });
+        let c_counter = ctx_hits.clone();
+        let ctx_old: LeafDecorator = Arc::new(move |_| {
+            c_counter.fetch_add(1, Ordering::Relaxed);
+            None
+        });
+
+        let dummy_target = LeafTarget {
+            kind: MarkdownLeafKind::TableBodyRow,
+            side: AnnotationSide::Old,
+            range: Some(SourceLineRange::new(1, 1)),
+            old_range: None,
+        };
+
+        // SplitBefore + Context routes to context_old_decorator when provided.
+        let picked = select_row_decorator(
+            TableDiffRowKind::Context,
+            RowRenderMode::SplitBefore,
+            Some(&primary),
+            Some(&ctx_old),
+        );
+        let _ = picked.unwrap()(dummy_target);
+        assert_eq!(ctx_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(primary_hits.load(Ordering::Relaxed), 0);
+
+        // SplitBefore + Context falls back to primary when context_old_decorator is None.
+        let fallback = select_row_decorator(
+            TableDiffRowKind::Context,
+            RowRenderMode::SplitBefore,
+            Some(&primary),
+            None,
+        );
+        let _ = fallback.unwrap()(dummy_target);
+        assert_eq!(primary_hits.load(Ordering::Relaxed), 1);
+
+        // SplitBefore + Delete, SplitAfter + Context, and Unified + Context always use primary.
+        for (kind, mode) in [
+            (TableDiffRowKind::Delete, RowRenderMode::SplitBefore),
+            (TableDiffRowKind::Context, RowRenderMode::SplitAfter),
+            (TableDiffRowKind::Add, RowRenderMode::SplitAfter),
+            (TableDiffRowKind::Context, RowRenderMode::Unified),
+        ] {
+            let dec = select_row_decorator(kind, mode, Some(&primary), Some(&ctx_old));
+            let _ = dec.unwrap()(dummy_target);
+        }
+        assert_eq!(primary_hits.load(Ordering::Relaxed), 5);
+        assert_eq!(ctx_hits.load(Ordering::Relaxed), 1);
     }
 }

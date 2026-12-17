@@ -450,11 +450,24 @@
   background-color: var(--color-bg-secondary);
 }
 
-/* Diff-aware GFM table blocks (Unified and stacked Split Before/After modes) */
+/* Diff-aware GFM table blocks (Unified and Split Before/After modes) */
 .md-diff-table-wrap {
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+.md-diff-table__grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 10px;
+  align-items: start;
+}
+
+@media (max-width: 760px) {
+  .md-diff-table__grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 .md-diff-table__notice {

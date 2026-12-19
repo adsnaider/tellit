@@ -1656,6 +1656,42 @@ async fn sleep_ms(window: &web_sys::Window, ms: i32) {
     let _ = JsFuture::from(promise).await;
 }
 
+fn repo_name_from_root(repo_root: Option<&str>) -> Option<&str> {
+    let trimmed = repo_root?.trim().trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() == 2
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+    {
+        return None;
+    }
+    let name = trimmed.rsplit(['/', '\\']).next().unwrap_or("");
+    (!name.is_empty()).then_some(name)
+}
+
+fn brand_label_from_repo_status(status: &RepoStatusState) -> String {
+    match status {
+        RepoStatusState::Loaded(resp) => repo_name_from_root(resp.repo_root.as_deref())
+            .unwrap_or("tellit")
+            .to_owned(),
+        RepoStatusState::Loading | RepoStatusState::Error(_) => String::from("tellit"),
+    }
+}
+
+fn brand_title_from_repo_status(status: &RepoStatusState) -> Option<String> {
+    match status {
+        RepoStatusState::Loaded(resp) => resp
+            .repo_root
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from),
+        RepoStatusState::Loading | RepoStatusState::Error(_) => None,
+    }
+}
+
 fn set_diff_mode(ctx: AppCtx, mode: DiffViewMode) {
     if ctx.diff_mode.get_untracked() == mode {
         return;
@@ -2781,7 +2817,12 @@ pub fn App() -> impl IntoView {
                                 fill="currentColor"
                             />
                         </svg>
-                        <span class="brand-name">"tellit"</span>
+                        <span
+                            class="brand-name"
+                            title=move || ctx.repo_status.with(brand_title_from_repo_status)
+                        >
+                            {move || ctx.repo_status.with(brand_label_from_repo_status)}
+                        </span>
                     </div>
                 </div>
 
@@ -4131,5 +4172,55 @@ mod tests {
             resolve_thread_card_path(&scoped[3], &files),
             "docs/new_name.md"
         );
+    }
+
+    /// Verifies repo-name extraction handles POSIX/Windows paths, trailing separators, root-only
+    /// paths, and fallback to `"tellit"` while loading or when no repo root is available.
+    #[test]
+    fn extracts_repo_name_and_brand_label_from_repo_root() {
+        assert_eq!(
+            repo_name_from_root(Some("/home/adam/repos/tellit")),
+            Some("tellit")
+        );
+        assert_eq!(
+            repo_name_from_root(Some("/home/adam/repos/my-project///")),
+            Some("my-project")
+        );
+        assert_eq!(
+            repo_name_from_root(Some(r"C:\Users\adam\repos\tellit\")),
+            Some("tellit")
+        );
+        assert_eq!(
+            repo_name_from_root(Some("C:/Users/adam/cool_repo/")),
+            Some("cool_repo")
+        );
+        assert_eq!(repo_name_from_root(Some("standalone")), Some("standalone"));
+        assert_eq!(repo_name_from_root(Some("/")), None);
+        assert_eq!(repo_name_from_root(Some("///")), None);
+        assert_eq!(repo_name_from_root(Some(r"\")), None);
+        assert_eq!(repo_name_from_root(Some(r"C:\")), None);
+        assert_eq!(repo_name_from_root(Some("")), None);
+        assert_eq!(repo_name_from_root(Some("   ")), None);
+        assert_eq!(repo_name_from_root(None), None);
+
+        assert_eq!(
+            brand_label_from_repo_status(&RepoStatusState::Loading),
+            "tellit"
+        );
+        assert_eq!(
+            brand_label_from_repo_status(&RepoStatusState::Error(String::from("offline"))),
+            "tellit"
+        );
+        let loaded_repo =
+            RepoStatusState::Loaded(JjStatusResponse::jj("/home/adam/repos/acme-service/"));
+        assert_eq!(brand_label_from_repo_status(&loaded_repo), "acme-service");
+        assert_eq!(
+            brand_title_from_repo_status(&loaded_repo).as_deref(),
+            Some("/home/adam/repos/acme-service/")
+        );
+
+        let not_jj = RepoStatusState::Loaded(JjStatusResponse::not_jj());
+        assert_eq!(brand_label_from_repo_status(&not_jj), "tellit");
+        assert_eq!(brand_title_from_repo_status(&not_jj), None);
     }
 }

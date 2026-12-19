@@ -312,6 +312,7 @@ button {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
 }
 
 .topbar-center {
@@ -334,6 +335,7 @@ button {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
 }
 
 .brand-mark {
@@ -347,6 +349,11 @@ button {
   font-size: 15px;
   font-weight: 600;
   letter-spacing: -0.01em;
+  max-width: min(220px, 32vw);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .icon-btn {

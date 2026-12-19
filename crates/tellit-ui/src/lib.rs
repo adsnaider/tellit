@@ -218,6 +218,219 @@ enum DiffPaneState {
     Ready,
 }
 
+/// Duration (ms) after a self-initiated reload or comment mutation finishes during which matching
+/// debounced watcher events (`src/server/watch.rs` uses 250ms debounce) are suppressed.
+const WATCH_SELF_ACTION_SUPPRESS_MS: f64 = 1200.0;
+
+/// Pending background updates observed over `/api/watch` while keeping the UI completely static.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct PendingWatchUpdate {
+    repo_changed: bool,
+    comments_changed: bool,
+}
+
+impl PendingWatchUpdate {
+    const fn has_updates(self) -> bool {
+        self.repo_changed || self.comments_changed
+    }
+
+    fn record(&mut self, event: WatchEvent) {
+        match event {
+            WatchEvent::Reload { .. } => self.repo_changed = true,
+            WatchEvent::CommentsChanged => self.comments_changed = true,
+            WatchEvent::Connected => {}
+        }
+    }
+}
+
+/// Tracks in-flight self-initiated reloads/comment writes and post-completion cooldown windows so
+/// our own UI actions do not falsely light up the Refresh button.
+#[derive(Debug, Clone, Copy, Default)]
+struct WatchSuppressionState {
+    in_flight_repo_reloads: usize,
+    suppress_repo_until_ms: f64,
+    in_flight_comment_mutations: usize,
+    suppress_comments_until_ms: f64,
+}
+
+impl WatchSuppressionState {
+    fn begin_repo_reload(&mut self) {
+        self.in_flight_repo_reloads = self.in_flight_repo_reloads.saturating_add(1);
+    }
+
+    fn end_repo_reload(&mut self, now_ms: f64) {
+        self.in_flight_repo_reloads = self.in_flight_repo_reloads.saturating_sub(1);
+        let until = now_ms + WATCH_SELF_ACTION_SUPPRESS_MS;
+        self.suppress_repo_until_ms = self.suppress_repo_until_ms.max(until);
+        self.suppress_comments_until_ms = self.suppress_comments_until_ms.max(until);
+    }
+
+    fn begin_comment_mutation(&mut self) {
+        self.in_flight_comment_mutations = self.in_flight_comment_mutations.saturating_add(1);
+    }
+
+    fn end_comment_mutation(&mut self, now_ms: f64) {
+        self.in_flight_comment_mutations = self.in_flight_comment_mutations.saturating_sub(1);
+        let until = now_ms + WATCH_SELF_ACTION_SUPPRESS_MS;
+        self.suppress_comments_until_ms = self.suppress_comments_until_ms.max(until);
+    }
+
+    fn should_suppress(&self, event: WatchEvent, now_ms: f64) -> bool {
+        match event {
+            WatchEvent::Connected => true,
+            WatchEvent::Reload { .. } => {
+                self.in_flight_repo_reloads > 0 || now_ms < self.suppress_repo_until_ms
+            }
+            WatchEvent::CommentsChanged => {
+                self.in_flight_comment_mutations > 0
+                    || self.in_flight_repo_reloads > 0
+                    || now_ms < self.suppress_comments_until_ms
+            }
+        }
+    }
+}
+
+/// Visibility and presentation state of the topbar Refresh button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefreshButtonState {
+    /// Watcher is connected and no background updates are pending.
+    Hidden,
+    /// Background updates are waiting for the user to click Refresh.
+    Pending,
+    /// Explicit manual refresh is in flight.
+    Refreshing,
+    /// Live watcher SSE stream is disconnected; keep a subtle manual fallback button visible.
+    DisconnectedFallback,
+}
+
+const fn compute_refresh_button_state(
+    watch_connected: bool,
+    pending: PendingWatchUpdate,
+    reloading: bool,
+) -> RefreshButtonState {
+    if reloading {
+        RefreshButtonState::Refreshing
+    } else if pending.has_updates() {
+        RefreshButtonState::Pending
+    } else if !watch_connected {
+        RefreshButtonState::DisconnectedFallback
+    } else {
+        RefreshButtonState::Hidden
+    }
+}
+
+const fn refresh_button_title(pending: PendingWatchUpdate, watch_connected: bool) -> &'static str {
+    if pending.repo_changed && pending.comments_changed {
+        "New repository and comment changes available (Shift+R to refresh)"
+    } else if pending.repo_changed {
+        "New repository changes available (Shift+R to refresh)"
+    } else if pending.comments_changed {
+        "New comments available (Shift+R to refresh)"
+    } else if !watch_connected {
+        "Live watch disconnected: click to refresh revisions and diff (Shift+R)"
+    } else {
+        "Refresh revisions and diff (Shift+R)"
+    }
+}
+
+const fn should_refresh_local_metadata(pending: PendingWatchUpdate, reloading: bool) -> bool {
+    !pending.repo_changed && !reloading
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReloadTrigger {
+    ManualFull,
+    LocalMetadata,
+}
+
+fn current_time_ms() -> f64 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        js_sys::Date::now()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        0.0
+    }
+}
+
+struct ManualReloadGuard {
+    ctx: AppCtx,
+}
+
+impl ManualReloadGuard {
+    fn enter(ctx: AppCtx) -> Self {
+        let mut active = 0usize;
+        let _ = ctx.manual_reloads_in_flight.try_update_value(|count| {
+            *count = count.saturating_add(1);
+            active = *count;
+        });
+        if active > 0 {
+            let _ = ctx.reloading.try_set(true);
+        }
+        Self { ctx }
+    }
+}
+
+impl Drop for ManualReloadGuard {
+    fn drop(&mut self) {
+        let mut remaining = 0usize;
+        let _ = self.ctx.manual_reloads_in_flight.try_update_value(|count| {
+            *count = count.saturating_sub(1);
+            remaining = *count;
+        });
+        if remaining == 0 {
+            let _ = self.ctx.reloading.try_set(false);
+        }
+    }
+}
+
+struct RepoReloadSuppressionGuard {
+    ctx: AppCtx,
+}
+
+impl RepoReloadSuppressionGuard {
+    fn enter(ctx: AppCtx) -> Self {
+        let _ = ctx
+            .watch_suppression
+            .try_update_value(WatchSuppressionState::begin_repo_reload);
+        Self { ctx }
+    }
+}
+
+impl Drop for RepoReloadSuppressionGuard {
+    fn drop(&mut self) {
+        let now_ms = current_time_ms();
+        let _ = self
+            .ctx
+            .watch_suppression
+            .try_update_value(|s| s.end_repo_reload(now_ms));
+    }
+}
+
+struct CommentMutationSuppressionGuard {
+    ctx: AppCtx,
+}
+
+impl CommentMutationSuppressionGuard {
+    fn enter(ctx: AppCtx) -> Self {
+        let _ = ctx
+            .watch_suppression
+            .try_update_value(WatchSuppressionState::begin_comment_mutation);
+        Self { ctx }
+    }
+}
+
+impl Drop for CommentMutationSuppressionGuard {
+    fn drop(&mut self) {
+        let now_ms = current_time_ms();
+        let _ = self
+            .ctx
+            .watch_suppression
+            .try_update_value(|s| s.end_comment_mutation(now_ms));
+    }
+}
+
 struct PendingThreadScroll {
     generation: u64,
     card_file_path: String,
@@ -229,6 +442,9 @@ struct AppCtx {
     repo_status: RwSignal<RepoStatusState>,
     connection: RwSignal<ConnectionState>,
     watch_connected: RwSignal<bool>,
+    pending_watch_update: RwSignal<PendingWatchUpdate>,
+    watch_suppression: StoredValue<WatchSuppressionState, LocalStorage>,
+    manual_reloads_in_flight: StoredValue<usize, LocalStorage>,
     reloading: RwSignal<bool>,
     route: RwSignal<AppRoute>,
     changes: RwSignal<Vec<JjChange>>,
@@ -296,6 +512,9 @@ impl AppCtx {
             repo_status: RwSignal::new(RepoStatusState::Loading),
             connection: RwSignal::new(ConnectionState::Connecting),
             watch_connected: RwSignal::new(false),
+            pending_watch_update: RwSignal::new(PendingWatchUpdate::default()),
+            watch_suppression: StoredValue::new_local(WatchSuppressionState::default()),
+            manual_reloads_in_flight: StoredValue::new_local(0),
             reloading: RwSignal::new(false),
             route: RwSignal::new(initial_route),
             changes: RwSignal::new(Vec::new()),
@@ -968,6 +1187,7 @@ fn load_diff_and_comments(ctx: AppCtx, target: String, base: Option<String>, ign
     let target_for_diff = target.clone();
     let base_for_diff = base.clone();
     spawn_local(async move {
+        let _watch_guard = RepoReloadSuppressionGuard::enter(ctx);
         match api::fetch_jj_diff(&target_for_diff, base_for_diff.as_deref(), ignore_rebase).await {
             Ok(diff) => {
                 if ctx.diff_req_id.get_value() != diff_id {
@@ -1303,6 +1523,7 @@ fn load_initial_jj_data(ctx: AppCtx) {
     let changes_id = next_req_id(ctx.changes_req_id);
     ctx.loading_changes.set(true);
     spawn_local(async move {
+        let _watch_guard = RepoReloadSuppressionGuard::enter(ctx);
         let url_change_id = ctx
             .route
             .with_untracked(|r| r.change_id().map(String::from));
@@ -1343,7 +1564,68 @@ fn load_initial_jj_data(ctx: AppCtx) {
     });
 }
 
-fn reload_changes_and_commits(ctx: AppCtx, reload_diff: bool) {
+fn trigger_manual_refresh(ctx: AppCtx) {
+    ctx.pending_watch_update.set(PendingWatchUpdate::default());
+    reload_changes_and_commits(ctx, ReloadTrigger::ManualFull);
+}
+
+fn refresh_local_metadata_if_safe(ctx: AppCtx) {
+    if should_refresh_local_metadata(
+        ctx.pending_watch_update.get_untracked(),
+        ctx.reloading.get_untracked(),
+    ) {
+        reload_changes_and_commits(ctx, ReloadTrigger::LocalMetadata);
+    }
+}
+
+fn apply_local_approval_update(ctx: AppCtx, commit_id: &str, approved: bool) {
+    ctx.commits.update(|commits| {
+        for commit in commits.iter_mut() {
+            if commit_ids_match(&commit.commit_id, commit_id) {
+                commit.approved = approved;
+                if approved {
+                    commit.clean_rebase_approved = false;
+                    commit.clean_rebase_source_commit_id = None;
+                    commit.clean_rebase_source_commit_number = None;
+                }
+            }
+        }
+    });
+    ctx.changes.update(|changes| {
+        for change in changes.iter_mut() {
+            if commit_ids_match(&change.commit_id, commit_id) {
+                change.approved = approved;
+                if approved {
+                    change.clean_rebase_approved = false;
+                }
+            }
+        }
+    });
+    ctx.graph_rows.update(|rows| {
+        for row in rows.iter_mut() {
+            if let JjGraphRow::Commit { change, .. } = row
+                && commit_ids_match(&change.commit_id, commit_id)
+            {
+                change.approved = approved;
+                if approved {
+                    change.clean_rebase_approved = false;
+                }
+            }
+        }
+    });
+}
+
+fn reload_changes_and_commits(ctx: AppCtx, trigger: ReloadTrigger) {
+    let reload_diff = trigger == ReloadTrigger::ManualFull;
+    if !reload_diff
+        && !should_refresh_local_metadata(
+            ctx.pending_watch_update.get_untracked(),
+            ctx.reloading.get_untracked(),
+        )
+    {
+        return;
+    }
+
     let changes_id = next_req_id(ctx.changes_req_id);
     let initial_selected = ctx.selected_change_id.get_untracked();
     let old_head_commit = ctx
@@ -1353,14 +1635,13 @@ fn reload_changes_and_commits(ctx: AppCtx, reload_diff: bool) {
         .find(|c| c.change_id == initial_selected)
         .map(|c| c.commit_id);
 
-    ctx.reloading.set(true);
+    let manual_guard = reload_diff.then(|| ManualReloadGuard::enter(ctx));
     spawn_local(async move {
+        let _manual_guard = manual_guard;
+        let _watch_guard = reload_diff.then(|| RepoReloadSuppressionGuard::enter(ctx));
         let Ok(mut resp) = api::fetch_jj_changes(None).await else {
-            if ctx.changes_req_id.get_value() == changes_id {
-                ctx.reloading.set(false);
-                if ctx.loading_changes.get_untracked() {
-                    ctx.loading_changes.set(false);
-                }
+            if ctx.changes_req_id.get_value() == changes_id && ctx.loading_changes.get_untracked() {
+                ctx.loading_changes.set(false);
             }
             return;
         };
@@ -1368,8 +1649,16 @@ fn reload_changes_and_commits(ctx: AppCtx, reload_diff: bool) {
         if ctx.changes_req_id.get_value() != changes_id {
             return;
         }
+        if !reload_diff
+            && !should_refresh_local_metadata(
+                ctx.pending_watch_update.get_untracked(),
+                ctx.reloading.get_untracked(),
+            )
+        {
+            return;
+        }
 
-        // If a watch reload preempted `load_initial_jj_data` before any change was selected,
+        // If a refresh preempted `load_initial_jj_data` before any change was selected,
         // finish initial selection here so the UI never stalls on "Loading Jujutsu revisions...".
         let current_selected = ctx.selected_change_id.get_untracked();
         if current_selected.is_empty() {
@@ -1386,10 +1675,17 @@ fn reload_changes_and_commits(ctx: AppCtx, reload_diff: bool) {
             if ctx.changes_req_id.get_value() != changes_id {
                 return;
             }
+            if !reload_diff
+                && !should_refresh_local_metadata(
+                    ctx.pending_watch_update.get_untracked(),
+                    ctx.reloading.get_untracked(),
+                )
+            {
+                return;
+            }
             ctx.changes.set(resp.changes);
             ctx.graph_rows.set(resp.graph_rows);
             ctx.loading_changes.set(false);
-            ctx.reloading.set(false);
             if let Some(pick) = picked
                 && ctx.selected_change_id.get_untracked().is_empty()
             {
@@ -1399,12 +1695,20 @@ fn reload_changes_and_commits(ctx: AppCtx, reload_diff: bool) {
         }
 
         // Preserve an explicitly inspected change outside the default `jj log` graph so
-        // comment refreshes and watch reloads do not drop the revision summary banner.
+        // comment refreshes and manual reloads do not drop the revision summary banner.
         if !initial_selected.is_empty()
             && !resp.changes.iter().any(|c| c.change_id == initial_selected)
             && let Ok(extra) = api::fetch_jj_changes(Some(&initial_selected)).await
         {
             if ctx.changes_req_id.get_value() != changes_id {
+                return;
+            }
+            if !reload_diff
+                && !should_refresh_local_metadata(
+                    ctx.pending_watch_update.get_untracked(),
+                    ctx.reloading.get_untracked(),
+                )
+            {
                 return;
             }
             if let Some(found) = extra.changes.into_iter().next() {
@@ -1424,7 +1728,6 @@ fn reload_changes_and_commits(ctx: AppCtx, reload_diff: bool) {
         if ctx.loading_changes.get_untracked() {
             ctx.loading_changes.set(false);
         }
-        ctx.reloading.set(false);
 
         // If the user switched to a different change while `fetch_jj_changes` was in flight,
         // `select_change` already kicked off the newer commit and diff fetches.
@@ -1437,6 +1740,11 @@ fn reload_changes_and_commits(ctx: AppCtx, reload_diff: bool) {
             if let Ok(commits_resp) = api::fetch_jj_commits(&current_selected).await
                 && ctx.commits_req_id.get_value() == req_id
                 && ctx.selected_change_id.get_untracked() == current_selected
+                && (reload_diff
+                    || should_refresh_local_metadata(
+                        ctx.pending_watch_update.get_untracked(),
+                        ctx.reloading.get_untracked(),
+                    ))
             {
                 ctx.commits.set(commits_resp.commits);
             }
@@ -1505,6 +1813,7 @@ fn lookup_and_select_query(ctx: AppCtx, query: String) {
 fn load_jj_status(ctx: AppCtx) {
     ctx.repo_status.set(RepoStatusState::Loading);
     spawn_local(async move {
+        let _watch_guard = RepoReloadSuppressionGuard::enter(ctx);
         match api::fetch_jj_status().await {
             Ok(status) => {
                 let is_jj = status.is_jj;
@@ -1559,8 +1868,16 @@ fn connect_watch(
     match api::subscribe_watch(
         move |event| match event {
             WatchEvent::Connected => ctx.watch_connected.set(true),
-            WatchEvent::Reload { .. } => reload_changes_and_commits(ctx, true),
-            WatchEvent::CommentsChanged => reload_changes_and_commits(ctx, false),
+            WatchEvent::Reload { .. } | WatchEvent::CommentsChanged => {
+                let now_ms = current_time_ms();
+                let suppressed = ctx
+                    .watch_suppression
+                    .try_with_value(|state| state.should_suppress(event, now_ms))
+                    .unwrap_or(false);
+                if !suppressed {
+                    ctx.pending_watch_update.update(|p| p.record(event));
+                }
+            }
         },
         move || ctx.watch_connected.set(false),
     ) {
@@ -2444,8 +2761,12 @@ pub fn App() -> impl IntoView {
 
     let on_toggle_approve = Callback::new(move |(commit_id, disapprove): (String, bool)| {
         spawn_local(async move {
+            let _comment_guard = CommentMutationSuppressionGuard::enter(ctx);
             match api::post_jj_approve(&commit_id, disapprove).await {
-                Ok(_) => reload_changes_and_commits(ctx, false),
+                Ok(resp) => {
+                    apply_local_approval_update(ctx, &commit_id, resp.approved);
+                    refresh_local_metadata_if_safe(ctx);
+                }
                 Err(err) => ctx.error_banner.set(Some(err.to_string())),
             }
         });
@@ -2609,6 +2930,7 @@ pub fn App() -> impl IntoView {
             select_comment_commit_id(evt.side, &diff.base_commit, &diff.commit).to_owned();
 
         spawn_local(async move {
+            let _comment_guard = CommentMutationSuppressionGuard::enter(ctx);
             let req = CreateCommentRequest {
                 commit_id,
                 file_path: evt.file_path,
@@ -2619,7 +2941,7 @@ pub fn App() -> impl IntoView {
                 Ok(_) => {
                     evt.on_done.run(Ok(()));
                     refresh_comments_only(ctx);
-                    reload_changes_and_commits(ctx, false);
+                    refresh_local_metadata_if_safe(ctx);
                 }
                 Err(err) => evt.on_done.run(Err(err.to_string())),
             }
@@ -2628,11 +2950,12 @@ pub fn App() -> impl IntoView {
 
     let on_reply = Callback::new(move |evt: CommentReplyEvent| {
         spawn_local(async move {
+            let _comment_guard = CommentMutationSuppressionGuard::enter(ctx);
             match api::post_jj_comment_reply(&evt.thread_id, &evt.body).await {
                 Ok(_) => {
                     evt.on_done.run(Ok(()));
                     refresh_comments_only(ctx);
-                    reload_changes_and_commits(ctx, false);
+                    refresh_local_metadata_if_safe(ctx);
                 }
                 Err(err) => evt.on_done.run(Err(err.to_string())),
             }
@@ -2641,10 +2964,11 @@ pub fn App() -> impl IntoView {
 
     let on_toggle_resolve = Callback::new(move |(thread_id, current_resolved): (String, bool)| {
         spawn_local(async move {
+            let _comment_guard = CommentMutationSuppressionGuard::enter(ctx);
             match api::post_jj_comment_resolve(&thread_id, current_resolved).await {
                 Ok(_) => {
                     refresh_comments_only(ctx);
-                    reload_changes_and_commits(ctx, false);
+                    refresh_local_metadata_if_safe(ctx);
                 }
                 Err(err) => ctx.error_banner.set(Some(err.to_string())),
             }
@@ -2932,20 +3256,42 @@ pub fn App() -> impl IntoView {
                             }
                         })
                     }}
-                    {move || is_jj_workspace.get().then(|| view! {
-                        <button
-                            type="button"
-                            class="btn btn--ghost"
-                            title=move || if ctx.watch_connected.get() {
-                                "Watch live: click to refresh revisions and diff"
-                            } else {
-                                "Refresh revisions and diff"
-                            }
-                            on:click=move |_| reload_changes_and_commits(ctx, true)
-                        >
-                            {move || if ctx.reloading.get() { "Refreshing..." } else { "↻ Refresh" }}
-                        </button>
-                    })}
+                    {move || {
+                        if !is_jj_workspace.get() {
+                            return None;
+                        }
+                        let connected = ctx.watch_connected.get();
+                        let pending = ctx.pending_watch_update.get();
+                        let reloading = ctx.reloading.get();
+                        let btn_state = compute_refresh_button_state(connected, pending, reloading);
+                        if btn_state == RefreshButtonState::Hidden {
+                            return None;
+                        }
+                        let cls = match btn_state {
+                            RefreshButtonState::Pending => "btn btn--refresh-pending",
+                            RefreshButtonState::Refreshing
+                            | RefreshButtonState::DisconnectedFallback
+                            | RefreshButtonState::Hidden => "btn btn--ghost",
+                        };
+                        let label = match btn_state {
+                            RefreshButtonState::Refreshing => "Refreshing...",
+                            RefreshButtonState::Pending
+                            | RefreshButtonState::DisconnectedFallback
+                            | RefreshButtonState::Hidden => "↻ Refresh",
+                        };
+                        let title = refresh_button_title(pending, connected);
+                        Some(view! {
+                            <button
+                                type="button"
+                                class=cls
+                                title=title
+                                disabled=reloading
+                                on:click=move |_| trigger_manual_refresh(ctx)
+                            >
+                                {label}
+                            </button>
+                        })
+                    }}
                     <button
                         type="button"
                         class="icon-btn icon-btn--lg"
@@ -3848,7 +4194,7 @@ fn handle_global_keydown(ctx: AppCtx, ev: &KeyboardEvent) {
         }
         "R" => {
             ev.prevent_default();
-            reload_changes_and_commits(ctx, true);
+            trigger_manual_refresh(ctx);
         }
         _ => {}
     }
@@ -4222,5 +4568,117 @@ mod tests {
         let not_jj = RepoStatusState::Loaded(JjStatusResponse::not_jj());
         assert_eq!(brand_label_from_repo_status(&not_jj), "tellit");
         assert_eq!(brand_title_from_repo_status(&not_jj), None);
+    }
+
+    /// Verifies pending watch updates accumulate repo/comment changes, suppress self-triggered
+    /// events during in-flight actions and cooldown windows, and drive Refresh button visibility.
+    #[test]
+    fn watch_pending_state_and_self_action_suppression_work() {
+        use tellit_types::WatchSource;
+
+        let reload_evt = WatchEvent::Reload {
+            source: WatchSource::JjOp,
+        };
+        let tree_evt = WatchEvent::Reload {
+            source: WatchSource::WorkingTree,
+        };
+
+        // Connected with no pending changes -> Refresh button stays hidden.
+        let mut pending = PendingWatchUpdate::default();
+        assert_eq!(
+            compute_refresh_button_state(true, pending, false),
+            RefreshButtonState::Hidden
+        );
+        // Disconnected with no pending changes -> subtle fallback Refresh button stays visible.
+        assert_eq!(
+            compute_refresh_button_state(false, pending, false),
+            RefreshButtonState::DisconnectedFallback
+        );
+        // Actively refreshing -> Refreshing state takes precedence.
+        assert_eq!(
+            compute_refresh_button_state(true, pending, true),
+            RefreshButtonState::Refreshing
+        );
+
+        // Recording Reload and CommentsChanged marks pending updates and updates tooltips.
+        pending.record(WatchEvent::Connected);
+        assert!(!pending.has_updates());
+        pending.record(reload_evt);
+        assert!(pending.repo_changed && !pending.comments_changed);
+        assert_eq!(
+            compute_refresh_button_state(true, pending, false),
+            RefreshButtonState::Pending
+        );
+        assert!(refresh_button_title(pending, true).contains("repository changes"));
+
+        pending.record(WatchEvent::CommentsChanged);
+        assert!(pending.repo_changed && pending.comments_changed);
+        assert!(refresh_button_title(pending, true).contains("repository and comment"));
+
+        let comments_only = PendingWatchUpdate {
+            repo_changed: false,
+            comments_changed: true,
+        };
+        assert!(refresh_button_title(comments_only, true).contains("New comments"));
+
+        // Self-action suppression: local comment mutation suppresses CommentsChanged (both in-flight
+        // and during cooldown) without suppressing real repo changes.
+        let mut sup = WatchSuppressionState::default();
+        assert!(!sup.should_suppress(reload_evt, 1_000.0));
+        assert!(!sup.should_suppress(WatchEvent::CommentsChanged, 1_000.0));
+
+        sup.begin_comment_mutation();
+        assert!(sup.should_suppress(WatchEvent::CommentsChanged, 1_000.0));
+        assert!(!sup.should_suppress(reload_evt, 1_000.0));
+        sup.end_comment_mutation(1_100.0);
+        assert!(sup.should_suppress(WatchEvent::CommentsChanged, 1_350.0));
+        assert!(!sup.should_suppress(tree_evt, 1_350.0));
+        assert!(!sup.should_suppress(
+            WatchEvent::CommentsChanged,
+            1_100.0 + WATCH_SELF_ACTION_SUPPRESS_MS
+        ));
+
+        // Manual repo reload suppresses both Reload and CommentsChanged while in flight and during
+        // the post-completion cooldown, then allows subsequent external changes through.
+        sup.begin_repo_reload();
+        assert!(sup.should_suppress(reload_evt, 5_000.0));
+        assert!(sup.should_suppress(WatchEvent::CommentsChanged, 5_000.0));
+        sup.end_repo_reload(5_200.0);
+        assert!(sup.should_suppress(reload_evt, 5_500.0));
+        assert!(sup.should_suppress(WatchEvent::CommentsChanged, 5_500.0));
+        assert!(!sup.should_suppress(reload_evt, 5_200.0 + WATCH_SELF_ACTION_SUPPRESS_MS));
+        assert!(!sup.should_suppress(
+            WatchEvent::CommentsChanged,
+            5_200.0 + WATCH_SELF_ACTION_SUPPRESS_MS
+        ));
+
+        // Local metadata refresh runs only when neither a background repo update is pending
+        // nor an explicit manual full reload is already in flight.
+        assert!(should_refresh_local_metadata(
+            PendingWatchUpdate::default(),
+            false
+        ));
+        assert!(should_refresh_local_metadata(comments_only, false));
+        assert!(!should_refresh_local_metadata(
+            PendingWatchUpdate::default(),
+            true
+        ));
+        assert!(!should_refresh_local_metadata(comments_only, true));
+        assert!(!should_refresh_local_metadata(
+            PendingWatchUpdate {
+                repo_changed: true,
+                comments_changed: false,
+            },
+            false
+        ));
+        assert!(!should_refresh_local_metadata(pending, false));
+        assert!(!should_refresh_local_metadata(pending, true));
+
+        // Clearing pending state on manual refresh hides the button again once reloading finishes.
+        pending = PendingWatchUpdate::default();
+        assert_eq!(
+            compute_refresh_button_state(true, pending, false),
+            RefreshButtonState::Hidden
+        );
     }
 }

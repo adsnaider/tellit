@@ -1563,6 +1563,17 @@ button {
   color: var(--color-warning-bright);
 }
 
+.btn--refresh-pending {
+  background-color: var(--color-info);
+  border-color: var(--color-info);
+  color: var(--color-on-info);
+  font-weight: 600;
+}
+
+.btn--refresh-pending:hover {
+  filter: brightness(1.08);
+}
+
 .pill-tag--info {
   border-color: var(--tint-info-border);
   color: var(--color-info);

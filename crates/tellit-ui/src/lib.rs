@@ -43,7 +43,9 @@ use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{KeyboardEvent, MouseEvent, ScrollLogicalPosition};
 
-use components::change_overview::ChangeOverview;
+use components::change_overview::{
+    ChangeOverview, compute_element_align_scroll_top, compute_overview_row_collapse_offset,
+};
 use components::comments::{CommentReplyEvent, CommentsDrawer, UnresolvedJumpMenu};
 use components::file_list::{FileList, FileTreeEntry};
 use components::help_modal::HelpModal;
@@ -431,6 +433,32 @@ impl Drop for CommentMutationSuppressionGuard {
     }
 }
 
+#[derive(Default)]
+struct OverviewScrollRestoreState {
+    raf_id: Option<i32>,
+    raf_cb: Option<Closure<dyn FnMut()>>,
+}
+
+/// Target element to keep pinned in `.diff-main` across an overview expand/collapse mutation.
+#[derive(Clone)]
+enum OverviewScrollAnchor {
+    /// Keep `.overview-toolbar` at its pre-toggle offset from `.diff-main`'s top edge.
+    Toolbar { target_offset: f64 },
+    /// Keep `.overview-file-row[data-file-idx]` at `target_offset`.
+    FileRow {
+        file_index: usize,
+        target_offset: f64,
+    },
+    /// Keep a surviving diff row inside an expanded file card pinned, falling back to its
+    /// `.overview-file-row` if the element is disconnected.
+    SurvivingElement {
+        element: web_sys::Element,
+        target_offset: f64,
+        fallback_file_index: usize,
+        fallback_offset: f64,
+    },
+}
+
 struct PendingThreadScroll {
     generation: u64,
     card_file_path: String,
@@ -492,6 +520,7 @@ struct AppCtx {
     pending_thread_scroll: StoredValue<Option<PendingThreadScroll>, LocalStorage>,
     thread_jump_seq: StoredValue<u64, LocalStorage>,
     pending_cursor_scroll_block: StoredValue<Option<ScrollLogicalPosition>, LocalStorage>,
+    overview_scroll_restore: StoredValue<OverviewScrollRestoreState, LocalStorage>,
     prefetched_line_counts: StoredValue<HashSet<String>, LocalStorage>,
     expand_in_flight: StoredValue<usize, LocalStorage>,
     pending_initial_target: StoredValue<Option<String>, LocalStorage>,
@@ -565,6 +594,7 @@ impl AppCtx {
             pending_thread_scroll: StoredValue::new_local(None),
             thread_jump_seq: StoredValue::new_local(0),
             pending_cursor_scroll_block: StoredValue::new_local(None),
+            overview_scroll_restore: StoredValue::new_local(OverviewScrollRestoreState::default()),
             prefetched_line_counts: StoredValue::new_local(HashSet::new()),
             expand_in_flight: StoredValue::new_local(0),
             pending_initial_target: StoredValue::new_local(None),
@@ -741,14 +771,14 @@ fn pump_file_fetch_queue(ctx: AppCtx) {
                                     .diff_mode
                                     .try_get_untracked()
                                     .unwrap_or(DiffViewMode::Unified);
-                                if let Some(row_id) =
-                                    keyboard::cursor_scroll_id(normalized, &files_now, mode)
+                                let pending_block = ctx
+                                    .pending_cursor_scroll_block
+                                    .try_update_value(Option::take)
+                                    .flatten();
+                                if let Some(block) = pending_block
+                                    && let Some(row_id) =
+                                        keyboard::cursor_scroll_id(normalized, &files_now, mode)
                                 {
-                                    let block = ctx
-                                        .pending_cursor_scroll_block
-                                        .try_update_value(Option::take)
-                                        .flatten()
-                                        .unwrap_or(ScrollLogicalPosition::Center);
                                     spawn_local(async move {
                                         let _ = JsFuture::from(js_sys::Promise::resolve(
                                             &JsValue::UNDEFINED,
@@ -972,16 +1002,389 @@ fn current_route_query(ctx: AppCtx) -> RouteQuery {
     )
 }
 
-fn scroll_diff_main_to_top() {
-    if let Some(el) = web_sys::window()
+fn query_diff_main() -> Option<web_sys::Element> {
+    web_sys::window()
         .and_then(|w| w.document())
         .and_then(|doc| doc.query_selector(".diff-main").ok().flatten())
-    {
+}
+
+fn scroll_diff_main_to_top() {
+    if let Some(el) = query_diff_main() {
         el.set_scroll_top(0);
     }
 }
 
+fn cancel_overview_scroll_restore(ctx: AppCtx) {
+    let mut prev_id = None;
+    let _ = ctx.overview_scroll_restore.try_update_value(|state| {
+        prev_id = state.raf_id.take();
+        state.raf_cb = None;
+    });
+    if let Some(id) = prev_id
+        && let Some(window) = web_sys::window()
+    {
+        let _ = window.cancel_animation_frame(id);
+    }
+}
+
+fn query_overview_file_row(
+    main_el: &web_sys::Element,
+    file_index: usize,
+) -> Option<web_sys::Element> {
+    let selector = alloc::format!(".overview-file-row[data-file-idx=\"{file_index}\"]");
+    main_el.query_selector(&selector).ok().flatten()
+}
+
+fn find_visible_surviving_diff_row(
+    group_el: &web_sys::Element,
+    visible_top: f64,
+    main_bottom: f64,
+) -> Option<(web_sys::Element, f64)> {
+    let inline_el = group_el
+        .query_selector(".overview-inline-diff")
+        .ok()
+        .flatten()?;
+    if let Ok(wrappers) = inline_el.query_selector_all(".diff-chunk-wrapper")
+        && wrappers.length() > 0
+    {
+        for i in 0..wrappers.length() {
+            let Some(node) = wrappers.item(i) else {
+                continue;
+            };
+            let Ok(wrapper_el) = node.dyn_into::<web_sys::Element>() else {
+                continue;
+            };
+            let w_rect = wrapper_el.get_bounding_client_rect();
+            if w_rect.bottom() <= visible_top || w_rect.top() >= main_bottom {
+                continue;
+            }
+            let Ok(rows) = wrapper_el.query_selector_all("tr[data-new-line], tr[data-old-line]")
+            else {
+                continue;
+            };
+            for j in 0..rows.length() {
+                let Some(row_node) = rows.item(j) else {
+                    continue;
+                };
+                let Ok(row_el) = row_node.dyn_into::<web_sys::Element>() else {
+                    continue;
+                };
+                let r = row_el.get_bounding_client_rect();
+                if r.height() > 0.0
+                    && r.bottom() > visible_top
+                    && r.top() < main_bottom
+                    && r.top() >= w_rect.top() - 1.0
+                    && r.bottom() <= w_rect.bottom() + 1.0
+                {
+                    return Some((row_el, r.top()));
+                }
+            }
+        }
+        return None;
+    }
+
+    let Ok(blocks) = inline_el.query_selector_all("[data-md-line]") else {
+        return None;
+    };
+    for i in 0..blocks.length() {
+        let Some(node) = blocks.item(i) else {
+            continue;
+        };
+        let Ok(el) = node.dyn_into::<web_sys::Element>() else {
+            continue;
+        };
+        let r = el.get_bounding_client_rect();
+        if r.height() > 0.0 && r.bottom() > visible_top && r.top() < main_bottom {
+            return Some((el, r.top()));
+        }
+    }
+    None
+}
+
+fn capture_overview_viewport_anchor(
+    ctx: AppCtx,
+    collapsing_paths: Option<&HashSet<String>>,
+    collapse_all: bool,
+) -> Option<OverviewScrollAnchor> {
+    if !matches!(ctx.route.get_untracked(), AppRoute::ChangeOverview { .. }) {
+        return None;
+    }
+    let main_el = query_diff_main()?;
+    let main_rect = main_el.get_bounding_client_rect();
+    let main_top = main_rect.top();
+    let main_bottom = main_rect.bottom();
+    if main_bottom <= main_top {
+        return None;
+    }
+
+    if let Ok(Some(toolbar_el)) = main_el.query_selector(".overview-toolbar") {
+        let tb_rect = toolbar_el.get_bounding_client_rect();
+        if tb_rect.height() > 0.0 && tb_rect.bottom() > main_top && tb_rect.top() < main_bottom {
+            return Some(OverviewScrollAnchor::Toolbar {
+                target_offset: tb_rect.top() - main_top,
+            });
+        }
+    }
+
+    let Ok(groups) = main_el.query_selector_all(".overview-file-group") else {
+        return None;
+    };
+    let mut top_group: Option<web_sys::Element> = None;
+    let mut first_visible_group: Option<web_sys::Element> = None;
+    for i in 0..groups.length() {
+        let Some(node) = groups.item(i) else {
+            continue;
+        };
+        let Ok(group_el) = node.dyn_into::<web_sys::Element>() else {
+            continue;
+        };
+        let rect = group_el.get_bounding_client_rect();
+        if rect.height() <= 0.0 || rect.bottom() <= main_top {
+            continue;
+        }
+        if rect.top() <= main_top && rect.bottom() > main_top {
+            top_group = Some(group_el);
+            break;
+        }
+        if rect.top() < main_bottom && first_visible_group.is_none() {
+            first_visible_group = Some(group_el);
+            break;
+        }
+    }
+    let group_el = top_group.or(first_visible_group)?;
+    let row_el = group_el
+        .query_selector(".overview-file-row[data-file-idx]")
+        .ok()
+        .flatten()?;
+    let file_index = row_el
+        .get_attribute("data-file-idx")?
+        .parse::<usize>()
+        .ok()?;
+    let row_top = row_el.get_bounding_client_rect().top();
+
+    let file_path = ctx.ordered_file_slots.with_untracked(|slots| {
+        slots
+            .iter()
+            .find(|s| s.file_index.try_get_untracked() == Some(file_index))
+            .map(|s| s.path.clone())
+    });
+    let was_expanded = file_path.as_deref().is_some_and(|p| {
+        ctx.overview_expanded_files
+            .with_untracked(|set| set.contains(p))
+    });
+    let is_collapsing = was_expanded
+        && (collapse_all
+            || collapsing_paths
+                .is_some_and(|set| file_path.as_deref().is_some_and(|p| set.contains(p))));
+    let stays_expanded = was_expanded && !is_collapsing;
+
+    if stays_expanded {
+        let header_bottom = group_el
+            .query_selector(".diff-card__header")
+            .ok()
+            .flatten()
+            .map_or(main_top, |h| h.get_bounding_client_rect().bottom());
+        let visible_top = main_top.max(header_bottom);
+        if let Some((element, el_top)) =
+            find_visible_surviving_diff_row(&group_el, visible_top, main_bottom)
+        {
+            return Some(OverviewScrollAnchor::SurvivingElement {
+                element,
+                target_offset: el_top - main_top,
+                fallback_file_index: file_index,
+                fallback_offset: row_top - main_top,
+            });
+        }
+        return Some(OverviewScrollAnchor::FileRow {
+            file_index,
+            target_offset: row_top - main_top,
+        });
+    }
+
+    if is_collapsing {
+        let target_offset = compute_overview_row_collapse_offset(row_top, main_top, main_bottom)?;
+        return Some(OverviewScrollAnchor::FileRow {
+            file_index,
+            target_offset,
+        });
+    }
+
+    Some(OverviewScrollAnchor::FileRow {
+        file_index,
+        target_offset: row_top - main_top,
+    })
+}
+
+fn capture_single_file_collapse_anchor(ctx: AppCtx, path: &str) -> Option<OverviewScrollAnchor> {
+    if !matches!(ctx.route.get_untracked(), AppRoute::ChangeOverview { .. }) {
+        return None;
+    }
+    if !ctx
+        .overview_expanded_files
+        .with_untracked(|set| set.contains(path))
+    {
+        return None;
+    }
+    let file_index = ctx
+        .file_slot_map
+        .try_with_value(|map| {
+            map.get(path)
+                .and_then(|slot| slot.file_index.try_get_untracked())
+        })
+        .flatten()?;
+    let main_el = query_diff_main()?;
+    let main_rect = main_el.get_bounding_client_rect();
+    let main_top = main_rect.top();
+    let main_bottom = main_rect.bottom();
+    if main_bottom <= main_top {
+        return None;
+    }
+    let row_el = query_overview_file_row(&main_el, file_index)?;
+    let row_rect = row_el.get_bounding_client_rect();
+    let group_bottom = row_el
+        .closest(".overview-file-group")
+        .ok()
+        .flatten()
+        .map_or(row_rect.bottom(), |g| g.get_bounding_client_rect().bottom());
+
+    // If the collapsing file card lies completely above the viewport (e.g., marked Viewed from
+    // the left sidebar while reading a lower file), pin whatever the user is viewing instead.
+    if group_bottom <= main_top {
+        let mut single = HashSet::with_capacity(1);
+        single.insert(String::from(path));
+        return capture_overview_viewport_anchor(ctx, Some(&single), false);
+    }
+
+    let target_offset =
+        compute_overview_row_collapse_offset(row_rect.top(), main_top, main_bottom)?;
+    Some(OverviewScrollAnchor::FileRow {
+        file_index,
+        target_offset,
+    })
+}
+
+fn align_overview_scroll_anchor(anchor: &OverviewScrollAnchor) -> bool {
+    let Some(main_el) = query_diff_main() else {
+        return false;
+    };
+    let (el, target_offset) = match anchor {
+        OverviewScrollAnchor::Toolbar { target_offset } => {
+            let Ok(Some(el)) = main_el.query_selector(".overview-toolbar") else {
+                return false;
+            };
+            (el, *target_offset)
+        }
+        OverviewScrollAnchor::FileRow {
+            file_index,
+            target_offset,
+        } => {
+            let Some(el) = query_overview_file_row(&main_el, *file_index) else {
+                return false;
+            };
+            (el, *target_offset)
+        }
+        OverviewScrollAnchor::SurvivingElement {
+            element,
+            target_offset,
+            fallback_file_index,
+            fallback_offset,
+        } => {
+            if element.is_connected() && element.get_bounding_client_rect().height() > 0.0 {
+                (element.clone(), *target_offset)
+            } else {
+                let Some(el) = query_overview_file_row(&main_el, *fallback_file_index) else {
+                    return false;
+                };
+                (el, *fallback_offset)
+            }
+        }
+    };
+
+    if !el.is_connected() {
+        return false;
+    }
+    let el_rect = el.get_bounding_client_rect();
+    if el_rect.height() <= 0.0 {
+        return false;
+    }
+    let main_top = main_el.get_bounding_client_rect().top();
+    let Some(next_scroll_top) = compute_element_align_scroll_top(
+        f64::from(main_el.scroll_top()),
+        el_rect.top(),
+        main_top,
+        target_offset,
+        0.5,
+    ) else {
+        return false;
+    };
+    main_el.set_scroll_top(next_scroll_top.round() as i32);
+    true
+}
+
+fn schedule_overview_scroll_restore(ctx: AppCtx, anchor: OverviewScrollAnchor) {
+    cancel_overview_scroll_restore(ctx);
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let anchor_frame1 = anchor;
+    let cb1 = Closure::<dyn FnMut()>::new(move || {
+        let Some(_current_cb) = ctx
+            .overview_scroll_restore
+            .try_update_value(|state| {
+                state.raf_id = None;
+                state.raf_cb.take()
+            })
+            .flatten()
+        else {
+            return;
+        };
+        if align_overview_scroll_anchor(&anchor_frame1) {
+            let _ = align_overview_scroll_anchor(&anchor_frame1);
+        }
+        let Some(window2) = web_sys::window() else {
+            return;
+        };
+        let anchor_frame2 = anchor_frame1.clone();
+        let cb2 = Closure::<dyn FnMut()>::new(move || {
+            let Some(_current_cb2) = ctx
+                .overview_scroll_restore
+                .try_update_value(|state| {
+                    state.raf_id = None;
+                    state.raf_cb.take()
+                })
+                .flatten()
+            else {
+                return;
+            };
+            let _ = align_overview_scroll_anchor(&anchor_frame2);
+        });
+        if let Ok(id2) = window2.request_animation_frame(cb2.as_ref().unchecked_ref())
+            && ctx
+                .overview_scroll_restore
+                .try_update_value(|state| {
+                    state.raf_id = Some(id2);
+                    state.raf_cb = Some(cb2);
+                })
+                .is_none()
+        {
+            let _ = window2.cancel_animation_frame(id2);
+        }
+    });
+    if let Ok(id1) = window.request_animation_frame(cb1.as_ref().unchecked_ref())
+        && ctx
+            .overview_scroll_restore
+            .try_update_value(|state| {
+                state.raf_id = Some(id1);
+                state.raf_cb = Some(cb1);
+            })
+            .is_none()
+    {
+        let _ = window.cancel_animation_frame(id1);
+    }
+}
+
 fn navigate_to_route(ctx: AppCtx, next: AppRoute, replace: bool, scroll_top: bool) {
+    cancel_overview_scroll_restore(ctx);
     let next_file = next.file_path().map(String::from);
     ctx.route.set(next.clone());
     if let Some(ref path) = next_file {
@@ -1061,6 +1464,7 @@ fn find_matching_change_id(changes: &[JjChange], requested: &str) -> Option<Stri
 }
 
 fn handle_popstate(ctx: AppCtx) {
+    cancel_overview_scroll_restore(ctx);
     let prev_route = ctx.route.get_untracked();
     let next = route::current_browser_route();
     ctx.active_cursor.set(None);
@@ -1180,6 +1584,7 @@ fn handle_popstate(ctx: AppCtx) {
 }
 
 fn load_diff_and_comments(ctx: AppCtx, target: String, base: Option<String>, ignore_rebase: bool) {
+    cancel_overview_scroll_restore(ctx);
     let diff_id = next_req_id(ctx.diff_req_id);
     let comments_id = next_req_id(ctx.comments_req_id);
     ctx.loading_diff.set(true);
@@ -1196,6 +1601,7 @@ fn load_diff_and_comments(ctx: AppCtx, target: String, base: Option<String>, ign
                 let loaded = Arc::new(LoadedDiff::from(diff));
                 let generation = next_req_id(ctx.diff_generation);
                 ctx.file_fetch_queue.update_value(|q| q.reset(generation));
+                cancel_overview_scroll_restore(ctx);
                 ctx.pending_thread_scroll.set_value(None);
                 ctx.pending_cursor_scroll_block.set_value(None);
                 ctx.expanded_lines.set(HashMap::new());
@@ -1301,6 +1707,7 @@ fn select_change_inner(ctx: AppCtx, change_id: String, push_overview_route: bool
         return;
     }
     clear_all_slot_interactions(ctx);
+    cancel_overview_scroll_restore(ctx);
     ctx.selected_change_id.set(change_id.clone());
     ctx.lookup_error.set(None);
     ctx.overview_expanded_files.set(HashSet::new());
@@ -2013,6 +2420,7 @@ fn set_diff_mode(ctx: AppCtx, mode: DiffViewMode) {
     if ctx.diff_mode.get_untracked() == mode {
         return;
     }
+    cancel_overview_scroll_restore(ctx);
     if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
         let slots = ctx.ordered_file_slots.get_untracked();
         for slot in slots {
@@ -2155,6 +2563,7 @@ fn schedule_scroll_to_thread(ctx: AppCtx, req: ThreadScrollRequest) {
 }
 
 fn jump_to_thread(ctx: AppCtx, thread: JjCommentThread) {
+    cancel_overview_scroll_restore(ctx);
     let diff = ctx.current_diff();
     let will_render_inline = diff.as_ref().is_some_and(|d| {
         is_thread_visible_inline(
@@ -2693,6 +3102,7 @@ pub fn App() -> impl IntoView {
     });
 
     on_cleanup(move || {
+        cancel_overview_scroll_restore(ctx);
         if let Some(id) = resize_raf_id.get_value() {
             resize_raf_id.set_value(None);
             if let Some(window) = web_sys::window() {
@@ -2808,15 +3218,37 @@ pub fn App() -> impl IntoView {
                 state::save_viewed_files(&ctx.repo_root_string(), &diff.commit, set);
             });
             if mark_reviewed {
+                let collapsing_paths: HashSet<String> =
+                    ctx.overview_expanded_files.with_untracked(|expanded| {
+                        affected
+                            .iter()
+                            .filter(|p| expanded.contains(*p))
+                            .cloned()
+                            .collect()
+                    });
+                let anchor = (!collapsing_paths.is_empty())
+                    .then(|| capture_overview_viewport_anchor(ctx, Some(&collapsing_paths), false))
+                    .flatten();
+                cancel_overview_scroll_restore(ctx);
                 ctx.overview_expanded_files.update(|set| {
                     for p in &affected {
                         set.remove(p);
                     }
                 });
+                if let Some(anchor) = anchor {
+                    schedule_overview_scroll_restore(ctx, anchor);
+                }
             }
         });
 
     let on_toggle_inline_expand = Callback::new(move |path: String| {
+        let was_expanded = ctx
+            .overview_expanded_files
+            .with_untracked(|set| set.contains(&path));
+        let collapse_anchor = was_expanded
+            .then(|| capture_single_file_collapse_anchor(ctx, &path))
+            .flatten();
+        cancel_overview_scroll_restore(ctx);
         let mut now_expanded = false;
         ctx.overview_expanded_files.update(|set| {
             if !set.remove(&path) {
@@ -2826,19 +3258,41 @@ pub fn App() -> impl IntoView {
         });
         if now_expanded {
             mark_file_near_viewport(ctx, &path);
+        } else if let Some(anchor) = collapse_anchor {
+            schedule_overview_scroll_restore(ctx, anchor);
         }
     });
 
     let on_expand_all_inline = Callback::new(move |paths: Vec<String>| {
+        let will_change = ctx
+            .overview_expanded_files
+            .with_untracked(|set| paths.iter().any(|p| !set.contains(p)));
+        let anchor = will_change
+            .then(|| capture_overview_viewport_anchor(ctx, None, false))
+            .flatten();
+        cancel_overview_scroll_restore(ctx);
         ctx.overview_expanded_files.update(|set| {
             for path in paths {
                 set.insert(path);
             }
         });
+        if let Some(anchor) = anchor {
+            schedule_overview_scroll_restore(ctx, anchor);
+        }
     });
 
     let on_collapse_all_inline = Callback::new(move |()| {
+        let has_expanded = ctx
+            .overview_expanded_files
+            .with_untracked(|set| !set.is_empty());
+        let anchor = has_expanded
+            .then(|| capture_overview_viewport_anchor(ctx, None, true))
+            .flatten();
+        cancel_overview_scroll_restore(ctx);
         ctx.overview_expanded_files.set(HashSet::new());
+        if let Some(anchor) = anchor {
+            schedule_overview_scroll_restore(ctx, anchor);
+        }
     });
 
     let on_select_file = Callback::new(move |path: String| {
@@ -4264,6 +4718,7 @@ fn scroll_cursor(
     files: &[Arc<DiffFile>],
     block: ScrollLogicalPosition,
 ) {
+    cancel_overview_scroll_restore(ctx);
     if let Some(file) = files.get(pos.file_index) {
         mark_file_near_viewport(ctx, &file.path);
         if !file.chunks_loaded {
@@ -4307,6 +4762,10 @@ fn scroll_cursor(
 }
 
 fn toggle_file_viewed(ctx: AppCtx, commit: &str, path: &str, collapse_in_overview: bool) {
+    let will_become_viewed = !ctx.reviewed_files.with_untracked(|set| set.contains(path));
+    let collapse_anchor = (collapse_in_overview && will_become_viewed)
+        .then(|| capture_single_file_collapse_anchor(ctx, path))
+        .flatten();
     let mut now_viewed = false;
     ctx.reviewed_files.update(|set| {
         if !set.remove(path) {
@@ -4316,9 +4775,13 @@ fn toggle_file_viewed(ctx: AppCtx, commit: &str, path: &str, collapse_in_overvie
         state::save_viewed_files(&ctx.repo_root_string(), commit, set);
     });
     if collapse_in_overview && now_viewed {
+        cancel_overview_scroll_restore(ctx);
         ctx.overview_expanded_files.update(|set| {
             set.remove(path);
         });
+        if let Some(anchor) = collapse_anchor {
+            schedule_overview_scroll_restore(ctx, anchor);
+        }
     }
 }
 

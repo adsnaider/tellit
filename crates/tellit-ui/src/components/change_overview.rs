@@ -516,6 +516,58 @@ pub fn ChangeOverview(
     }
 }
 
+/// Computes the target offset from `.diff-main`'s top edge for an `.overview-file-row` being
+/// collapsed in `ChangeOverview`.
+///
+/// - When `row_top < main_top` (the user was reading inside the expanded card with its sticky
+///   header pinned at the top), returns `Some(0.0)` so the collapsed row lands right at
+///   `.diff-main`'s top edge.
+/// - When `main_top <= row_top < main_bottom`, returns `Some(row_top - main_top)` so the clicked
+///   row remains at its exact pre-click viewport position.
+/// - When `row_top >= main_bottom` or the scrollport geometry is invalid, returns `None`.
+#[must_use]
+pub fn compute_overview_row_collapse_offset(
+    row_top: f64,
+    main_top: f64,
+    main_bottom: f64,
+) -> Option<f64> {
+    if !row_top.is_finite()
+        || !main_top.is_finite()
+        || !main_bottom.is_finite()
+        || main_bottom <= main_top
+        || row_top >= main_bottom
+    {
+        return None;
+    }
+    if row_top < main_top {
+        Some(0.0)
+    } else {
+        Some(row_top - main_top)
+    }
+}
+
+/// Computes the `.diff-main.scroll_top` required to align an element's top edge to
+/// `main_top + target_offset`, or `None` when already within `tolerance_px`.
+#[must_use]
+pub fn compute_element_align_scroll_top(
+    current_scroll_top: f64,
+    element_top: f64,
+    main_top: f64,
+    target_offset: f64,
+    tolerance_px: f64,
+) -> Option<f64> {
+    let desired_top = main_top + target_offset;
+    let delta = element_top - desired_top;
+    if !current_scroll_top.is_finite()
+        || !delta.is_finite()
+        || !tolerance_px.is_finite()
+        || delta.abs() <= tolerance_px
+    {
+        return None;
+    }
+    Some((current_scroll_top + delta).max(0.0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -582,6 +634,81 @@ mod tests {
         assert_eq!(
             select_commit_message_body(Some(&full_cm), None, Some("title line")),
             "title line\nsecond line"
+        );
+    }
+
+    #[test]
+    fn overview_row_collapse_offset_handles_sticky_in_viewport_and_below() {
+        // Scrolled partway down an expanded card (row is above `.diff-main`'s top, sticky header
+        // is at `main_top`) -> pin collapsed row at `0.0`.
+        assert_eq!(
+            compute_overview_row_collapse_offset(-240.0, 48.0, 848.0),
+            Some(0.0)
+        );
+        assert_eq!(
+            compute_overview_row_collapse_offset(47.5, 48.0, 848.0),
+            Some(0.0)
+        );
+
+        // Row is visible inside `.diff-main` -> preserve exact pre-click offset.
+        assert_eq!(
+            compute_overview_row_collapse_offset(48.0, 48.0, 848.0),
+            Some(0.0)
+        );
+        assert_eq!(
+            compute_overview_row_collapse_offset(212.5, 48.0, 848.0),
+            Some(164.5)
+        );
+
+        // Row is below the viewport -> no-op.
+        assert_eq!(
+            compute_overview_row_collapse_offset(848.0, 48.0, 848.0),
+            None
+        );
+        assert_eq!(
+            compute_overview_row_collapse_offset(960.0, 48.0, 848.0),
+            None
+        );
+
+        // Degenerate or non-finite scrollport bounds -> no-op.
+        assert_eq!(
+            compute_overview_row_collapse_offset(100.0, 48.0, 48.0),
+            None
+        );
+        assert_eq!(
+            compute_overview_row_collapse_offset(f64::NAN, 48.0, 848.0),
+            None
+        );
+    }
+
+    #[test]
+    fn element_align_scroll_top_adjusts_and_clamps_within_tolerance() {
+        // Element shifted upward by 320px above its desired position -> scroll up by 320px.
+        assert_eq!(
+            compute_element_align_scroll_top(1000.0, -272.0, 48.0, 0.0, 0.5),
+            Some(680.0)
+        );
+
+        // Element shifted downward by 150px below its desired offset -> scroll down by 150px.
+        assert_eq!(
+            compute_element_align_scroll_top(400.0, 348.0, 48.0, 150.0, 0.5),
+            Some(550.0)
+        );
+
+        // Negative resulting scroll clamps at 0.0.
+        assert_eq!(
+            compute_element_align_scroll_top(100.0, -200.0, 48.0, 0.0, 0.5),
+            Some(0.0)
+        );
+
+        // Already within tolerance -> no-op.
+        assert_eq!(
+            compute_element_align_scroll_top(500.0, 198.4, 48.0, 150.0, 0.5),
+            None
+        );
+        assert_eq!(
+            compute_element_align_scroll_top(500.0, f64::NAN, 48.0, 0.0, 0.5),
+            None
         );
     }
 }

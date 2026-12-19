@@ -27,9 +27,12 @@ use crate::components::file_list::status_badge_class;
 use crate::components::image_diff::ImageDiffBody;
 use crate::components::is_plain_primary_click;
 use crate::components::markdown_diff::scroll_anchor::{
-    TabScrollAnchor, clear_chunk_content_visibility_overrides, finish_code_scroll_restore,
-    force_chunks_content_visibility_visible, required_window_limit_for_line,
-    restore_tab_scroll_anchor, switch_markdown_tab,
+    CodeRestoreFollowUp, MAX_NEAREST_LINE_DISTANCE, RestoreDistanceLimit, TabScrollAnchor,
+    capture_tab_scroll_anchor, clear_chunk_content_visibility_overrides,
+    finish_code_scroll_restore, force_chunks_content_visibility_visible,
+    is_card_scrolled_into_view, required_window_limit_for_line,
+    required_window_limit_for_line_with_limit, restore_tab_scroll_anchor,
+    restore_tab_scroll_anchor_with_limit, switch_markdown_tab,
 };
 use crate::components::markdown_diff::{MarkdownPreviewBody, MarkdownTab};
 use crate::state::{self, AutoCollapseReason, DiffViewMode};
@@ -453,15 +456,39 @@ enum RestoreRafKind {
     ExpandBar,
 }
 
-/// Scroll anchor captured from a clicked `ExpandBar` before a partial context expansion.
+/// Scroll anchor captured before a code context expand or collapse operation.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct ExpandBarScrollAnchor {
-    /// Expected inclusive 1-based line bounds of the surviving hidden gap after expansion.
-    expected_gap: GapBounds,
-    /// Edge from which lines were revealed, used as a fallback selector if the far end splits.
-    edge: ExpandEdge,
-    /// Target vertical offset of the `ExpandBar` top edge relative to `.diff-main`'s top edge.
-    viewport_offset: f64,
+enum ContextScrollAnchor {
+    /// Partial `ExpandBar` click (`↑ 20 above` / `↓ 20 below`): keep the surviving `ExpandBar`
+    /// pinned at `viewport_offset`.
+    SurvivingBar {
+        /// Expected inclusive 1-based line bounds of the surviving hidden gap after expansion.
+        expected_gap: GapBounds,
+        /// Edge from which lines were revealed, used as a fallback selector if the far end splits.
+        edge: ExpandEdge,
+        /// Target vertical offset relative to `.diff-main`'s top edge.
+        viewport_offset: f64,
+    },
+    /// Full-gap `ExpandBar` click (`↕ Expand all N`): the bar disappears, so pin the first newly
+    /// revealed line (`target_line`) to the clicked bar's `viewport_offset`.
+    GapStartLine {
+        /// 1-based line number of `gap_bounds.start`.
+        target_line: u32,
+        /// Target vertical offset relative to `.diff-main`'s top edge.
+        viewport_offset: f64,
+        /// Whether `target_line` addresses the old-file side (deleted files).
+        use_old: bool,
+    },
+    /// Header `"Expand file"` or `"Collapse context"` click while scrolled into the card: pin the
+    /// viewport focal code line across the expansion or collapse.
+    FocalLine {
+        /// Captured code viewport anchor.
+        tab_anchor: TabScrollAnchor,
+        /// Maximum line-matching distance (`Bounded` on expand, `Unbounded` on collapse).
+        distance_limit: RestoreDistanceLimit,
+        /// `true` when waiting for manual expansions to collapse (`"Collapse context"`).
+        expect_collapsed: bool,
+    },
 }
 
 /// Computes the clamped viewport offset of a clicked `ExpandBar` relative to `.diff-main`'s top.
@@ -491,18 +518,18 @@ fn compute_expand_bar_viewport_offset(
     Some(clamped_top - main_top)
 }
 
-/// Computes the updated `.diff-main.scroll_top` that returns `bar_top` to
+/// Computes the updated `.diff-main.scroll_top` that returns `el_top` to
 /// `main_top + viewport_offset`, or `None` when already within `tolerance_px`.
 #[must_use]
 fn compute_expand_bar_target_scroll_top(
     current_scroll_top: f64,
-    bar_top: f64,
+    el_top: f64,
     main_top: f64,
     viewport_offset: f64,
     tolerance_px: f64,
 ) -> Option<f64> {
     let desired_top = main_top + viewport_offset;
-    let delta = bar_top - desired_top;
+    let delta = el_top - desired_top;
     if delta.abs() <= tolerance_px {
         return None;
     }
@@ -512,25 +539,114 @@ fn compute_expand_bar_target_scroll_top(
 fn merged_chunks_has_surviving_gap(
     merged_chunks: &[MergedChunk],
     use_old: bool,
-    anchor: ExpandBarScrollAnchor,
+    expected_gap: GapBounds,
+    edge: ExpandEdge,
 ) -> bool {
     merged_chunks.iter().any(|mc| {
         mc.before_gap
             .and_then(|g| g.line_bounds(use_old))
-            .is_some_and(|b| matches_surviving_gap(b, anchor.expected_gap, anchor.edge))
+            .is_some_and(|b| matches_surviving_gap(b, expected_gap, edge))
             || mc
                 .after_gap
                 .and_then(|g| g.line_bounds(use_old))
-                .is_some_and(|b| matches_surviving_gap(b, anchor.expected_gap, anchor.edge))
+                .is_some_and(|b| matches_surviving_gap(b, expected_gap, edge))
     })
 }
 
-fn capture_expand_bar_scroll_anchor(
+fn merged_chunks_contains_line(
+    merged_chunks: &[MergedChunk],
+    use_old: bool,
+    target_line: u32,
+) -> bool {
+    merged_chunks.iter().any(|mc| {
+        mc.iter_lines().any(|line| {
+            let line_num = if use_old {
+                line.old_line_number.or(line.new_line_number)
+            } else {
+                line.new_line_number.or(line.old_line_number)
+            };
+            line_num == Some(target_line)
+        })
+    })
+}
+
+fn merged_chunks_all_gaps_expanded(
+    file: &DiffFile,
+    merged_chunks: &[MergedChunk],
+    exp_state: Option<&FileExpandedState>,
+) -> bool {
+    file.chunks_loaded && !has_hidden_context(file, merged_chunks, exp_state)
+}
+
+fn context_anchor_is_ready(
+    anchor: ContextScrollAnchor,
+    file: &DiffFile,
+    merged_chunks: &[MergedChunk],
+    exp_state: Option<&FileExpandedState>,
+) -> bool {
+    let use_old = file.status == FileStatus::Deleted;
+    match anchor {
+        ContextScrollAnchor::SurvivingBar {
+            expected_gap, edge, ..
+        } => merged_chunks_has_surviving_gap(merged_chunks, use_old, expected_gap, edge),
+        ContextScrollAnchor::GapStartLine {
+            target_line,
+            use_old: anchor_old,
+            ..
+        } => merged_chunks_contains_line(merged_chunks, anchor_old || use_old, target_line),
+        ContextScrollAnchor::FocalLine {
+            expect_collapsed: true,
+            ..
+        } => exp_state.is_none_or(|st| !st.has_manual_expansion()),
+        ContextScrollAnchor::FocalLine {
+            expect_collapsed: false,
+            ..
+        } => merged_chunks_all_gaps_expanded(file, merged_chunks, exp_state),
+    }
+}
+
+fn required_window_limit_for_context_anchor(
+    anchor: ContextScrollAnchor,
+    merged_chunks: &[MergedChunk],
+    mode: DiffViewMode,
+    current_limit: usize,
+) -> Option<usize> {
+    let (target_line, distance_limit) = match anchor {
+        ContextScrollAnchor::SurvivingBar {
+            expected_gap, edge, ..
+        } => {
+            let adjacent = match edge {
+                ExpandEdge::FromStart => expected_gap.start.saturating_sub(1).max(1),
+                ExpandEdge::FromEnd => expected_gap.end.saturating_add(1),
+            };
+            (
+                adjacent,
+                RestoreDistanceLimit::Bounded(MAX_NEAREST_LINE_DISTANCE),
+            )
+        }
+        ContextScrollAnchor::GapStartLine { target_line, .. } => (
+            target_line,
+            RestoreDistanceLimit::Bounded(MAX_NEAREST_LINE_DISTANCE),
+        ),
+        ContextScrollAnchor::FocalLine {
+            tab_anchor,
+            distance_limit,
+            ..
+        } => (tab_anchor.source_line?, distance_limit),
+    };
+    required_window_limit_for_line_with_limit(
+        merged_chunks,
+        mode,
+        current_limit,
+        target_line,
+        distance_limit,
+    )
+}
+
+fn measure_expand_bar_viewport_offset(
     card_el: &web_sys::Element,
     bar_el: &web_sys::Element,
-    expected_gap: GapBounds,
-    edge: ExpandEdge,
-) -> Option<ExpandBarScrollAnchor> {
+) -> Option<f64> {
     let main_el = card_el.closest(".diff-main").ok().flatten()?;
     let main_rect = main_el.get_bounding_client_rect();
     let bar_rect = bar_el.get_bounding_client_rect();
@@ -539,106 +655,182 @@ fn capture_expand_bar_scroll_anchor(
         .ok()
         .flatten()
         .map_or(main_rect.top(), |h| h.get_bounding_client_rect().bottom());
-    let viewport_offset = compute_expand_bar_viewport_offset(
+    compute_expand_bar_viewport_offset(
         bar_rect.top(),
         bar_rect.height(),
         main_rect.top(),
         main_rect.bottom(),
         header_bottom,
-    )?;
-    Some(ExpandBarScrollAnchor {
+    )
+}
+
+fn capture_partial_gap_scroll_anchor(
+    card_el: &web_sys::Element,
+    bar_el: &web_sys::Element,
+    expected_gap: GapBounds,
+    edge: ExpandEdge,
+) -> Option<ContextScrollAnchor> {
+    let viewport_offset = measure_expand_bar_viewport_offset(card_el, bar_el)?;
+    Some(ContextScrollAnchor::SurvivingBar {
         expected_gap,
         edge,
         viewport_offset,
     })
 }
 
+fn capture_full_gap_scroll_anchor(
+    card_el: &web_sys::Element,
+    bar_el: &web_sys::Element,
+    gap_bounds: GapBounds,
+    use_old: bool,
+) -> Option<ContextScrollAnchor> {
+    let viewport_offset = measure_expand_bar_viewport_offset(card_el, bar_el)?;
+    Some(ContextScrollAnchor::GapStartLine {
+        target_line: gap_bounds.start,
+        viewport_offset,
+        use_old,
+    })
+}
+
 fn find_surviving_expand_bar(
     card_el: &web_sys::Element,
-    anchor: ExpandBarScrollAnchor,
+    expected_gap: GapBounds,
+    edge: ExpandEdge,
 ) -> Option<web_sys::Element> {
     let exact_selector = alloc::format!(
         ".expand-bar[data-gap-start=\"{}\"][data-gap-end=\"{}\"]",
-        anchor.expected_gap.start,
-        anchor.expected_gap.end,
+        expected_gap.start,
+        expected_gap.end,
     );
     if let Ok(Some(el)) = card_el.query_selector(&exact_selector) {
         return Some(el);
     }
-    let fallback_selector = match anchor.edge {
+    let fallback_selector = match edge {
         ExpandEdge::FromStart => {
-            alloc::format!(
-                ".expand-bar[data-gap-start=\"{}\"]",
-                anchor.expected_gap.start
-            )
+            alloc::format!(".expand-bar[data-gap-start=\"{}\"]", expected_gap.start)
         }
         ExpandEdge::FromEnd => {
-            alloc::format!(".expand-bar[data-gap-end=\"{}\"]", anchor.expected_gap.end)
+            alloc::format!(".expand-bar[data-gap-end=\"{}\"]", expected_gap.end)
         }
     };
     card_el.query_selector(&fallback_selector).ok().flatten()
 }
 
-fn align_expand_bar(
+fn find_gap_start_row(
+    card_el: &web_sys::Element,
+    target_line: u32,
+    use_old: bool,
+) -> Option<web_sys::Element> {
+    let attr = if use_old {
+        "data-old-line"
+    } else {
+        "data-new-line"
+    };
+    let selector = alloc::format!("tr[{attr}=\"{target_line}\"]");
+    card_el.query_selector(&selector).ok().flatten()
+}
+
+fn align_element_to_offset(
     main_el: &web_sys::Element,
-    bar_el: &web_sys::Element,
-    anchor: ExpandBarScrollAnchor,
+    el: &web_sys::Element,
+    viewport_offset: f64,
 ) {
-    if !bar_el.is_connected() {
+    if !el.is_connected() {
         return;
     }
-    let bar_rect = bar_el.get_bounding_client_rect();
-    if bar_rect.height() <= 0.0 {
+    let rect = el.get_bounding_client_rect();
+    if rect.height() <= 0.0 {
         return;
     }
     let main_top = main_el.get_bounding_client_rect().top();
     if let Some(target) = compute_expand_bar_target_scroll_top(
         f64::from(main_el.scroll_top()),
-        bar_rect.top(),
+        rect.top(),
         main_top,
-        anchor.viewport_offset,
+        viewport_offset,
         0.5,
     ) {
         main_el.set_scroll_top(target.round() as i32);
     }
 }
 
-/// Restores `.diff-main.scroll_top` so the surviving `ExpandBar` matching `anchor` stays pinned
-/// at its pre-click offset.
-///
-/// Returns `true` when `.diff-chunk-wrapper` elements had `content-visibility: auto` temporarily
-/// overridden so the caller can release the override and run a 1-frame residual correction pass.
-fn restore_expand_bar_scroll(card_el: &web_sys::Element, anchor: ExpandBarScrollAnchor) -> bool {
+enum ContextRestoreFollowUp {
+    Element { anchor: ContextScrollAnchor },
+    Focal(CodeRestoreFollowUp),
+}
+
+fn find_context_anchor_element(
+    card_el: &web_sys::Element,
+    anchor: ContextScrollAnchor,
+) -> Option<(web_sys::Element, f64)> {
+    match anchor {
+        ContextScrollAnchor::SurvivingBar {
+            expected_gap,
+            edge,
+            viewport_offset,
+        } => find_surviving_expand_bar(card_el, expected_gap, edge).map(|el| (el, viewport_offset)),
+        ContextScrollAnchor::GapStartLine {
+            target_line,
+            viewport_offset,
+            use_old,
+        } => find_gap_start_row(card_el, target_line, use_old).map(|el| (el, viewport_offset)),
+        ContextScrollAnchor::FocalLine { .. } => None,
+    }
+}
+
+/// Restores `.diff-main.scroll_top` so the element matching `anchor` stays pinned after context
+/// expansion or collapse.
+fn restore_context_scroll_anchor(
+    card_el: &web_sys::Element,
+    anchor: ContextScrollAnchor,
+) -> Option<ContextRestoreFollowUp> {
+    if let ContextScrollAnchor::FocalLine {
+        tab_anchor,
+        distance_limit,
+        ..
+    } = anchor
+    {
+        return restore_tab_scroll_anchor_with_limit(card_el, tab_anchor, distance_limit)
+            .map(ContextRestoreFollowUp::Focal);
+    }
+
     let forced_chunks = force_chunks_content_visibility_visible(card_el);
     let Ok(Some(main_el)) = card_el.closest(".diff-main") else {
         if forced_chunks {
             clear_chunk_content_visibility_overrides(card_el);
         }
-        return false;
+        return None;
     };
-    let Some(bar_el) = find_surviving_expand_bar(card_el, anchor) else {
+    let Some((target_el, viewport_offset)) = find_context_anchor_element(card_el, anchor) else {
         if forced_chunks {
             clear_chunk_content_visibility_overrides(card_el);
         }
-        return false;
+        return None;
     };
 
-    align_expand_bar(&main_el, &bar_el, anchor);
+    align_element_to_offset(&main_el, &target_el, viewport_offset);
     // Re-check immediately in case setting `scroll_top` changed scrollbar/layout metrics.
-    align_expand_bar(&main_el, &bar_el, anchor);
+    align_element_to_offset(&main_el, &target_el, viewport_offset);
 
-    forced_chunks
+    forced_chunks.then_some(ContextRestoreFollowUp::Element { anchor })
 }
 
 /// Releases temporary `.diff-chunk-wrapper` `content-visibility` overrides after the restore
-/// frame paints and corrects any residual `ExpandBar` drift.
-fn finish_expand_bar_scroll_restore(card_el: &web_sys::Element, anchor: ExpandBarScrollAnchor) {
-    clear_chunk_content_visibility_overrides(card_el);
-    let Ok(Some(main_el)) = card_el.closest(".diff-main") else {
-        return;
-    };
-    if let Some(bar_el) = find_surviving_expand_bar(card_el, anchor) {
-        align_expand_bar(&main_el, &bar_el, anchor);
+/// frame paints and corrects any residual anchor drift.
+fn finish_context_scroll_restore(card_el: &web_sys::Element, follow_up: &ContextRestoreFollowUp) {
+    match follow_up {
+        ContextRestoreFollowUp::Element { anchor } => {
+            clear_chunk_content_visibility_overrides(card_el);
+            if let Ok(Some(main_el)) = card_el.closest(".diff-main")
+                && let Some((target_el, viewport_offset)) =
+                    find_context_anchor_element(card_el, *anchor)
+            {
+                align_element_to_offset(&main_el, &target_el, viewport_offset);
+            }
+        }
+        ContextRestoreFollowUp::Focal(code_follow_up) => {
+            finish_code_scroll_restore(card_el, code_follow_up);
+        }
     }
 }
 
@@ -714,7 +906,9 @@ impl ScrollRestoreState {
         let cb = Closure::<dyn FnMut()>::new(move || {
             let _ = self.raf_id.try_set_value(None);
             let _ = self.raf_kind.try_set_value(None);
-            let _current_cb = self.raf_cb.try_update_value(Option::take);
+            let Some(_current_cb) = self.raf_cb.try_update_value(Option::take).flatten() else {
+                return;
+            };
             let Some(restore_fn) = restore_slot.take() else {
                 return;
             };
@@ -739,7 +933,10 @@ impl ScrollRestoreState {
             let finish_cb = Closure::<dyn FnMut()>::new(move || {
                 let _ = self.raf_id.try_set_value(None);
                 let _ = self.raf_kind.try_set_value(None);
-                let _finish_self = self.raf_cb.try_update_value(Option::take);
+                let Some(_finish_self) = self.raf_cb.try_update_value(Option::take).flatten()
+                else {
+                    return;
+                };
                 let _ = self.chunks_cv_overridden.try_set_value(false);
                 if let (Some(finish_fn), Some(state), Some(art)) = (
                     finish_fn_slot.take(),
@@ -753,7 +950,12 @@ impl ScrollRestoreState {
                 }
             });
             if let Ok(follow_id) = win.request_animation_frame(finish_cb.as_ref().unchecked_ref()) {
-                let _ = self.raf_id.try_set_value(Some(follow_id));
+                if self.raf_id.try_set_value(Some(follow_id)).is_some() {
+                    let _ = win.cancel_animation_frame(follow_id);
+                    let _ = self.chunks_cv_overridden.try_set_value(false);
+                    clear_chunk_content_visibility_overrides(el);
+                    return;
+                }
                 let _ = self.raf_kind.try_set_value(Some(kind));
                 let _ = self.raf_cb.try_set_value(Some(finish_cb));
             } else {
@@ -762,9 +964,12 @@ impl ScrollRestoreState {
             }
         });
         if let Ok(id) = window.request_animation_frame(cb.as_ref().unchecked_ref()) {
-            self.raf_id.set_value(Some(id));
-            self.raf_kind.set_value(Some(kind));
-            self.raf_cb.set_value(Some(cb));
+            if self.raf_id.try_set_value(Some(id)).is_some() {
+                let _ = window.cancel_animation_frame(id);
+                return;
+            }
+            let _ = self.raf_kind.try_set_value(Some(kind));
+            let _ = self.raf_cb.try_set_value(Some(cb));
         }
     }
 }
@@ -1154,7 +1359,7 @@ pub fn TextDiffCard(
         Memo::new(move |_| collapsed_files.with(|set| set.contains(&path_for_collapsed)));
 
     let whole_file_composing = RwSignal::new(false);
-    let pending_expand_scroll = RwSignal::new(Option::<ExpandBarScrollAnchor>::None);
+    let pending_expand_scroll = RwSignal::new(Option::<ContextScrollAnchor>::None);
     let card_ref = NodeRef::<leptos::html::Article>::new();
     let observed_el = StoredValue::new_local(Option::<web_sys::Element>::None);
     let marked_selection_els = StoredValue::new_local(Vec::<web_sys::Element>::new());
@@ -1478,8 +1683,9 @@ pub fn TextDiffCard(
         );
     });
 
-    // Pin the viewport to the surviving `ExpandBar` once a partial context expansion lands in
-    // `merged_chunks_memo` (handling both synchronous cache hits and async `/api/lines` fetches).
+    // Pin the viewport anchor once a context expand or collapse lands in `merged_chunks_memo`
+    // and `visible_line_limit` (handling both synchronous cache hits and async `/api/lines`
+    // fetches across `SurvivingBar`, `GapStartLine`, and `FocalLine` anchors).
     Effect::new(move |_| {
         let Some(anchor) = pending_expand_scroll.get() else {
             return;
@@ -1489,22 +1695,34 @@ pub fn TextDiffCard(
             pending_expand_scroll.set(None);
             return;
         }
-        let use_old = file.with(|f| f.status == FileStatus::Deleted);
-        let has_target = merged_chunks_memo
-            .with(|chunks| merged_chunks_has_surviving_gap(chunks, use_old, anchor));
-        if !has_target {
+        let mode = diff_mode.get();
+        let current_limit = visible_line_limit.get();
+        let ready = file.with(|f| {
+            merged_chunks_memo.with(|chunks| {
+                file_exp_memo.with(|exp| context_anchor_is_ready(anchor, f, chunks, exp.as_ref()))
+            })
+        });
+        if !ready {
             if !expand_loading.get() {
-                // Request finished without producing the expected gap (for example a fetch error).
+                // Request finished without producing the expected layout change (for example a fetch error).
                 pending_expand_scroll.set(None);
             }
+            return;
+        }
+
+        if let Some(next_limit) = merged_chunks_memo.with(|chunks| {
+            required_window_limit_for_context_anchor(anchor, chunks, mode, current_limit)
+        }) {
+            visible_line_limit.set(next_limit);
+            on_window_expanded.run(());
             return;
         }
 
         pending_expand_scroll.set(None);
         scroll_restore.schedule(
             RestoreRafKind::ExpandBar,
-            move |el| restore_expand_bar_scroll(el, anchor).then_some(()),
-            move |card, ()| finish_expand_bar_scroll_restore(card, anchor),
+            move |el| restore_context_scroll_anchor(el, anchor),
+            move |card, follow_up| finish_context_scroll_restore(card, &follow_up),
         );
     });
 
@@ -1680,7 +1898,24 @@ pub fn TextDiffCard(
                                 prop:disabled=move || expand_loading.get()
                                 on:click=move |_| {
                                     scroll_restore.cancel_if(RestoreRafKind::ExpandBar);
-                                    pending_expand_scroll.set(None);
+                                    let anchor = card_ref
+                                        .get_untracked()
+                                        .filter(|article| is_card_scrolled_into_view(article.as_ref()))
+                                        .and_then(|article| {
+                                            capture_tab_scroll_anchor(
+                                                article.as_ref(),
+                                                MarkdownTab::Code,
+                                                MarkdownTab::Code,
+                                            )
+                                        })
+                                        .map(|tab_anchor| ContextScrollAnchor::FocalLine {
+                                            tab_anchor,
+                                            distance_limit: RestoreDistanceLimit::Bounded(
+                                                MAX_NEAREST_LINE_DISTANCE,
+                                            ),
+                                            expect_collapsed: false,
+                                        });
+                                    pending_expand_scroll.set(anchor);
                                     let f = file.get_untracked();
                                     visible_line_limit.set(usize::MAX);
                                     on_window_expanded.run(());
@@ -1705,7 +1940,29 @@ pub fn TextDiffCard(
                                 aria-label="Collapse expanded context"
                                 on:click=move |_| {
                                     scroll_restore.cancel_if(RestoreRafKind::ExpandBar);
-                                    pending_expand_scroll.set(None);
+                                    let has_manual_gaps = file_exp_memo.with_untracked(|exp| {
+                                        exp.as_ref().is_some_and(FileExpandedState::has_manual_expansion)
+                                    });
+                                    let anchor = has_manual_gaps
+                                        .then(|| {
+                                            card_ref
+                                                .get_untracked()
+                                                .filter(|article| is_card_scrolled_into_view(article.as_ref()))
+                                                .and_then(|article| {
+                                                    capture_tab_scroll_anchor(
+                                                        article.as_ref(),
+                                                        MarkdownTab::Code,
+                                                        MarkdownTab::Code,
+                                                    )
+                                                })
+                                                .map(|tab_anchor| ContextScrollAnchor::FocalLine {
+                                                    tab_anchor,
+                                                    distance_limit: RestoreDistanceLimit::Unbounded,
+                                                    expect_collapsed: true,
+                                                })
+                                        })
+                                        .flatten();
+                                    pending_expand_scroll.set(anchor);
                                     let f = file.get_untracked();
                                     visible_line_limit.set(CHUNK_WINDOW_STEP_LINES);
                                     if supports_expansion(&f) {
@@ -2128,27 +2385,44 @@ pub fn TextDiffCard(
                                                 let bar = bar_el?;
                                                 let article = card_ref.get_untracked()?;
                                                 let card: &web_sys::Element = article.as_ref();
-                                                capture_expand_bar_scroll_anchor(
+                                                capture_partial_gap_scroll_anchor(
                                                     card,
                                                     &bar,
                                                     expected_gap,
                                                     edge,
                                                 )
                                             });
-                                            if anchor.is_none() {
-                                                scroll_restore.cancel_if(RestoreRafKind::ExpandBar);
-                                            }
+                                            scroll_restore.cancel_if(RestoreRafKind::ExpandBar);
                                             pending_expand_scroll.set(anchor);
                                             emit_gap_expand(
                                                 f,
                                                 gap.take_from_edge(edge, DEFAULT_EXPAND_COUNT),
                                             );
                                         };
-                                        let emit_full_gap_expand = move |f: Arc<DiffFile>, gap: HiddenGap| {
-                                            scroll_restore.cancel_if(RestoreRafKind::ExpandBar);
-                                            pending_expand_scroll.set(None);
-                                            emit_gap_expand(f, gap.as_full_slice());
-                                        };
+                                        let emit_full_gap_expand =
+                                            move |f: Arc<DiffFile>,
+                                                  gap: HiddenGap,
+                                                  bar_el: Option<web_sys::Element>| {
+                                                let use_old = f.status == FileStatus::Deleted;
+                                                let anchor = gap
+                                                    .line_bounds(use_old)
+                                                    .and_then(|bounds| {
+                                                        let bar = bar_el?;
+                                                        let article = card_ref.get_untracked()?;
+                                                        let card: &web_sys::Element =
+                                                            article.as_ref();
+                                                        capture_full_gap_scroll_anchor(
+                                                            card,
+                                                            &bar,
+                                                            bounds,
+                                                            use_old,
+                                                        )
+                                                    });
+                                                scroll_restore
+                                                    .cancel_if(RestoreRafKind::ExpandBar);
+                                                pending_expand_scroll.set(anchor);
+                                                emit_gap_expand(f, gap.as_full_slice());
+                                            };
 
                                         view! {
                                             <>
@@ -2225,7 +2499,7 @@ pub fn TextDiffCard(
                                                                                 })
                                                                                 on_expand_all=Callback::new({
                                                                                     let f = Arc::clone(&file_top);
-                                                                                    move |()| emit_full_gap_expand(Arc::clone(&f), gap)
+                                                                                    move |bar_el| emit_full_gap_expand(Arc::clone(&f), gap, bar_el)
                                                                                 })
                                                                             />
                                                                         })}
@@ -2249,7 +2523,7 @@ pub fn TextDiffCard(
                                                                                 })
                                                                                 on_expand_all=Callback::new({
                                                                                     let f = Arc::clone(&file_mid);
-                                                                                    move |()| emit_full_gap_expand(Arc::clone(&f), gap)
+                                                                                    move |bar_el| emit_full_gap_expand(Arc::clone(&f), gap, bar_el)
                                                                                 })
                                                                             />
                                                                         })}
@@ -2301,7 +2575,7 @@ pub fn TextDiffCard(
                                                                                 on_expand_down=Callback::new(|_| {})
                                                                                 on_expand_all=Callback::new({
                                                                                     let f = Arc::clone(&file_bot);
-                                                                                    move |()| emit_full_gap_expand(Arc::clone(&f), gap)
+                                                                                    move |bar_el| emit_full_gap_expand(Arc::clone(&f), gap, bar_el)
                                                                                 })
                                                                             />
                                                                         })}
@@ -2441,7 +2715,7 @@ fn ExpandBar(
     #[prop(into)] is_loading: Signal<bool>,
     on_expand_up: Callback<Option<web_sys::Element>>,
     on_expand_down: Callback<Option<web_sys::Element>>,
-    on_expand_all: Callback<()>,
+    on_expand_all: Callback<Option<web_sys::Element>>,
 ) -> impl IntoView {
     let label = if hidden_lines == 1 {
         String::from("1 hidden line")
@@ -2469,7 +2743,7 @@ fn ExpandBar(
                             type="button"
                             class="btn btn--ghost btn--xs"
                             prop:disabled=move || is_loading.get()
-                            on:click=move |_| on_expand_all.run(())
+                            on:click=move |_| on_expand_all.run(current_bar_el())
                         >
                             {alloc::format!("↕ Expand all {hidden_lines}")}
                         </button>
@@ -2490,7 +2764,7 @@ fn ExpandBar(
                                     type="button"
                                     class="btn btn--ghost btn--xs"
                                     prop:disabled=move || is_loading.get()
-                                    on:click=move |_| on_expand_all.run(())
+                                    on:click=move |_| on_expand_all.run(current_bar_el())
                                 >
                                     {alloc::format!("↕ Expand all ({hidden_lines})")}
                                 </button>
@@ -2518,7 +2792,7 @@ fn ExpandBar(
                                     type="button"
                                     class="btn btn--ghost btn--xs"
                                     prop:disabled=move || is_loading.get()
-                                    on:click=move |_| on_expand_all.run(())
+                                    on:click=move |_| on_expand_all.run(current_bar_el())
                                 >
                                     {alloc::format!("↕ All ({hidden_lines})")}
                                 </button>
@@ -2538,7 +2812,7 @@ fn ExpandBar(
                                     type="button"
                                     class="btn btn--ghost btn--xs"
                                     prop:disabled=move || is_loading.get()
-                                    on:click=move |_| on_expand_all.run(())
+                                    on:click=move |_| on_expand_all.run(current_bar_el())
                                 >
                                     {alloc::format!("↕ Expand all ({hidden_lines})")}
                                 </button>
@@ -2598,7 +2872,7 @@ struct WindowSentinelController {
     window_plan: Memo<ChunkWindowPlan>,
     visible_line_limit: RwSignal<usize>,
     pending_md_scroll: RwSignal<Option<TabScrollAnchor>>,
-    pending_expand_scroll: RwSignal<Option<ExpandBarScrollAnchor>>,
+    pending_expand_scroll: RwSignal<Option<ContextScrollAnchor>>,
     scroll_restore: ScrollRestoreState,
     on_window_expanded: Callback<()>,
     raf_id: StoredValue<Option<i32>, LocalStorage>,
@@ -2754,7 +3028,7 @@ fn WindowSentinelBar(
     window_plan: Memo<ChunkWindowPlan>,
     visible_line_limit: RwSignal<usize>,
     pending_md_scroll: RwSignal<Option<TabScrollAnchor>>,
-    pending_expand_scroll: RwSignal<Option<ExpandBarScrollAnchor>>,
+    pending_expand_scroll: RwSignal<Option<ContextScrollAnchor>>,
     scroll_restore: ScrollRestoreState,
     on_window_expanded: Callback<()>,
 ) -> impl IntoView {
@@ -4283,20 +4557,196 @@ mod tests {
             .unwrap()
             .surviving_after_partial_expand(ExpandEdge::FromEnd, 20)
             .unwrap();
-        let top_anchor = ExpandBarScrollAnchor {
+        let top_anchor = ContextScrollAnchor::SurvivingBar {
             expected_gap: expected_top,
             edge: ExpandEdge::FromEnd,
             viewport_offset: 100.0,
         };
 
         // Pre-expansion chunks (while async fetch is still in flight) must not match.
-        assert!(!merged_chunks_has_surviving_gap(&before, false, top_anchor));
+        assert!(!context_anchor_is_ready(
+            top_anchor,
+            &file,
+            &before,
+            Some(&exp)
+        ));
 
         // Applying the slice makes the surviving top gap appear and match.
         exp.manual_slices
             .push(top_gap.take_from_edge(ExpandEdge::FromEnd, 20).slice);
         let after = merge_chunks_for_file(&file, Some(&exp));
-        assert!(merged_chunks_has_surviving_gap(&after, false, top_anchor));
+        assert!(context_anchor_is_ready(
+            top_anchor,
+            &file,
+            &after,
+            Some(&exp)
+        ));
+    }
+
+    #[test]
+    fn context_scroll_anchors_cover_full_gap_expand_file_collapse_and_windows() {
+        let mut new_lines = tellit_types::HighlightedLinesResponse {
+            total_lines: 960,
+            start_line: 1,
+            lines: Vec::new(),
+        };
+        for ln in 1..=960 {
+            new_lines.lines.push(tellit_types::HighlightedLine {
+                content: alloc::format!("line {ln}"),
+                syntax_spans: Vec::new(),
+            });
+        }
+        let file = Arc::new(DiffFile {
+            path: String::from("src/big.rs"),
+            old_path: None,
+            status: FileStatus::Modified,
+            additions: 1,
+            deletions: 0,
+            is_generated: false,
+            chunks: alloc::vec![
+                DiffChunk {
+                    old_start: 10,
+                    old_lines: 1,
+                    new_start: 10,
+                    new_lines: 1,
+                    header: String::from("@@ -10,1 +10,1 @@"),
+                    lines: alloc::vec![mk_line(DiffLineKind::Context, Some(10), Some(10), "hunk1")],
+                },
+                DiffChunk {
+                    old_start: 950,
+                    old_lines: 1,
+                    new_start: 950,
+                    new_lines: 1,
+                    header: String::from("@@ -950,1 +950,1 @@"),
+                    lines: alloc::vec![mk_line(DiffLineKind::Add, None, Some(950), "hunk2")],
+                },
+            ],
+            chunks_loaded: true,
+        });
+        let mut exp = FileExpandedState {
+            new_total_lines: Some(960),
+            ..FileExpandedState::default()
+        };
+        exp.new_lines.insert_response(new_lines, true);
+
+        let before = merge_chunks_for_file(&file, Some(&exp));
+        let mid_gap = before[1].before_gap.unwrap();
+        let mid_bounds = mid_gap.line_bounds(false).unwrap();
+        assert_eq!(mid_bounds.start, 11);
+
+        // Full-gap expand anchor (`GapStartLine`) becomes ready only after gap lines materialize,
+        // and widens progressive windows if line 11 + gap push past CHUNK_WINDOW_STEP_LINES.
+        let full_gap_anchor = ContextScrollAnchor::GapStartLine {
+            target_line: mid_bounds.start,
+            viewport_offset: 140.0,
+            use_old: false,
+        };
+        assert!(!merged_chunks_contains_line(&before, false, 11));
+        assert!(!context_anchor_is_ready(
+            full_gap_anchor,
+            &file,
+            &before,
+            Some(&exp)
+        ));
+        assert!(!merged_chunks_all_gaps_expanded(&file, &before, Some(&exp)));
+
+        exp.manual_slices.push(mid_gap.as_full_slice().slice);
+        let after_mid = merge_chunks_for_file(&file, Some(&exp));
+        assert!(merged_chunks_contains_line(&after_mid, false, 11));
+        assert!(context_anchor_is_ready(
+            full_gap_anchor,
+            &file,
+            &after_mid,
+            Some(&exp)
+        ));
+
+        // Partial `SurvivingBar` anchor pushed past `visible_line_limit = 300` (with total >
+        // `LARGE_FILE_WINDOW_THRESHOLD = 600`) widens the window to cover the surviving bar.
+        let mut partial_exp = FileExpandedState {
+            new_total_lines: Some(960),
+            ..FileExpandedState::default()
+        };
+        partial_exp.new_lines = exp.new_lines.clone();
+        partial_exp
+            .manual_slices
+            .push(mid_gap.take_from_edge(ExpandEdge::FromStart, 650).slice);
+        let after_partial = merge_chunks_for_file(&file, Some(&partial_exp));
+        let surviving_anchor = ContextScrollAnchor::SurvivingBar {
+            expected_gap: GapBounds {
+                start: 661,
+                end: 949,
+            },
+            edge: ExpandEdge::FromStart,
+            viewport_offset: 200.0,
+        };
+        assert_eq!(
+            required_window_limit_for_context_anchor(
+                surviving_anchor,
+                &after_partial,
+                DiffViewMode::Unified,
+                CHUNK_WINDOW_STEP_LINES,
+            ),
+            Some(after_partial.iter().map(|mc| mc.lines.len()).sum())
+        );
+
+        // `ExpandEntireFile` waits until every gap (top, middle, trailing) is expanded.
+        let expand_file_anchor = ContextScrollAnchor::FocalLine {
+            tab_anchor: TabScrollAnchor {
+                target_tab: MarkdownTab::Code,
+                source_line: Some(360),
+                viewport_offset: 240.0,
+                fallback_ratio: 0.5,
+            },
+            distance_limit: RestoreDistanceLimit::Bounded(MAX_NEAREST_LINE_DISTANCE),
+            expect_collapsed: false,
+        };
+        assert!(!context_anchor_is_ready(
+            expand_file_anchor,
+            &file,
+            &after_mid,
+            Some(&exp)
+        ));
+        exp.expand_entire_file = true;
+        let expanded_all = merge_chunks_for_file(&file, Some(&exp));
+        assert!(merged_chunks_all_gaps_expanded(
+            &file,
+            &expanded_all,
+            Some(&exp)
+        ));
+        assert!(context_anchor_is_ready(
+            expand_file_anchor,
+            &file,
+            &expanded_all,
+            Some(&exp)
+        ));
+
+        // `CollapseManualContext` clears manual gaps and uses `Unbounded` matching so a focal
+        // line inside the collapsed middle gap snaps to the nearest surviving hunk row.
+        let collapse_anchor = ContextScrollAnchor::FocalLine {
+            tab_anchor: TabScrollAnchor {
+                target_tab: MarkdownTab::Code,
+                source_line: Some(350),
+                viewport_offset: 220.0,
+                fallback_ratio: 0.5,
+            },
+            distance_limit: RestoreDistanceLimit::Unbounded,
+            expect_collapsed: true,
+        };
+        assert!(!context_anchor_is_ready(
+            collapse_anchor,
+            &file,
+            &expanded_all,
+            Some(&exp)
+        ));
+        exp.expand_entire_file = false;
+        exp.manual_slices.clear();
+        let collapsed = merge_chunks_for_file(&file, Some(&exp));
+        assert!(context_anchor_is_ready(
+            collapse_anchor,
+            &file,
+            &collapsed,
+            Some(&exp)
+        ));
     }
 
     /// Builds a minimal [`JjCommentThread`] for inline visibility tests.

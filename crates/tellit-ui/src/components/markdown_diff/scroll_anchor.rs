@@ -22,6 +22,24 @@ pub const MAX_NEAREST_LINE_DISTANCE: u32 = 40;
 /// Maximum line drift allowed before a line-targeted tab switch (such as pressing `c`) overrides the captured line.
 pub const TARGET_LINE_OVERRIDE_THRESHOLD: u32 = 15;
 
+/// Maximum line distance allowed when matching a destination element during scroll restoration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreDistanceLimit {
+    /// Rejects candidate elements farther than the given number of source lines.
+    Bounded(u32),
+    /// Accepts the nearest surviving element regardless of line distance (used when collapsing context).
+    Unbounded,
+}
+
+impl RestoreDistanceLimit {
+    const fn allows(self, distance: u32) -> bool {
+        match self {
+            Self::Bounded(max_dist) => distance <= max_dist,
+            Self::Unbounded => true,
+        }
+    }
+}
+
 /// Scroll anchor captured immediately before switching a Markdown card to `target_tab`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TabScrollAnchor {
@@ -222,6 +240,13 @@ struct VisibleCardFocus {
     focal_y: f64,
 }
 
+/// Returns `true` when the card body has scrolled above `.diff-main`'s sticky header / top edge.
+#[must_use]
+pub fn is_scrolled_into_card(geom: ViewportGeometry) -> bool {
+    let visible_top = geom.main_top.max(geom.header_bottom);
+    geom.body_top < visible_top - 1.0
+}
+
 fn compute_visible_card_focus(geom: ViewportGeometry) -> Option<VisibleCardFocus> {
     let visible_top = geom.main_top.max(geom.header_bottom);
     let card_vis_top = visible_top.max(geom.body_top);
@@ -230,8 +255,7 @@ fn compute_visible_card_focus(geom: ViewportGeometry) -> Option<VisibleCardFocus
         return None;
     }
 
-    let scrolled_into_card = geom.body_top < visible_top - 1.0;
-    let focal_y = if scrolled_into_card {
+    let focal_y = if is_scrolled_into_card(geom) {
         card_vis_top + (card_vis_bottom - card_vis_top) * FOCAL_VIEWPORT_FRACTION
     } else {
         card_vis_top
@@ -369,13 +393,34 @@ pub fn select_restore_candidate(
     best
 }
 
-/// Computes the target `.diff-main.scroll_top` to restore `anchor` in the destination view.
+/// Computes the target `.diff-main.scroll_top` to restore `anchor` in the destination view,
+/// enforcing `MAX_NEAREST_LINE_DISTANCE`.
+#[cfg(test)]
 #[must_use]
 pub fn compute_restore_scroll_plan(
     anchor: TabScrollAnchor,
     current_scroll_top: f64,
     geom: ViewportGeometry,
     candidates: &[LineAnchorCandidate],
+) -> Option<RestoreScrollPlan> {
+    compute_restore_scroll_plan_with_limit(
+        anchor,
+        current_scroll_top,
+        geom,
+        candidates,
+        RestoreDistanceLimit::Bounded(MAX_NEAREST_LINE_DISTANCE),
+    )
+}
+
+/// Computes the target `.diff-main.scroll_top` to restore `anchor` in the destination view while
+/// honoring `distance_limit` when matching a destination line element.
+#[must_use]
+pub fn compute_restore_scroll_plan_with_limit(
+    anchor: TabScrollAnchor,
+    current_scroll_top: f64,
+    geom: ViewportGeometry,
+    candidates: &[LineAnchorCandidate],
+    distance_limit: RestoreDistanceLimit,
 ) -> Option<RestoreScrollPlan> {
     let body_height = geom.body_bottom - geom.body_top;
     if body_height <= 0.0 {
@@ -386,7 +431,7 @@ pub fn compute_restore_scroll_plan(
 
     if let Some(target_line) = anchor.source_line
         && let Some((idx, cand, dist)) = select_restore_candidate(candidates, target_line)
-        && dist <= MAX_NEAREST_LINE_DISTANCE
+        && distance_limit.allows(dist)
     {
         let target_y = compute_restore_target_y(cand, target_line);
         let target_scroll_top = (current_scroll_top + (target_y - desired_y)).max(0.0);
@@ -404,14 +449,35 @@ pub fn compute_restore_scroll_plan(
     })
 }
 
-/// Returns the expanded `visible_line_limit` required to render `target_line` in `Code` mode,
-/// or `None` if windowing is inactive or `target_line` already lies inside `current_limit`.
+/// Returns the expanded `visible_line_limit` required to render `target_line` in `Code` mode
+/// within `MAX_NEAREST_LINE_DISTANCE`, or `None` if windowing is inactive or `target_line` already
+/// lies inside `current_limit`.
 #[must_use]
 pub fn required_window_limit_for_line(
     merged_chunks: &[MergedChunk],
     mode: DiffViewMode,
     current_limit: usize,
     target_line: u32,
+) -> Option<usize> {
+    required_window_limit_for_line_with_limit(
+        merged_chunks,
+        mode,
+        current_limit,
+        target_line,
+        RestoreDistanceLimit::Bounded(MAX_NEAREST_LINE_DISTANCE),
+    )
+}
+
+/// Returns the expanded `visible_line_limit` required to render the candidate nearest
+/// `target_line` in `Code` mode under `distance_limit`, or `None` if windowing is inactive or the
+/// matched row already lies inside `current_limit`.
+#[must_use]
+pub fn required_window_limit_for_line_with_limit(
+    merged_chunks: &[MergedChunk],
+    mode: DiffViewMode,
+    current_limit: usize,
+    target_line: u32,
+    distance_limit: RestoreDistanceLimit,
 ) -> Option<usize> {
     let total_merged_lines: usize = merged_chunks.iter().map(|mc| mc.lines.len()).sum();
     if total_merged_lines <= LARGE_FILE_WINDOW_THRESHOLD {
@@ -462,7 +528,7 @@ pub fn required_window_limit_for_line(
 
     let total_rows = row_idx;
     let (dist, best_row) = best_match?;
-    if dist > MAX_NEAREST_LINE_DISTANCE {
+    if !distance_limit.allows(dist) {
         return None;
     }
     let lookahead = CHUNK_WINDOW_STEP_LINES / 3;
@@ -660,6 +726,12 @@ pub fn clear_chunk_content_visibility_overrides(card_el: &web_sys::Element) {
     }
 }
 
+/// Returns `true` when `card_el`'s body has scrolled past `.diff-main`'s sticky header / top edge.
+#[must_use]
+pub fn is_card_scrolled_into_view(card_el: &web_sys::Element) -> bool {
+    measure_card_geometry(card_el).is_some_and(|(_, geom)| is_scrolled_into_card(geom))
+}
+
 /// Captures the current scroll anchor for `card_el` before transitioning `current_tab -> target_tab`.
 #[must_use]
 pub fn capture_tab_scroll_anchor(
@@ -792,7 +864,8 @@ fn nudge_focused_comment_form(card_el: &web_sys::Element, main_el: &web_sys::Ele
     }
 }
 
-/// Applies `anchor` to `.diff-main.scroll_top` once the destination tab DOM has mounted.
+/// Applies `anchor` to `.diff-main.scroll_top` once the destination tab DOM has mounted,
+/// enforcing `MAX_NEAREST_LINE_DISTANCE`.
 ///
 /// Returns [`Some`] when `Code` chunks had `content-visibility: auto` temporarily overridden so
 /// the caller can release the override and re-verify alignment on the next animation frame.
@@ -800,6 +873,21 @@ fn nudge_focused_comment_form(card_el: &web_sys::Element, main_el: &web_sys::Ele
 pub fn restore_tab_scroll_anchor(
     card_el: &web_sys::Element,
     anchor: TabScrollAnchor,
+) -> Option<CodeRestoreFollowUp> {
+    restore_tab_scroll_anchor_with_limit(
+        card_el,
+        anchor,
+        RestoreDistanceLimit::Bounded(MAX_NEAREST_LINE_DISTANCE),
+    )
+}
+
+/// Applies `anchor` to `.diff-main.scroll_top` once the destination DOM has mounted, enforcing
+/// `distance_limit` when matching line candidates.
+#[must_use]
+pub fn restore_tab_scroll_anchor_with_limit(
+    card_el: &web_sys::Element,
+    anchor: TabScrollAnchor,
+    distance_limit: RestoreDistanceLimit,
 ) -> Option<CodeRestoreFollowUp> {
     let forced_chunks =
         anchor.target_tab == MarkdownTab::Code && force_chunks_content_visibility_visible(card_el);
@@ -814,8 +902,13 @@ pub fn restore_tab_scroll_anchor(
     let candidates: Vec<LineAnchorCandidate> = dom_candidates.iter().map(|(_, c)| *c).collect();
     let current_scroll_top = f64::from(main_el.scroll_top());
 
-    let Some(plan) = compute_restore_scroll_plan(anchor, current_scroll_top, geom, &candidates)
-    else {
+    let Some(plan) = compute_restore_scroll_plan_with_limit(
+        anchor,
+        current_scroll_top,
+        geom,
+        &candidates,
+        distance_limit,
+    ) else {
         if forced_chunks {
             clear_chunk_content_visibility_overrides(card_el);
         }
@@ -1230,5 +1323,105 @@ mod tests {
         assert!(!should_nudge_focused_element(false, false, true));
         // Active comment composer inside the card body does nudge.
         assert!(should_nudge_focused_element(true, false, true));
+    }
+
+    #[test]
+    fn bounded_and_unbounded_restore_limits_handle_far_hunk_collapses() {
+        // Card header at top vs scrolled inside card body.
+        assert!(!is_scrolled_into_card(base_geom(90.0, 890.0)));
+        assert!(!is_scrolled_into_card(base_geom(140.0, 940.0)));
+        assert!(is_scrolled_into_card(base_geom(88.0, 888.0)));
+        assert!(is_scrolled_into_card(base_geom(-400.0, 1600.0)));
+
+        // After collapsing expanded context, user was at line 500 and nearest surviving hunk is
+        // at line 50 (450 lines away > MAX_NEAREST_LINE_DISTANCE = 40).
+        let geom = base_geom(-400.0, 1600.0);
+        let surviving_hunk = LineAnchorCandidate {
+            start_line: 45,
+            end_line: 50,
+            top: 120.0,
+            bottom: 140.0,
+        };
+        let anchor = TabScrollAnchor {
+            target_tab: MarkdownTab::Code,
+            source_line: Some(500),
+            viewport_offset: 250.0,
+            fallback_ratio: 0.5,
+        };
+
+        let bounded = compute_restore_scroll_plan_with_limit(
+            anchor,
+            1000.0,
+            geom,
+            &[surviving_hunk],
+            RestoreDistanceLimit::Bounded(MAX_NEAREST_LINE_DISTANCE),
+        )
+        .unwrap();
+        assert_eq!(bounded.matched_index, None);
+
+        let unbounded = compute_restore_scroll_plan_with_limit(
+            anchor,
+            1000.0,
+            geom,
+            &[surviving_hunk],
+            RestoreDistanceLimit::Unbounded,
+        )
+        .unwrap();
+        assert_eq!(unbounded.matched_index, Some(0));
+        // desired_y = 50 + 250 = 300; target_y = bottom(140) because 500 >= 50; delta = -160 -> 840.
+        assert!((unbounded.target_scroll_top - 840.0).abs() < 1e-6);
+
+        // Large file window helper honors distance limits too: hunk line 700 sits at row 699
+        // (> CHUNK_WINDOW_STEP_LINES = 300, total > LARGE_FILE_WINDOW_THRESHOLD = 600), while user
+        // collapsed from line 1100 (distance 400).
+        let hunk_lines: Vec<DiffLine> = (1..=700)
+            .map(|n| DiffLine {
+                kind: DiffLineKind::Add,
+                content: alloc::format!("hunk line {n}"),
+                old_line_number: None,
+                new_line_number: Some(n),
+                syntax_spans: Vec::new(),
+                word_diff: Vec::new(),
+            })
+            .collect();
+        let file = Arc::new(DiffFile {
+            path: String::from("src/large.rs"),
+            old_path: None,
+            status: FileStatus::Added,
+            additions: 700,
+            deletions: 0,
+            is_generated: false,
+            chunks: alloc::vec![DiffChunk {
+                old_start: 0,
+                old_lines: 0,
+                new_start: 1,
+                new_lines: 700,
+                header: String::from("@@ -0,0 +1,700 @@"),
+                lines: hunk_lines,
+            }],
+            chunks_loaded: true,
+        });
+        let chunks = crate::components::text_diff::expanded::merge_chunks_for_file(&file, None);
+
+        assert_eq!(
+            required_window_limit_for_line_with_limit(
+                &chunks,
+                DiffViewMode::Unified,
+                CHUNK_WINDOW_STEP_LINES,
+                1100,
+                RestoreDistanceLimit::Bounded(MAX_NEAREST_LINE_DISTANCE),
+            ),
+            None
+        );
+        assert_eq!(
+            required_window_limit_for_line_with_limit(
+                &chunks,
+                DiffViewMode::Unified,
+                CHUNK_WINDOW_STEP_LINES,
+                1100,
+                RestoreDistanceLimit::Unbounded,
+            ),
+            Some(700)
+        );
     }
 }

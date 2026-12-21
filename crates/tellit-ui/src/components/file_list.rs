@@ -4,12 +4,14 @@ extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use leptos::prelude::*;
 use tellit_types::{DiffFile, FileStatus};
 use wasm_bindgen::JsCast;
 use web_sys::HtmlInputElement;
+
+use crate::components::viewed_check::{ViewedCheckButton, ViewedCheckState};
 
 /// Lightweight file metadata retained by the sidebar file tree without cloning diff chunks.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -151,39 +153,64 @@ fn collect_dir_paths(node: &FileTreeNode, out: &mut Vec<String>) {
     }
 }
 
-/// Computes which directory paths have every descendant file marked reviewed.
+#[derive(Debug, Clone, Copy, Default)]
+struct ReviewedCounts {
+    viewed: usize,
+    total: usize,
+}
+
+/// Computes the viewed state (`Unchecked`, `Partial`, or `Checked`) for a directory node.
+#[cfg(test)]
 #[must_use]
-pub fn get_reviewed_directory_paths(
+pub fn folder_viewed_state(
     node: &FileTreeNode,
     reviewed_files: &HashSet<String>,
-) -> HashSet<String> {
-    let mut out = HashSet::new();
-    visit_reviewed(node, reviewed_files, &mut out);
+) -> ViewedCheckState {
+    let counts = count_reviewed_files(node, reviewed_files, None);
+    ViewedCheckState::from_counts(counts.viewed, counts.total)
+}
+
+/// Computes the viewed state for every directory path under `node`.
+#[must_use]
+pub fn get_directory_viewed_states(
+    node: &FileTreeNode,
+    reviewed_files: &HashSet<String>,
+) -> HashMap<String, ViewedCheckState> {
+    let mut out = HashMap::new();
+    let _ = count_reviewed_files(node, reviewed_files, Some(&mut out));
     out
 }
 
-fn visit_reviewed(
+fn count_reviewed_files(
     node: &FileTreeNode,
     reviewed_files: &HashSet<String>,
-    out: &mut HashSet<String>,
-) -> bool {
+    mut out: Option<&mut HashMap<String, ViewedCheckState>>,
+) -> ReviewedCounts {
     if let Some(ref file) = node.file {
-        return reviewed_files.contains(&file.path);
+        return ReviewedCounts {
+            viewed: usize::from(reviewed_files.contains(&file.path)),
+            total: 1,
+        };
     }
     if !node.is_directory || node.children.is_empty() {
-        return false;
+        return ReviewedCounts::default();
     }
-    let mut all_done = true;
+    let mut counts = ReviewedCounts::default();
     for child in &node.children {
-        // Must visit every subtree so nested reviewed directories are recorded even when a sibling is unreviewed.
-        if !visit_reviewed(child, reviewed_files, out) {
-            all_done = false;
-        }
+        // Visit every subtree so nested directories get accurate states even when a sibling differs.
+        let sub = count_reviewed_files(child, reviewed_files, out.as_deref_mut());
+        counts.viewed += sub.viewed;
+        counts.total += sub.total;
     }
-    if all_done && !node.path.is_empty() {
-        out.insert(node.path.clone());
+    if !node.path.is_empty()
+        && let Some(map) = out
+    {
+        map.insert(
+            node.path.clone(),
+            ViewedCheckState::from_counts(counts.viewed, counts.total),
+        );
     }
-    all_done
+    counts
 }
 
 /// Filters `node` by case-insensitive substring match against `query`.
@@ -241,9 +268,9 @@ pub fn status_badge_class(status: tellit_types::FileStatus) -> &'static str {
 
 struct TreeRenderCtx<'a> {
     expanded_dirs: RwSignal<HashSet<String>>,
-    reviewed_dirs: &'a HashSet<String>,
+    dir_states: &'a HashMap<String, ViewedCheckState>,
     reviewed_files: &'a HashSet<String>,
-    comment_counts: &'a std::collections::HashMap<String, usize>,
+    comment_counts: &'a HashMap<String, usize>,
     selected_file_path: Option<&'a str>,
     on_select_file: Callback<String>,
     on_toggle_reviewed: Callback<String>,
@@ -258,7 +285,12 @@ fn render_tree_node(node: FileTreeNode, depth: usize, ctx: &TreeRenderCtx<'_>) -
         let expanded_dirs = ctx.expanded_dirs;
         let on_toggle_folder_reviewed = ctx.on_toggle_folder_reviewed;
         let is_expanded = dir_path.is_empty() || expanded_dirs.with(|set| set.contains(&dir_path));
-        let is_reviewed = ctx.reviewed_dirs.contains(&dir_path);
+        let dir_state = ctx
+            .dir_states
+            .get(&dir_path)
+            .copied()
+            .unwrap_or(ViewedCheckState::Unchecked);
+        let is_reviewed = dir_state == ViewedCheckState::Checked;
         let padding_px = depth * 14 + 12;
 
         let children_views = if is_expanded {
@@ -280,6 +312,12 @@ fn render_tree_node(node: FileTreeNode, depth: usize, ctx: &TreeRenderCtx<'_>) -
                 {(!node.name.is_empty()).then(|| {
                     let dir_name = node.name.clone();
                     let dir_title = dir_name.clone();
+                    let label_text = if is_reviewed {
+                        String::from("Mark folder files as not viewed")
+                    } else {
+                        String::from("Mark folder files as viewed")
+                    };
+                    let next_viewed = dir_state.next_mark_viewed();
                     view! {
                     <div
                         class={if is_reviewed {
@@ -297,21 +335,14 @@ fn render_tree_node(node: FileTreeNode, depth: usize, ctx: &TreeRenderCtx<'_>) -
                         }
                     >
                         <span class="chevron">{if is_expanded { "▾" } else { "▸" }}</span>
-                        <input
-                            type="checkbox"
-                            class="file-checkbox"
-                            prop:checked=is_reviewed
-                            title={if is_reviewed {
-                                "Mark folder files as not viewed"
-                            } else {
-                                "Mark folder files as viewed"
-                            }}
-                            on:click=move |ev| {
-                                ev.stop_propagation();
-                            }
-                            on:change=move |_| {
-                                on_toggle_folder_reviewed.run((dir_path_check.clone(), !is_reviewed));
-                            }
+                        <ViewedCheckButton
+                            state=dir_state
+                            aria_label=label_text.clone()
+                            title=label_text
+                            stop_propagation=true
+                            on_toggle=Callback::new(move |()| {
+                                on_toggle_folder_reviewed.run((dir_path_check.clone(), next_viewed));
+                            })
                         />
                         <span class="file-tree-dir__name" title=dir_title>{dir_name}</span>
                     </div>
@@ -331,6 +362,12 @@ fn render_tree_node(node: FileTreeNode, depth: usize, ctx: &TreeRenderCtx<'_>) -
     let on_select_file = ctx.on_select_file;
     let on_toggle_reviewed = ctx.on_toggle_reviewed;
     let is_reviewed = ctx.reviewed_files.contains(&file_path);
+    let file_state = ViewedCheckState::from_bool(is_reviewed);
+    let file_check_label = if is_reviewed {
+        String::from("Mark as not viewed")
+    } else {
+        String::from("Mark as viewed")
+    };
     let is_selected = ctx.selected_file_path == Some(file_path.as_str());
     let comment_count = ctx.comment_counts.get(&file_path).copied().unwrap_or(0);
     let padding_px = depth * 14 + 12;
@@ -349,17 +386,14 @@ fn render_tree_node(node: FileTreeNode, depth: usize, ctx: &TreeRenderCtx<'_>) -
             title=file_path.clone()
             on:click=move |_| on_select_file.run(file_path_click.clone())
         >
-            <input
-                type="checkbox"
-                class="file-checkbox"
-                prop:checked=is_reviewed
-                title={if is_reviewed { "Mark as not viewed" } else { "Mark as viewed" }}
-                on:click=move |ev| {
-                    ev.stop_propagation();
-                }
-                on:change=move |_| {
+            <ViewedCheckButton
+                state=file_state
+                aria_label=file_check_label.clone()
+                title=file_check_label
+                stop_propagation=true
+                on_toggle=Callback::new(move |()| {
                     on_toggle_reviewed.run(file_path_check.clone());
-                }
+                })
             />
             <span class=status_badge_class(file.status)>{file.status.short_code()}</span>
             <span class="file-tree-row__name">{node.name}</span>
@@ -490,10 +524,10 @@ pub fn FileList(
                     let selected = selected_file_path.get();
 
                     let p_tree = primary_tree.with(|tree| filter_file_tree(tree, &query));
-                    let p_reviewed_dirs = get_reviewed_directory_paths(&p_tree, &reviewed);
+                    let p_dir_states = get_directory_viewed_states(&p_tree, &reviewed);
                     let p_ctx = TreeRenderCtx {
                         expanded_dirs,
-                        reviewed_dirs: &p_reviewed_dirs,
+                        dir_states: &p_dir_states,
                         reviewed_files: &reviewed,
                         comment_counts: &counts,
                         selected_file_path: selected.as_deref(),
@@ -509,10 +543,10 @@ pub fn FileList(
 
                     let g_count = generated_files.with(Vec::len);
                     let g_tree = generated_tree.with(|tree| filter_file_tree(tree, &query));
-                    let g_reviewed_dirs = get_reviewed_directory_paths(&g_tree, &reviewed);
+                    let g_dir_states = get_directory_viewed_states(&g_tree, &reviewed);
                     let g_ctx = TreeRenderCtx {
                         expanded_dirs,
-                        reviewed_dirs: &g_reviewed_dirs,
+                        dir_states: &g_dir_states,
                         reviewed_files: &reviewed,
                         comment_counts: &counts,
                         selected_file_path: selected.as_deref(),
@@ -613,11 +647,52 @@ mod tests {
         assert_eq!(tree.children[0].children.len(), 2);
 
         let mut reviewed = HashSet::new();
+        assert_eq!(
+            folder_viewed_state(&tree.children[0], &reviewed),
+            ViewedCheckState::Unchecked
+        );
+        assert_eq!(
+            get_directory_viewed_states(&tree, &reviewed).get("crates/tellit-ui/src"),
+            Some(&ViewedCheckState::Unchecked)
+        );
+
         reviewed.insert(String::from("crates/tellit-ui/src/lib.rs"));
-        assert!(get_reviewed_directory_paths(&tree, &reviewed).is_empty());
+        assert_eq!(
+            folder_viewed_state(&tree.children[0], &reviewed),
+            ViewedCheckState::Partial
+        );
+        assert_eq!(
+            get_directory_viewed_states(&tree, &reviewed).get("crates/tellit-ui/src"),
+            Some(&ViewedCheckState::Partial)
+        );
 
         reviewed.insert(String::from("crates/tellit-ui/src/api.rs"));
-        assert!(get_reviewed_directory_paths(&tree, &reviewed).contains("crates/tellit-ui/src"));
+        assert_eq!(
+            folder_viewed_state(&tree.children[0], &reviewed),
+            ViewedCheckState::Checked
+        );
+        assert_eq!(
+            get_directory_viewed_states(&tree, &reviewed).get("crates/tellit-ui/src"),
+            Some(&ViewedCheckState::Checked)
+        );
+    }
+
+    /// Verifies nested directory viewed states stay accurate when sibling subtrees differ.
+    #[test]
+    fn nested_folder_viewed_states_distinguish_unchecked_partial_and_checked() {
+        let files = vec![
+            sample_file("crates/a/one.rs"),
+            sample_file("crates/a/two.rs"),
+            sample_file("crates/b/only.rs"),
+        ];
+        let tree = build_file_tree(&files);
+        let mut reviewed = HashSet::new();
+        reviewed.insert(String::from("crates/b/only.rs"));
+
+        let states = get_directory_viewed_states(&tree, &reviewed);
+        assert_eq!(states.get("crates"), Some(&ViewedCheckState::Partial));
+        assert_eq!(states.get("crates/a"), Some(&ViewedCheckState::Unchecked));
+        assert_eq!(states.get("crates/b"), Some(&ViewedCheckState::Checked));
     }
 
     #[test]

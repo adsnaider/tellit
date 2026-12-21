@@ -15,6 +15,7 @@ use crate::components::file_list::status_badge_class;
 use crate::components::is_plain_primary_click;
 use crate::components::text_diff::expanded::ExpandedLinesMap;
 use crate::components::text_diff::{TextDiffCard, thread_matches_file};
+use crate::components::viewed_check::{ViewedCheckButton, ViewedCheckState};
 use crate::route::{AppRoute, COMMIT_MESSAGE_PATH, RouteQuery};
 use crate::state::{self, AutoCollapseReason, DiffViewMode};
 use crate::{DiffCardCallbacks, FileCardSlot};
@@ -369,12 +370,25 @@ pub fn ChangeOverview(
                                         }
                                     >
                                         <span class="overview-col-viewed">
-                                            <input
-                                                type="checkbox"
-                                                class="file-checkbox"
-                                                aria-label="Mark file as viewed"
-                                                prop:checked=move || is_viewed.get()
-                                                on:change=move |_| callbacks.on_toggle_viewed.run(path_for_toggle_viewed.clone())
+                                            <ViewedCheckButton
+                                                state=Signal::derive(move || ViewedCheckState::from_bool(is_viewed.get()))
+                                                aria_label=Signal::derive(move || {
+                                                    if is_viewed.get() {
+                                                        String::from("Mark file as not viewed")
+                                                    } else {
+                                                        String::from("Mark file as viewed")
+                                                    }
+                                                })
+                                                title=Signal::derive(move || {
+                                                    if is_viewed.get() {
+                                                        String::from("Mark as not viewed")
+                                                    } else {
+                                                        String::from("Mark as viewed")
+                                                    }
+                                                })
+                                                on_toggle=Callback::new(move |()| {
+                                                    callbacks.on_toggle_viewed.run(path_for_toggle_viewed.clone());
+                                                })
                                             />
                                         </span>
 

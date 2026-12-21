@@ -35,6 +35,7 @@ use crate::components::markdown_diff::scroll_anchor::{
     restore_tab_scroll_anchor_with_limit, switch_markdown_tab,
 };
 use crate::components::markdown_diff::{MarkdownPreviewBody, MarkdownTab};
+use crate::components::viewed_check::{ViewedCheckIndicator, ViewedCheckState};
 use crate::state::{self, AutoCollapseReason, DiffViewMode};
 
 use expanded::{
@@ -2051,15 +2052,34 @@ pub fn TextDiffCard(
                         </>
                     })}
 
-                    <label class="viewed-toggle" title="Toggle viewed (v)">
-                        <input
-                            type="checkbox"
-                            class="file-checkbox"
-                            prop:checked=move || is_viewed_sig.get()
-                            on:change=move |_| on_toggle_viewed.run(path_toggle_viewed.clone())
+                    <button
+                        type="button"
+                        role="checkbox"
+                        class=move || {
+                            if is_viewed_sig.get() {
+                                "viewed-toggle viewed-toggle--checked"
+                            } else {
+                                "viewed-toggle"
+                            }
+                        }
+                        aria-checked=move || {
+                            ViewedCheckState::from_bool(is_viewed_sig.get()).aria_checked()
+                        }
+                        aria-label=move || {
+                            if is_viewed_sig.get() {
+                                "Mark file as not viewed"
+                            } else {
+                                "Mark file as viewed"
+                            }
+                        }
+                        title="Toggle viewed (v)"
+                        on:click=move |_| on_toggle_viewed.run(path_toggle_viewed.clone())
+                    >
+                        <ViewedCheckIndicator
+                            state=Signal::derive(move || ViewedCheckState::from_bool(is_viewed_sig.get()))
                         />
                         <span>"Viewed"</span>
-                    </label>
+                    </button>
 
                     {single_file_header.map(|nav| {
                         let next_path = path_viewed_and_next.clone();

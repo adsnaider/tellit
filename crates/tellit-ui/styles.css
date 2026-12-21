@@ -1177,11 +1177,82 @@ button {
   flex-shrink: 0;
 }
 
-.file-checkbox {
-  margin: 0;
-  accent-color: var(--color-accent-bright);
+.viewed-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--color-text-muted);
   cursor: pointer;
   flex-shrink: 0;
+}
+
+.viewed-check:focus-visible,
+button.viewed-toggle:focus-visible {
+  outline: 2px solid var(--color-info);
+  outline-offset: 1px;
+}
+
+.viewed-check__circle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  border-radius: 999px;
+  border: 1.5px solid var(--color-text-muted);
+  background-color: transparent;
+  color: var(--color-text-muted);
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.viewed-check__icon {
+  display: block;
+}
+
+.viewed-check__icon--preview {
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+.viewed-check:hover .viewed-check__circle,
+.viewed-check:focus-visible .viewed-check__circle,
+button.viewed-toggle:hover .viewed-check__circle,
+button.viewed-toggle:focus-visible .viewed-check__circle {
+  border-color: var(--color-accent-bright);
+  color: var(--color-accent-bright);
+}
+
+.viewed-check:hover .viewed-check__icon--preview,
+.viewed-check:focus-visible .viewed-check__icon--preview,
+button.viewed-toggle:hover .viewed-check__icon--preview,
+button.viewed-toggle:focus-visible .viewed-check__icon--preview {
+  opacity: 0.75;
+}
+
+.viewed-check__circle--checked,
+.viewed-check:hover .viewed-check__circle--checked,
+.viewed-check:focus-visible .viewed-check__circle--checked,
+button.viewed-toggle:hover .viewed-check__circle--checked,
+button.viewed-toggle:focus-visible .viewed-check__circle--checked {
+  background-color: var(--color-accent-bright);
+  border-color: var(--color-accent-bright);
+  color: var(--color-bg-primary);
+}
+
+.viewed-check__circle--partial,
+.viewed-check:hover .viewed-check__circle--partial,
+.viewed-check:focus-visible .viewed-check__circle--partial,
+button.viewed-toggle:hover .viewed-check__circle--partial,
+button.viewed-toggle:focus-visible .viewed-check__circle--partial {
+  border-color: var(--color-accent-bright);
+  background-color: color-mix(in srgb, var(--color-accent-bright) 14%, transparent);
+  color: var(--color-accent-bright);
 }
 
 .file-status {
@@ -1427,6 +1498,26 @@ button {
   font-size: 12px;
   color: var(--color-text-secondary);
   cursor: pointer;
+}
+
+button.viewed-toggle {
+  padding: 2px 6px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.2;
+  transition: color 120ms ease, background-color 120ms ease, border-color 120ms ease;
+}
+
+button.viewed-toggle:hover {
+  background-color: var(--color-hover-bg);
+  color: var(--color-text-primary);
+}
+
+button.viewed-toggle--checked {
+  color: var(--color-accent-bright);
 }
 
 .pill-tag {

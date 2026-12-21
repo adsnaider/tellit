@@ -4418,50 +4418,20 @@ fn handle_global_keydown(ctx: AppCtx, ev: &KeyboardEvent) {
                 mode,
             );
         }
-        "]" if !files.is_empty() => {
+        "]" | "[" if !files.is_empty() => {
             ev.prevent_default();
-            if let Some(active_path) = ctx
-                .route
-                .with_untracked(|r| r.file_path().map(String::from))
-            {
-                let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
-                match resolve_single_file_step(&paths, &active_path, NavigationDirection::Next) {
-                    SingleFileNavTarget::File(path) => navigate_to_file(ctx, path, true),
-                    SingleFileNavTarget::Overview => navigate_to_overview(ctx),
-                }
+            let dir = if key == "]" {
+                NavigationDirection::Next
             } else {
-                let next_idx = ctx
-                    .selected_file_path
-                    .with_untracked(|sel| {
-                        sel.as_deref()
-                            .and_then(|p| files.iter().position(|f| f.path == p))
-                            .map(|i| (i + 1) % files.len())
-                    })
-                    .unwrap_or(0);
-                navigate_to_file(ctx, files[next_idx].path.clone(), true);
-            }
-        }
-        "[" if !files.is_empty() => {
-            ev.prevent_default();
-            if let Some(active_path) = ctx
+                NavigationDirection::Prev
+            };
+            let active_path = ctx
                 .route
-                .with_untracked(|r| r.file_path().map(String::from))
-            {
-                let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
-                match resolve_single_file_step(&paths, &active_path, NavigationDirection::Prev) {
-                    SingleFileNavTarget::File(path) => navigate_to_file(ctx, path, true),
-                    SingleFileNavTarget::Overview => navigate_to_overview(ctx),
-                }
-            } else {
-                let prev_idx = ctx
-                    .selected_file_path
-                    .with_untracked(|sel| {
-                        sel.as_deref()
-                            .and_then(|p| files.iter().position(|f| f.path == p))
-                            .map(|i| (i + files.len() - 1) % files.len())
-                    })
-                    .unwrap_or(files.len() - 1);
-                navigate_to_file(ctx, files[prev_idx].path.clone(), true);
+                .with_untracked(|r| r.file_path().map(String::from));
+            let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+            match resolve_single_file_step(&paths, active_path.as_deref(), dir) {
+                SingleFileNavTarget::File(path) => navigate_to_file(ctx, path, true),
+                SingleFileNavTarget::Overview => navigate_to_overview(ctx),
             }
         }
         "{" if !files.is_empty() => {

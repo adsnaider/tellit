@@ -86,14 +86,30 @@ pub fn compute_single_file_nav<S: AsRef<str>>(
     }
 }
 
-/// Resolves the target for a single-file `Prev` (`[`) or `Next` (`]`) navigation action.
+/// Resolves the target for a `Prev` (`[`) or `Next` (`]`) file navigation action.
+///
+/// When `active_path` is `None` (Change Overview), `Next` opens the first file and `Prev` opens
+/// the last file, or stays on Overview when `paths` is empty. When `active_path` is `Some(path)`
+/// (single-file view), stepping past either end returns to Overview.
 #[must_use]
 pub fn resolve_single_file_step<S: AsRef<str>>(
     paths: &[S],
-    target_path: &str,
+    active_path: Option<&str>,
     dir: NavigationDirection,
 ) -> SingleFileNavTarget {
-    compute_single_file_nav(paths, target_path).step_target(dir)
+    match active_path {
+        Some(target_path) => compute_single_file_nav(paths, target_path).step_target(dir),
+        None => {
+            let entry = match dir {
+                NavigationDirection::Next => paths.first(),
+                NavigationDirection::Prev => paths.last(),
+            };
+            match entry {
+                Some(p) => SingleFileNavTarget::File(String::from(p.as_ref())),
+                None => SingleFileNavTarget::Overview,
+            }
+        }
+    }
 }
 
 /// Focused single-file diff page (`/c/<change_id>/file/<encoded_path>`).
@@ -308,37 +324,73 @@ mod tests {
         assert_eq!(single.next_path, None);
         assert_eq!(single.position_label(), "1 / 1");
         assert_eq!(
-            resolve_single_file_step(&["only.rs"], "only.rs", NavigationDirection::Prev),
+            resolve_single_file_step(&["only.rs"], Some("only.rs"), NavigationDirection::Prev),
             SingleFileNavTarget::Overview
         );
         assert_eq!(
-            resolve_single_file_step(&["only.rs"], "only.rs", NavigationDirection::Next),
+            resolve_single_file_step(&["only.rs"], Some("only.rs"), NavigationDirection::Next),
             SingleFileNavTarget::Overview
         );
     }
 
+    /// Verifies single-file boundary and interior steps, plus entry from Change Overview.
     #[test]
     fn resolves_boundary_steps_to_overview_and_interior_steps_to_adjacent_files() {
         let files = ["Commit Message", "src/a.rs", "src/b.rs"];
 
         assert_eq!(
-            resolve_single_file_step(&files, "Commit Message", NavigationDirection::Prev),
+            resolve_single_file_step(&files, Some("Commit Message"), NavigationDirection::Prev),
             SingleFileNavTarget::Overview
         );
         assert_eq!(
-            resolve_single_file_step(&files, "Commit Message", NavigationDirection::Next),
+            resolve_single_file_step(&files, Some("Commit Message"), NavigationDirection::Next),
             SingleFileNavTarget::File(String::from("src/a.rs"))
         );
         assert_eq!(
-            resolve_single_file_step(&files, "src/b.rs", NavigationDirection::Prev),
+            resolve_single_file_step(&files, Some("src/b.rs"), NavigationDirection::Prev),
             SingleFileNavTarget::File(String::from("src/a.rs"))
         );
         assert_eq!(
-            resolve_single_file_step(&files, "src/b.rs", NavigationDirection::Next),
+            resolve_single_file_step(&files, Some("src/b.rs"), NavigationDirection::Next),
             SingleFileNavTarget::Overview
         );
         assert_eq!(
-            resolve_single_file_step(&files, "src/missing.rs", NavigationDirection::Next),
+            resolve_single_file_step(&files, Some("src/missing.rs"), NavigationDirection::Next),
+            SingleFileNavTarget::Overview
+        );
+    }
+
+    /// Verifies stepping from Change Overview always opens the first or last file.
+    #[test]
+    fn resolves_overview_steps_to_first_or_last_file() {
+        let files = ["Commit Message", "src/a.rs", "src/b.rs"];
+
+        assert_eq!(
+            resolve_single_file_step(&files, None, NavigationDirection::Next),
+            SingleFileNavTarget::File(String::from("Commit Message"))
+        );
+        assert_eq!(
+            resolve_single_file_step(&files, None, NavigationDirection::Prev),
+            SingleFileNavTarget::File(String::from("src/b.rs"))
+        );
+
+        let single = ["only.rs"];
+        assert_eq!(
+            resolve_single_file_step(&single, None, NavigationDirection::Next),
+            SingleFileNavTarget::File(String::from("only.rs"))
+        );
+        assert_eq!(
+            resolve_single_file_step(&single, None, NavigationDirection::Prev),
+            SingleFileNavTarget::File(String::from("only.rs"))
+        );
+
+        let empty: [&str; 0] = [];
+        assert_eq!(
+            resolve_single_file_step(&empty, None, NavigationDirection::Next),
+            SingleFileNavTarget::Overview
+        );
+        assert_eq!(
+            resolve_single_file_step(&empty, None, NavigationDirection::Prev),
             SingleFileNavTarget::Overview
         );
     }

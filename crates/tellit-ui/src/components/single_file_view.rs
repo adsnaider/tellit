@@ -15,7 +15,7 @@ use crate::components::keyboard::{NavigationDirection, adjacent_file_index};
 use crate::components::text_diff::expanded::ExpandedLinesMap;
 use crate::components::text_diff::{SingleFileHeaderProps, TextDiffCard};
 use crate::route::{AppRoute, RouteQuery};
-use crate::state::DiffViewMode;
+use crate::state::{ContentViewMode, DiffViewMode};
 use crate::{DiffCardCallbacks, FileCardSlot};
 
 /// Destination of a single-file `Prev` (`[`) or `Next` (`]`) step.
@@ -121,6 +121,8 @@ pub fn SingleFileView(
     #[prop(into)] ordered_file_slots: Signal<Vec<FileCardSlot>>,
     #[prop(into)] reviewed_files: Signal<HashSet<String>>,
     #[prop(into)] all_threads: Signal<Vec<JjCommentThread>>,
+    #[prop(into)] commit_description: Signal<Option<String>>,
+    #[prop(into)] content_mode: Signal<ContentViewMode>,
     #[prop(into)] diff_mode: Signal<DiffViewMode>,
     #[prop(into)] show_resolved_inline: Signal<bool>,
     #[prop(into)] expanded_lines: Signal<ExpandedLinesMap>,
@@ -187,9 +189,10 @@ pub fn SingleFileView(
                             file=slot.file
                             file_index=slot.file_index
                             commits=slot.commits
+                            commit_description=commit_description
                             drag_state=slot.drag_state
                             active_composer=slot.active_composer
-                            md_tab=slot.md_tab
+                            md_mode=slot.md_mode
                             md_full_ready=slot.md_full_ready
                             pending_md_scroll=slot.pending_md_scroll
                             is_near_viewport=slot.is_near_viewport
@@ -200,6 +203,7 @@ pub fn SingleFileView(
                             all_threads=all_threads
                             reviewed_files=reviewed_files
                             collapsed_files=empty_collapsed
+                            content_mode=content_mode
                             diff_mode=diff_mode
                             show_resolved_inline=show_resolved_inline
                             expanded_lines=expanded_lines
@@ -209,6 +213,7 @@ pub fn SingleFileView(
                             on_register_card=callbacks.on_register_card
                             on_unregister_card=callbacks.on_unregister_card
                             on_request_file_diff=callbacks.on_request_file_diff
+                            on_store_full_lines=callbacks.on_store_full_lines
                             on_window_expanded=callbacks.on_window_expanded
                             on_toggle_viewed=callbacks.on_toggle_viewed
                             on_toggle_collapse=noop_collapse

@@ -1,4 +1,4 @@
-//! Scroll-anchor capture and restoration when switching Markdown `Preview`, `Full`, and `Code` tabs.
+//! Scroll-anchor capture and restoration across Markdown `Preview` / `Code` and diff layout switches.
 
 extern crate alloc;
 
@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
-use crate::components::markdown_diff::MarkdownTab;
+use crate::components::markdown_diff::MarkdownRenderMode;
 use crate::components::text_diff::expanded::MergedChunk;
 use crate::components::text_diff::split::pair_side_by_side_rows;
 use crate::components::text_diff::{
@@ -40,11 +40,31 @@ impl RestoreDistanceLimit {
     }
 }
 
-/// Scroll anchor captured immediately before switching a Markdown card to `target_tab`.
+/// Rendered DOM surface targeted by a scroll anchor capture or restoration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollSurface {
+    /// Rendered Markdown DOM nodes annotated with `[data-md-line]`.
+    RenderedMarkdown,
+    /// Line-numbered code table rows (`tr[data-new-line], tr[data-old-line]`).
+    CodeLines,
+}
+
+impl ScrollSurface {
+    /// Maps a Markdown card's render mode to its DOM scroll surface.
+    #[must_use]
+    pub const fn for_markdown_mode(mode: MarkdownRenderMode) -> Self {
+        match mode {
+            MarkdownRenderMode::Preview => Self::RenderedMarkdown,
+            MarkdownRenderMode::Code => Self::CodeLines,
+        }
+    }
+}
+
+/// Scroll anchor captured immediately before switching a card to `target_surface`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TabScrollAnchor {
-    /// Destination tab that should consume and restore this anchor.
-    pub target_tab: MarkdownTab,
+    /// Destination DOM surface that should consume and restore this anchor.
+    pub target_surface: ScrollSurface,
     /// Estimated 1-based source line at the viewport focal point, if any.
     pub source_line: Option<u32>,
     /// Target offset in pixels from `.diff-main`'s top edge (clamped below the sticky header).
@@ -321,7 +341,7 @@ pub fn should_nudge_focused_element(in_card: bool, in_header: bool, in_comment_f
 pub fn capture_anchor_from_candidates(
     geom: ViewportGeometry,
     candidates: &[LineAnchorCandidate],
-    target_tab: MarkdownTab,
+    target_surface: ScrollSurface,
 ) -> Option<TabScrollAnchor> {
     let focus = compute_visible_card_focus(geom)?;
     let visible_top = focus.visible_top;
@@ -346,7 +366,7 @@ pub fn capture_anchor_from_candidates(
         };
         let viewport_offset = (raw_y - geom.main_top).clamp(min_offset, max_offset);
         return Some(TabScrollAnchor {
-            target_tab,
+            target_surface,
             source_line: Some(source_line),
             viewport_offset,
             fallback_ratio,
@@ -355,7 +375,7 @@ pub fn capture_anchor_from_candidates(
 
     let viewport_offset = (focal_y - geom.main_top).clamp(min_offset, max_offset);
     Some(TabScrollAnchor {
-        target_tab,
+        target_surface,
         source_line: None,
         viewport_offset,
         fallback_ratio,
@@ -561,9 +581,9 @@ fn measure_card_geometry(
     ))
 }
 
-fn parse_candidate_line_span(el: &web_sys::Element, tab: MarkdownTab) -> Option<(u32, u32)> {
-    match tab {
-        MarkdownTab::Code => el
+fn parse_candidate_line_span(el: &web_sys::Element, surface: ScrollSurface) -> Option<(u32, u32)> {
+    match surface {
+        ScrollSurface::CodeLines => el
             .get_attribute("data-new-line")
             .and_then(|s| s.parse::<u32>().ok())
             .or_else(|| {
@@ -571,7 +591,7 @@ fn parse_candidate_line_span(el: &web_sys::Element, tab: MarkdownTab) -> Option<
                     .and_then(|s| s.parse::<u32>().ok())
             })
             .map(|ln| (ln, ln)),
-        MarkdownTab::Preview | MarkdownTab::Full => el
+        ScrollSurface::RenderedMarkdown => el
             .get_attribute("data-md-line")
             .and_then(|s| s.parse::<u32>().ok())
             .map(|start| {
@@ -586,13 +606,13 @@ fn parse_candidate_line_span(el: &web_sys::Element, tab: MarkdownTab) -> Option<
 
 fn collect_dom_candidates_within(
     root_el: &web_sys::Element,
-    tab: MarkdownTab,
+    surface: ScrollSurface,
     chunk_band: Option<VerticalBand>,
     out: &mut Vec<(web_sys::Element, LineAnchorCandidate)>,
 ) {
-    let selector = match tab {
-        MarkdownTab::Code => "tr[data-new-line], tr[data-old-line]",
-        MarkdownTab::Preview | MarkdownTab::Full => "[data-md-line]",
+    let selector = match surface {
+        ScrollSurface::CodeLines => "tr[data-new-line], tr[data-old-line]",
+        ScrollSurface::RenderedMarkdown => "[data-md-line]",
     };
     let Ok(list) = root_el.query_selector_all(selector) else {
         return;
@@ -616,7 +636,7 @@ fn collect_dom_candidates_within(
         {
             continue;
         }
-        if let Some((start_line, end_line)) = parse_candidate_line_span(&el, tab) {
+        if let Some((start_line, end_line)) = parse_candidate_line_span(&el, surface) {
             out.push((
                 el,
                 LineAnchorCandidate {
@@ -632,10 +652,10 @@ fn collect_dom_candidates_within(
 
 fn collect_dom_candidates(
     card_el: &web_sys::Element,
-    tab: MarkdownTab,
+    surface: ScrollSurface,
 ) -> Vec<(web_sys::Element, LineAnchorCandidate)> {
     let mut out = Vec::new();
-    collect_dom_candidates_within(card_el, tab, None, &mut out);
+    collect_dom_candidates_within(card_el, surface, None, &mut out);
     out
 }
 
@@ -644,11 +664,11 @@ fn collect_code_capture_candidates(
     focus: VisibleCardFocus,
 ) -> Vec<(web_sys::Element, LineAnchorCandidate)> {
     let Ok(wrappers) = card_el.query_selector_all(".diff-chunk-wrapper") else {
-        return collect_dom_candidates(card_el, MarkdownTab::Code);
+        return collect_dom_candidates(card_el, ScrollSurface::CodeLines);
     };
     let wrapper_count = wrappers.length();
     if wrapper_count == 0 {
-        return collect_dom_candidates(card_el, MarkdownTab::Code);
+        return collect_dom_candidates(card_el, ScrollSurface::CodeLines);
     }
 
     let mut wrapper_els = Vec::with_capacity(wrapper_count as usize);
@@ -676,7 +696,7 @@ fn collect_code_capture_candidates(
     for idx in selected {
         collect_dom_candidates_within(
             &wrapper_els[idx],
-            MarkdownTab::Code,
+            ScrollSurface::CodeLines,
             Some(wrapper_bands[idx]),
             &mut out,
         );
@@ -732,21 +752,21 @@ pub fn is_card_scrolled_into_view(card_el: &web_sys::Element) -> bool {
     measure_card_geometry(card_el).is_some_and(|(_, geom)| is_scrolled_into_card(geom))
 }
 
-/// Captures the current scroll anchor for `card_el` before transitioning `current_tab -> target_tab`.
+/// Captures the current scroll anchor for `card_el` before transitioning `current_surface -> target_surface`.
 #[must_use]
 pub fn capture_tab_scroll_anchor(
     card_el: &web_sys::Element,
-    current_tab: MarkdownTab,
-    target_tab: MarkdownTab,
+    current_surface: ScrollSurface,
+    target_surface: ScrollSurface,
 ) -> Option<TabScrollAnchor> {
     let (_, geom) = measure_card_geometry(card_el)?;
     let focus = compute_visible_card_focus(geom)?;
-    let dom_candidates = match current_tab {
-        MarkdownTab::Code => collect_code_capture_candidates(card_el, focus),
-        MarkdownTab::Preview | MarkdownTab::Full => collect_dom_candidates(card_el, current_tab),
+    let dom_candidates = match current_surface {
+        ScrollSurface::CodeLines => collect_code_capture_candidates(card_el, focus),
+        ScrollSurface::RenderedMarkdown => collect_dom_candidates(card_el, current_surface),
     };
     let candidates: Vec<LineAnchorCandidate> = dom_candidates.into_iter().map(|(_, c)| c).collect();
-    capture_anchor_from_candidates(geom, &candidates, target_tab)
+    capture_anchor_from_candidates(geom, &candidates, target_surface)
 }
 
 /// Retargets `anchor.source_line` to `target_line` when `source_line` is missing or more than
@@ -889,8 +909,8 @@ pub fn restore_tab_scroll_anchor_with_limit(
     anchor: TabScrollAnchor,
     distance_limit: RestoreDistanceLimit,
 ) -> Option<CodeRestoreFollowUp> {
-    let forced_chunks =
-        anchor.target_tab == MarkdownTab::Code && force_chunks_content_visibility_visible(card_el);
+    let forced_chunks = anchor.target_surface == ScrollSurface::CodeLines
+        && force_chunks_content_visibility_visible(card_el);
 
     let Some((main_el, geom)) = measure_card_geometry(card_el) else {
         if forced_chunks {
@@ -898,7 +918,7 @@ pub fn restore_tab_scroll_anchor_with_limit(
         }
         return None;
     };
-    let dom_candidates = collect_dom_candidates(card_el, anchor.target_tab);
+    let dom_candidates = collect_dom_candidates(card_el, anchor.target_surface);
     let candidates: Vec<LineAnchorCandidate> = dom_candidates.iter().map(|(_, c)| *c).collect();
     let current_scroll_top = f64::from(main_el.scroll_top());
 
@@ -944,40 +964,52 @@ pub fn finish_code_scroll_restore(card_el: &web_sys::Element, follow_up: &CodeRe
     nudge_focused_comment_form(card_el, &main_el);
 }
 
-/// Captures the viewport anchor on `card_el` and switches `md_tab` to `next_tab`.
-pub fn switch_markdown_tab(
+/// Captures the viewport anchor on `card_el` and switches `md_mode` to `next_mode`.
+pub fn switch_markdown_mode(
     card_el: Option<&web_sys::Element>,
-    md_tab: RwSignal<MarkdownTab>,
+    md_mode: RwSignal<MarkdownRenderMode>,
     pending_md_scroll: RwSignal<Option<TabScrollAnchor>>,
-    next_tab: MarkdownTab,
+    next_mode: MarkdownRenderMode,
 ) {
-    let current_tab = md_tab.get_untracked();
-    if current_tab == next_tab {
+    let current_mode = md_mode.get_untracked();
+    if current_mode == next_mode {
         return;
     }
-    let anchor = card_el.and_then(|el| capture_tab_scroll_anchor(el, current_tab, next_tab));
+    let anchor = card_el.and_then(|el| {
+        capture_tab_scroll_anchor(
+            el,
+            ScrollSurface::for_markdown_mode(current_mode),
+            ScrollSurface::for_markdown_mode(next_mode),
+        )
+    });
     pending_md_scroll.set(anchor);
-    md_tab.set(next_tab);
+    md_mode.set(next_mode);
 }
 
-/// Captures the viewport anchor, switches `md_tab`, and ensures restoration stays near `target_line`.
-pub fn switch_markdown_tab_for_line(
+/// Captures the viewport anchor, switches `md_mode`, and ensures restoration stays near `target_line`.
+pub fn switch_markdown_mode_for_line(
     card_el: Option<&web_sys::Element>,
-    md_tab: RwSignal<MarkdownTab>,
+    md_mode: RwSignal<MarkdownRenderMode>,
     pending_md_scroll: RwSignal<Option<TabScrollAnchor>>,
-    next_tab: MarkdownTab,
+    next_mode: MarkdownRenderMode,
     target_line: u32,
 ) {
-    let current_tab = md_tab.get_untracked();
-    if current_tab == next_tab {
+    let current_mode = md_mode.get_untracked();
+    if current_mode == next_mode {
         return;
     }
-    let mut anchor = card_el.and_then(|el| capture_tab_scroll_anchor(el, current_tab, next_tab));
+    let mut anchor = card_el.and_then(|el| {
+        capture_tab_scroll_anchor(
+            el,
+            ScrollSurface::for_markdown_mode(current_mode),
+            ScrollSurface::for_markdown_mode(next_mode),
+        )
+    });
     if let Some(ref mut a) = anchor {
         ensure_anchor_near_line(a, target_line, TARGET_LINE_OVERRIDE_THRESHOLD);
     }
     pending_md_scroll.set(anchor);
-    md_tab.set(next_tab);
+    md_mode.set(next_mode);
 }
 
 #[cfg(test)]
@@ -1069,7 +1101,8 @@ mod tests {
             bottom: 856.0,
         };
         // focal_y = 356 is exactly halfway between -144 and 856 -> line 100.
-        let anchor = capture_anchor_from_candidates(geom, &[fence], MarkdownTab::Code).unwrap();
+        let anchor =
+            capture_anchor_from_candidates(geom, &[fence], ScrollSurface::CodeLines).unwrap();
         assert_eq!(anchor.source_line, Some(100));
         assert!((anchor.viewport_offset - (356.0 - 50.0)).abs() < 1e-6);
 
@@ -1093,7 +1126,7 @@ mod tests {
             bottom: 1200.0,
         };
         let full_anchor = TabScrollAnchor {
-            target_tab: MarkdownTab::Full,
+            target_surface: ScrollSurface::RenderedMarkdown,
             ..anchor
         };
         let full_plan =
@@ -1114,7 +1147,7 @@ mod tests {
             bottom: 200.0,
         };
         let anchor = TabScrollAnchor {
-            target_tab: MarkdownTab::Preview,
+            target_surface: ScrollSurface::RenderedMarkdown,
             source_line: Some(500),
             viewport_offset: 250.0,
             fallback_ratio: 0.5,
@@ -1135,7 +1168,8 @@ mod tests {
             bottom: 162.0,
         };
         let anchor =
-            capture_anchor_from_candidates(geom, &[first_heading], MarkdownTab::Full).unwrap();
+            capture_anchor_from_candidates(geom, &[first_heading], ScrollSurface::RenderedMarkdown)
+                .unwrap();
         assert_eq!(anchor.source_line, Some(1));
         assert_eq!(anchor.fallback_ratio, 0.0);
         assert!((anchor.viewport_offset - (130.0 - 50.0)).abs() < 1e-6);
@@ -1214,7 +1248,7 @@ mod tests {
     #[test]
     fn retargets_far_anchor_and_nudges_offscreen_focused_composer() {
         let mut far = TabScrollAnchor {
-            target_tab: MarkdownTab::Code,
+            target_surface: ScrollSurface::CodeLines,
             source_line: Some(20),
             viewport_offset: 200.0,
             fallback_ratio: 0.1,
@@ -1223,7 +1257,7 @@ mod tests {
         assert_eq!(far.source_line, Some(300));
 
         let mut close = TabScrollAnchor {
-            target_tab: MarkdownTab::Code,
+            target_surface: ScrollSurface::CodeLines,
             source_line: Some(292),
             viewport_offset: 200.0,
             fallback_ratio: 0.5,
@@ -1343,7 +1377,7 @@ mod tests {
             bottom: 140.0,
         };
         let anchor = TabScrollAnchor {
-            target_tab: MarkdownTab::Code,
+            target_surface: ScrollSurface::CodeLines,
             source_line: Some(500),
             viewport_offset: 250.0,
             fallback_ratio: 0.5,

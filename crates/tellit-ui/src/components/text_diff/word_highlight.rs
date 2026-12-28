@@ -308,25 +308,27 @@ pub fn build_line_runs<'a>(
     runs
 }
 
-/// Renders one diff code line as static syntax/word-diff nodes with zero per-token listeners or effects.
-pub fn render_code_line(line: &DiffLine) -> AnyView {
-    if line.content.is_empty() {
+fn render_code_spans(
+    content: &str,
+    syntax_spans: &[SyntaxSpan],
+    word_diff: &[WordDiffSegment],
+    wd_cls: Option<&'static str>,
+) -> AnyView {
+    if content.is_empty() {
         return view! { <code class="diff-code-text">"\u{00a0}"</code> }.into_any();
     }
-    if line.content.len() > MAX_HIGHLIGHT_LINE_BYTES
-        || (line.syntax_spans.is_empty() && line.word_diff.is_empty())
+    if content.len() > MAX_HIGHLIGHT_LINE_BYTES || (syntax_spans.is_empty() && word_diff.is_empty())
     {
-        let text = line.content.clone();
+        let text = String::from(content);
         return view! { <code class="diff-code-text">{text}</code> }.into_any();
     }
 
-    let runs = build_line_runs(&line.content, &line.syntax_spans, &line.word_diff);
+    let runs = build_line_runs(content, syntax_spans, word_diff);
     if runs.len() == 1 && runs[0].syntax_style == 0 && !runs[0].word_emphasized {
-        let text = line.content.clone();
+        let text = String::from(content);
         return view! { <code class="diff-code-text">{text}</code> }.into_any();
     }
 
-    let wd_cls = word_diff_class(line.kind);
     let rendered = runs
         .into_iter()
         .map(|run| {
@@ -351,6 +353,21 @@ pub fn render_code_line(line: &DiffLine) -> AnyView {
         <code class="diff-code-text">{rendered}</code>
     }
     .into_any()
+}
+
+/// Renders one diff code line as static syntax/word-diff nodes with zero per-token listeners or effects.
+pub fn render_code_line(line: &DiffLine) -> AnyView {
+    render_code_spans(
+        &line.content,
+        &line.syntax_spans,
+        &line.word_diff,
+        word_diff_class(line.kind),
+    )
+}
+
+/// Renders one syntax-highlighted source line without diff markers or word-diff emphasis.
+pub fn render_highlighted_code_line(content: &str, syntax_spans: &[SyntaxSpan]) -> AnyView {
+    render_code_spans(content, syntax_spans, &[], None)
 }
 
 fn has_active_text_selection() -> bool {

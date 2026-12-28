@@ -49,17 +49,15 @@ use crate::components::text_diff::expanded::MergedChunk;
 use crate::components::text_diff::{
     ActiveComposer, CreateThreadEvent, comment_submit_path, format_composer_title,
 };
-use crate::state::DiffViewMode;
+use crate::state::{ContentViewMode, DiffViewMode};
 
-/// Active presentation tab on a Markdown file diff card.
+/// Active presentation mode on a Markdown file card, orthogonal to global `Diff | Full`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum MarkdownTab {
-    /// Diff-annotated GFM Markdown blocks plus YAML frontmatter diff table.
+pub enum MarkdownRenderMode {
+    /// Rendered GFM Markdown (diff-annotated in `Diff` scope, complete document in `Full` scope).
     #[default]
     Preview,
-    /// Full rendered target (or deleted base) document preview.
-    Full,
-    /// Raw unified/split text diff view with inline review commenting.
+    /// Raw Markdown source (unified/split diff in `Diff` scope, full syntax-highlighted file in `Full` scope).
     Code,
 }
 
@@ -1019,7 +1017,8 @@ pub fn MarkdownPreviewBody(
     #[prop(into)] merged_chunks: Signal<Arc<Vec<MergedChunk>>>,
     base_commit: String,
     target_commit: String,
-    #[prop(into)] active_tab: Signal<MarkdownTab>,
+    #[prop(into)] content_mode: Signal<ContentViewMode>,
+    #[prop(into)] render_mode: Signal<MarkdownRenderMode>,
     #[prop(into)] diff_mode: Signal<DiffViewMode>,
     #[prop(into)] visible_threads: Signal<Vec<JjCommentThread>>,
     active_composer: RwSignal<Option<ActiveComposer>>,
@@ -1046,11 +1045,13 @@ pub fn MarkdownPreviewBody(
     let base_commit_for_filter = base_commit.clone();
     let target_commit_for_filter = target_commit.clone();
     let filtered_threads = Memo::new(move |_| {
-        let tab = active_tab.get();
+        let cm = content_mode.get();
+        let rm = render_mode.get();
         visible_threads.with(|threads| {
             filter_markdown_threads(
                 threads,
-                tab,
+                cm,
+                rm,
                 file_status,
                 &base_commit_for_filter,
                 &target_commit_for_filter,
@@ -1152,15 +1153,14 @@ pub fn MarkdownPreviewBody(
                 })
             }}
             {move || {
-                let tab = active_tab.get();
-                if tab == MarkdownTab::Code {
+                if render_mode.get() == MarkdownRenderMode::Code {
                     return ().into_any();
                 }
 
                 let base = base_content.get();
                 let target = target_content.get();
 
-                if tab == MarkdownTab::Full {
+                if content_mode.get() == ContentViewMode::Full {
                     if loading.get() {
                         return view! { <div class="md-loading">"Loading full Markdown preview..."</div> }.into_any();
                     }

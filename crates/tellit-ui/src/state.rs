@@ -74,6 +74,8 @@ pub const SIDEBAR_WIDTH_STORAGE_KEY: &str = "difit.sidebarWidth";
 pub const REVISIONS_TREE_STORAGE_KEY: &str = "tellit.revisionsTreeOpen";
 /// `localStorage` key persisting unified vs. split diff presentation mode.
 pub const DIFF_MODE_STORAGE_KEY: &str = "tellit.diffViewMode";
+/// `localStorage` key persisting global diff vs. full-file content scope.
+pub const CONTENT_MODE_STORAGE_KEY: &str = "tellit.contentViewMode";
 /// `localStorage` key persisting user-configured diff character width (`"full"` or `"60"`..=`"300"`).
 pub const DIFF_WIDTH_CHARS_STORAGE_KEY: &str = "tellit.diffWidthChars";
 /// `localStorage` key controlling whether resolved comment threads appear inline in diffs.
@@ -268,6 +270,16 @@ pub fn diff_line_element_id(
     out
 }
 
+/// Builds a stable DOM element ID for scrolling to one line inside a full-file code view.
+#[must_use]
+pub fn full_line_element_id(path: &str, line_num: u32) -> String {
+    let mut out = String::from("fullline-");
+    push_sanitized_id(&mut out, path);
+    out.push('-');
+    out.push_str(&line_num.to_string());
+    out
+}
+
 fn local_storage() -> Option<web_sys::Storage> {
     web_sys::window()?.local_storage().ok()?
 }
@@ -399,6 +411,54 @@ pub fn load_diff_view_mode() -> DiffViewMode {
 pub fn save_diff_view_mode(mode: DiffViewMode) {
     if let Some(storage) = local_storage() {
         let _ = storage.set_item(DIFF_MODE_STORAGE_KEY, mode.as_str());
+    }
+}
+
+/// Global content scope controlling whether file cards show diffs or complete file contents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ContentViewMode {
+    /// Diff hunks (unified/split code diff, diff-annotated Markdown preview, or image comparison).
+    #[default]
+    Diff,
+    /// Full single-revision file contents (clean code view, full Markdown document, or single image).
+    Full,
+}
+
+impl ContentViewMode {
+    /// Parses a persisted content scope name, falling back to [`ContentViewMode::Diff`].
+    #[must_use]
+    pub fn from_storage(raw: &str) -> Self {
+        if raw.trim().eq_ignore_ascii_case("full") {
+            Self::Full
+        } else {
+            Self::Diff
+        }
+    }
+
+    /// Stable lowercase representation persisted into `localStorage` and `data-content-mode`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Diff => "diff",
+            Self::Full => "full",
+        }
+    }
+}
+
+/// Loads the saved [`ContentViewMode`] from `localStorage`.
+#[must_use]
+pub fn load_content_view_mode() -> ContentViewMode {
+    local_storage()
+        .and_then(|s| s.get_item(CONTENT_MODE_STORAGE_KEY).ok().flatten())
+        .map_or(ContentViewMode::Diff, |raw| {
+            ContentViewMode::from_storage(&raw)
+        })
+}
+
+/// Saves the selected [`ContentViewMode`] to `localStorage`.
+pub fn save_content_view_mode(mode: ContentViewMode) {
+    if let Some(storage) = local_storage() {
+        let _ = storage.set_item(CONTENT_MODE_STORAGE_KEY, mode.as_str());
     }
 }
 
@@ -966,6 +1026,32 @@ mod tests {
         assert_eq!(
             format_diff_width_css_var(Some(900)).as_deref(),
             Some("--diff-code-ch: 300;")
+        );
+    }
+
+    /// Verifies `ContentViewMode` storage round-trips, defaults, and `full_line_element_id` sanitization.
+    #[test]
+    fn content_view_mode_storage_and_full_line_element_id() {
+        assert_eq!(ContentViewMode::default(), ContentViewMode::Diff);
+        assert_eq!(ContentViewMode::Diff.as_str(), "diff");
+        assert_eq!(ContentViewMode::Full.as_str(), "full");
+        assert_eq!(ContentViewMode::from_storage("full"), ContentViewMode::Full);
+        assert_eq!(
+            ContentViewMode::from_storage("  FULL  "),
+            ContentViewMode::Full
+        );
+        assert_eq!(ContentViewMode::from_storage("diff"), ContentViewMode::Diff);
+        assert_eq!(
+            ContentViewMode::from_storage("unknown"),
+            ContentViewMode::Diff
+        );
+        assert_eq!(
+            full_line_element_id("src/main.rs", 42),
+            "fullline-src_main_rs-42"
+        );
+        assert_eq!(
+            full_line_element_id("Commit Message", 1),
+            "fullline-Commit_Message-1"
         );
     }
 }

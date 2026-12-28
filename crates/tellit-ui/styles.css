@@ -331,6 +331,12 @@ button {
   gap: 8px;
 }
 
+.topbar-view-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .brand {
   display: flex;
   align-items: center;
@@ -1412,8 +1418,9 @@ button.viewed-toggle:focus-visible .viewed-check__circle--partial {
   max-width: min(calc(var(--diff-code-ch) * 2ch + 184px), 100%);
 }
 
-/* Keep single-column Markdown Full views at one column width even when global mode is Split. */
-.diff-main[data-diff-width="fixed"][data-diff-mode="split"] .diff-card[data-card-columns="1"] {
+/* Keep single-column views (Full content mode) at one column width even when diff mode is Split. */
+.diff-main[data-diff-width="fixed"][data-diff-mode="split"] .diff-card[data-card-columns="1"],
+.diff-main[data-diff-width="fixed"][data-content-mode="full"] .diff-card {
   max-width: min(calc(var(--diff-code-ch) * 1ch + 140px), 100%);
 }
 
@@ -1789,6 +1796,34 @@ button.viewed-toggle--checked {
 
 .diff-table--unified .diff-code-cell {
   width: auto;
+}
+
+.diff-table--full col.col-num {
+  width: 56px;
+}
+
+.diff-table--full col.col-code {
+  width: auto;
+}
+
+.diff-table--full .diff-code-cell {
+  width: auto;
+}
+
+.diff-table--full .diff-code-inner {
+  padding-left: 10px;
+}
+
+.diff-row--full td {
+  background-color: transparent;
+}
+
+.full-view-notice {
+  padding: 6px 12px;
+  font-size: 12px;
+  color: var(--color-text-secondary);
+  background-color: var(--color-bg-tertiary);
+  border-bottom: 1px solid var(--color-border);
 }
 
 .diff-table--split .col-num {

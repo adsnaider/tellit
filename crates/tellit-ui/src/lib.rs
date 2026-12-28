@@ -50,12 +50,12 @@ use components::comments::{CommentReplyEvent, CommentsDrawer, UnresolvedJumpMenu
 use components::file_list::{FileList, FileTreeEntry};
 use components::help_modal::HelpModal;
 use components::keyboard::{self, CursorPosition, NavigationDirection, NavigationTarget};
-use components::markdown_diff::MarkdownTab;
+use components::markdown_diff::MarkdownRenderMode;
 use components::markdown_diff::comments::{
-    is_thread_line_in_chunks, preferred_markdown_tab_for_thread,
+    is_thread_line_in_chunks, preferred_markdown_view_for_thread,
 };
 use components::markdown_diff::scroll_anchor::{
-    TabScrollAnchor, capture_tab_scroll_anchor, switch_markdown_tab_for_line,
+    ScrollSurface, TabScrollAnchor, capture_tab_scroll_anchor, switch_markdown_mode_for_line,
 };
 use components::review_dot::ReviewDot;
 use components::revision_selector::{
@@ -72,6 +72,9 @@ use components::text_diff::expanded::{
     record_auto_expand_attempts, record_auto_slices, record_expand_entire_file,
     record_manual_slice,
 };
+use components::text_diff::full_view::{
+    FullLinesLoadedEvent, build_commit_message_lines, extract_highlighted_slice_snippet,
+};
 use components::text_diff::word_highlight;
 use components::text_diff::{
     ActiveComposer, CHUNK_WINDOW_STEP_LINES, CreateThreadEvent, ExpandAction, ExpandLinesEvent,
@@ -79,7 +82,7 @@ use components::text_diff::{
     thread_matches_file,
 };
 use route::{AppRoute, RouteQuery};
-pub use state::{ConnectionState, DiffViewMode, RepoStatusState, ResolvedTheme};
+pub use state::{ConnectionState, ContentViewMode, DiffViewMode, RepoStatusState, ResolvedTheme};
 
 const MAX_CONCURRENT_FILE_FETCHES: usize = 4;
 const VIEWPORT_OBSERVER_ROOT_MARGIN: &str = "1500px 0px";
@@ -120,7 +123,7 @@ pub(crate) struct FileCardSlot {
     pub(crate) commits: RwSignal<(String, String)>,
     pub(crate) drag_state: RwSignal<Option<LineSelectionDrag>>,
     pub(crate) active_composer: RwSignal<Option<ActiveComposer>>,
-    pub(crate) md_tab: RwSignal<MarkdownTab>,
+    pub(crate) md_mode: RwSignal<MarkdownRenderMode>,
     pub(crate) md_full_ready: RwSignal<bool>,
     pub(crate) pending_md_scroll: RwSignal<Option<TabScrollAnchor>>,
     pub(crate) is_near_viewport: RwSignal<bool>,
@@ -135,6 +138,7 @@ pub(crate) struct DiffCardCallbacks {
     pub(crate) on_register_card: Callback<(String, web_sys::Element)>,
     pub(crate) on_unregister_card: Callback<web_sys::Element>,
     pub(crate) on_request_file_diff: Callback<String>,
+    pub(crate) on_store_full_lines: Callback<FullLinesLoadedEvent>,
     pub(crate) on_window_expanded: Callback<()>,
     pub(crate) on_toggle_viewed: Callback<String>,
     pub(crate) on_open_in_editor: Callback<(String, usize)>,
@@ -152,7 +156,8 @@ impl FileCardSlot {
         self.commits.dispose();
         self.drag_state.dispose();
         self.active_composer.dispose();
-        self.md_tab.dispose();
+        self.md_mode.dispose();
+        self.md_full_ready.dispose();
         self.pending_md_scroll.dispose();
         self.is_near_viewport.dispose();
         self.loading_chunks.dispose();
@@ -495,6 +500,7 @@ struct AppCtx {
     reviewed_files: RwSignal<HashSet<String>>,
     overview_expanded_files: RwSignal<HashSet<String>>,
     selected_file_path: RwSignal<Option<String>>,
+    content_mode: RwSignal<ContentViewMode>,
     diff_mode: RwSignal<DiffViewMode>,
     diff_width_chars: RwSignal<Option<u16>>,
     show_resolved_inline: RwSignal<bool>,
@@ -566,6 +572,7 @@ impl AppCtx {
             reviewed_files: RwSignal::new(HashSet::new()),
             overview_expanded_files: RwSignal::new(HashSet::new()),
             selected_file_path: RwSignal::new(initial_selected_file),
+            content_mode: RwSignal::new(state::load_content_view_mode()),
             diff_mode: RwSignal::new(state::load_diff_view_mode()),
             diff_width_chars: RwSignal::new(state::load_diff_width_chars()),
             show_resolved_inline: RwSignal::new(state::load_storage_bool(
@@ -809,8 +816,8 @@ fn pump_file_fetch_queue(ctx: AppCtx) {
                                 })
                                 .flatten();
                             if let Some(thread) = pending_thread {
-                                let target_md_tab =
-                                    apply_markdown_tab_for_thread(ctx, &slot, &thread);
+                                let target_md_mode =
+                                    apply_markdown_view_for_thread(ctx, &slot, &thread);
                                 let thread_dom = state::thread_element_id(&thread.id);
                                 let file_dom = state::file_element_id(&path);
                                 let jump_seq = next_req_id(ctx.thread_jump_seq);
@@ -820,7 +827,7 @@ fn pump_file_fetch_queue(ctx: AppCtx) {
                                         generation,
                                         jump_seq,
                                         slot: Some(slot.clone()),
-                                        target_md_tab,
+                                        target_md_mode,
                                         thread_dom,
                                         file_dom,
                                         will_render_inline: true,
@@ -914,7 +921,7 @@ fn sync_file_slots(
                     commits: RwSignal::new((loaded.base_commit.clone(), loaded.commit.clone())),
                     drag_state: RwSignal::new(None),
                     active_composer: RwSignal::new(None),
-                    md_tab: RwSignal::new(MarkdownTab::Preview),
+                    md_mode: RwSignal::new(MarkdownRenderMode::Preview),
                     md_full_ready: RwSignal::new(false),
                     pending_md_scroll: RwSignal::new(None),
                     is_near_viewport: RwSignal::new(false),
@@ -2349,7 +2356,7 @@ struct ThreadScrollRequest {
     generation: u64,
     jump_seq: u64,
     slot: Option<FileCardSlot>,
-    target_md_tab: Option<MarkdownTab>,
+    target_md_mode: Option<MarkdownRenderMode>,
     thread_dom: String,
     file_dom: String,
     will_render_inline: bool,
@@ -2403,26 +2410,39 @@ fn brand_title_from_repo_status(status: &RepoStatusState) -> Option<String> {
     }
 }
 
+fn set_content_mode(ctx: AppCtx, mode: ContentViewMode) {
+    if ctx.content_mode.get_untracked() == mode {
+        return;
+    }
+    cancel_overview_scroll_restore(ctx);
+    ctx.content_mode.set(mode);
+    state::save_content_view_mode(mode);
+}
+
 fn set_diff_mode(ctx: AppCtx, mode: DiffViewMode) {
     if ctx.diff_mode.get_untracked() == mode {
         return;
     }
     cancel_overview_scroll_restore(ctx);
-    if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+    if ctx.content_mode.get_untracked() == ContentViewMode::Diff
+        && let Some(doc) = web_sys::window().and_then(|w| w.document())
+    {
         let slots = ctx.ordered_file_slots.get_untracked();
         for slot in slots {
             if !state::is_markdown_file(&slot.path) {
                 continue;
             }
-            if slot.md_tab.try_get_untracked() != Some(MarkdownTab::Preview) {
+            if slot.md_mode.try_get_untracked() != Some(MarkdownRenderMode::Preview) {
                 continue;
             }
             let Some(card_el) = doc.get_element_by_id(&state::file_element_id(&slot.path)) else {
                 continue;
             };
-            if let Some(anchor) =
-                capture_tab_scroll_anchor(&card_el, MarkdownTab::Preview, MarkdownTab::Preview)
-            {
+            if let Some(anchor) = capture_tab_scroll_anchor(
+                &card_el,
+                ScrollSurface::RenderedMarkdown,
+                ScrollSurface::RenderedMarkdown,
+            ) {
                 let _ = slot.pending_md_scroll.try_set(Some(anchor));
                 break;
             }
@@ -2432,20 +2452,21 @@ fn set_diff_mode(ctx: AppCtx, mode: DiffViewMode) {
     state::save_diff_view_mode(mode);
 }
 
-fn apply_markdown_tab_for_thread(
+fn apply_markdown_view_for_thread(
     ctx: AppCtx,
     slot: &FileCardSlot,
     thread: &JjCommentThread,
-) -> Option<MarkdownTab> {
+) -> Option<MarkdownRenderMode> {
     if !state::is_markdown_file(&slot.path) {
         return None;
     }
     let diff = ctx.current_diff()?;
     let file = slot.file.try_get_untracked()?;
-    let current_tab = slot
-        .md_tab
+    let current_content_mode = ctx.content_mode.get_untracked();
+    let current_md_mode = slot
+        .md_mode
         .try_get_untracked()
-        .unwrap_or(MarkdownTab::Preview);
+        .unwrap_or(MarkdownRenderMode::Preview);
     let in_preview_hunk = thread.line_range.is_some_and(|lr| {
         let exp = ctx
             .expanded_lines
@@ -2453,19 +2474,24 @@ fn apply_markdown_tab_for_thread(
         let merged = merge_chunks_for_file(&file, exp.as_ref());
         is_thread_line_in_chunks(&merged, thread.side, lr.end)
     });
-    let target_tab = preferred_markdown_tab_for_thread(
+    let target = preferred_markdown_view_for_thread(
         thread,
-        current_tab,
+        current_content_mode,
+        current_md_mode,
         file.status,
         &diff.base_commit,
         &diff.commit,
         in_preview_hunk,
     );
     let _ = slot.pending_md_scroll.try_set(None);
-    if current_tab != target_tab {
-        let _ = slot.md_tab.try_set(target_tab);
+    if let Some(next_cm) = target.content_mode {
+        ctx.content_mode.set(next_cm);
+        state::save_content_view_mode(next_cm);
     }
-    Some(target_tab)
+    if current_md_mode != target.render_mode {
+        let _ = slot.md_mode.try_set(target.render_mode);
+    }
+    Some(target.render_mode)
 }
 
 fn schedule_scroll_to_thread(ctx: AppCtx, req: ThreadScrollRequest) {
@@ -2495,10 +2521,8 @@ fn schedule_scroll_to_thread(ctx: AppCtx, req: ThreadScrollRequest) {
         // Wait briefly for `MarkdownPreviewBody` to finish fetching base/target blobs when jumping
         // to an out-of-hunk `Full` thread or a `Preview` frontmatter thread whose table mounts
         // once the blobs load.
-        if matches!(
-            req.target_md_tab,
-            Some(MarkdownTab::Preview | MarkdownTab::Full)
-        ) && let Some(ref slot) = req.slot
+        if req.target_md_mode == Some(MarkdownRenderMode::Preview)
+            && let Some(ref slot) = req.slot
         {
             for _ in 0..60 {
                 if slot.md_full_ready.try_get_untracked() == Some(true) {
@@ -2528,14 +2552,12 @@ fn schedule_scroll_to_thread(ctx: AppCtx, req: ThreadScrollRequest) {
         }
 
         // If a Markdown thread anchored on a non-leaf line (such as a blank line or fence delimiter)
-        // did not mount on `Preview`/`Full`, switch to `Code` so the jump still lands on its card.
-        if matches!(
-            req.target_md_tab,
-            Some(MarkdownTab::Preview | MarkdownTab::Full)
-        ) && let Some(ref slot) = req.slot
+        // did not mount on `Preview`, switch to `Code` so the jump still lands on its card.
+        if req.target_md_mode == Some(MarkdownRenderMode::Preview)
+            && let Some(ref slot) = req.slot
         {
             let _ = slot.pending_md_scroll.try_set(None);
-            let _ = slot.md_tab.try_set(MarkdownTab::Code);
+            let _ = slot.md_mode.try_set(MarkdownRenderMode::Code);
             sleep_ms(&window, 16).await;
             if !is_thread_jump_current(ctx, req.generation, req.jump_seq) {
                 return;
@@ -2626,9 +2648,9 @@ fn jump_to_thread(ctx: AppCtx, thread: JjCommentThread) {
         enqueue_file_diff_fetch_priority(ctx, card_file_path);
     }
     ctx.pending_thread_scroll.set_value(None);
-    let target_md_tab = if will_render_inline {
+    let target_md_mode = if will_render_inline {
         slot.as_ref()
-            .and_then(|s| apply_markdown_tab_for_thread(ctx, s, &thread))
+            .and_then(|s| apply_markdown_view_for_thread(ctx, s, &thread))
     } else {
         None
     };
@@ -2638,7 +2660,7 @@ fn jump_to_thread(ctx: AppCtx, thread: JjCommentThread) {
             generation,
             jump_seq,
             slot,
-            target_md_tab,
+            target_md_mode,
             thread_dom,
             file_dom,
             will_render_inline,
@@ -2886,6 +2908,7 @@ pub fn App() -> impl IntoView {
         ctx.diff_data.track();
         ctx.ordered_file_slots.track();
         ctx.hydrated_files_rev.track();
+        ctx.content_mode.track();
         ctx.diff_mode.track();
         ctx.overview_expanded_files.track();
         ctx.expanded_lines.track();
@@ -3425,10 +3448,30 @@ pub fn App() -> impl IntoView {
         state::save_storage_bool(state::SHOW_RESOLVED_INLINE_STORAGE_KEY, show);
     });
 
+    let on_store_full_lines = Callback::new(move |evt: FullLinesLoadedEvent| {
+        let Some(diff) = ctx.current_diff() else {
+            return;
+        };
+        if diff.base_commit != evt.base_commit || diff.commit != evt.target_commit {
+            return;
+        }
+        ctx.expanded_lines.update(|map| {
+            let entry = map.entry(evt.file_path).or_default();
+            if evt.is_old_side {
+                entry.old_total_lines = Some(evt.response.total_lines);
+                entry.old_lines.insert_response(evt.response, true);
+            } else {
+                entry.new_total_lines = Some(evt.response.total_lines);
+                entry.new_lines.insert_response(evt.response, true);
+            }
+        });
+    });
+
     let diff_card_callbacks = DiffCardCallbacks {
         on_register_card,
         on_unregister_card,
         on_request_file_diff,
+        on_store_full_lines,
         on_window_expanded,
         on_toggle_viewed: on_toggle_reviewed,
         on_open_in_editor,
@@ -3611,33 +3654,65 @@ pub fn App() -> impl IntoView {
                 <div class="topbar-meta">
                     {move || is_jj_workspace.get().then(|| view! {
                         <>
-                            <div class="segmented" role="group" aria-label="Diff view mode">
-                                <button
-                                    type="button"
-                                    class=move || if ctx.diff_mode.get() == DiffViewMode::Unified {
-                                        "segmented__btn segmented__btn--active"
-                                    } else {
-                                        "segmented__btn"
-                                    }
-                                    on:click=move |_| {
-                                        set_diff_mode(ctx, DiffViewMode::Unified);
-                                    }
-                                >
-                                    "Unified"
-                                </button>
-                                <button
-                                    type="button"
-                                    class=move || if ctx.diff_mode.get() == DiffViewMode::Split {
-                                        "segmented__btn segmented__btn--active"
-                                    } else {
-                                        "segmented__btn"
-                                    }
-                                    on:click=move |_| {
-                                        set_diff_mode(ctx, DiffViewMode::Split);
-                                    }
-                                >
-                                    "Split"
-                                </button>
+                            <div class="topbar-view-controls">
+                                <div class="segmented" role="group" aria-label="Content view mode">
+                                    <button
+                                        type="button"
+                                        class=move || if ctx.content_mode.get() == ContentViewMode::Diff {
+                                            "segmented__btn segmented__btn--active"
+                                        } else {
+                                            "segmented__btn"
+                                        }
+                                        on:click=move |_| {
+                                            set_content_mode(ctx, ContentViewMode::Diff);
+                                        }
+                                    >
+                                        "Diff"
+                                    </button>
+                                    <button
+                                        type="button"
+                                        class=move || if ctx.content_mode.get() == ContentViewMode::Full {
+                                            "segmented__btn segmented__btn--active"
+                                        } else {
+                                            "segmented__btn"
+                                        }
+                                        on:click=move |_| {
+                                            set_content_mode(ctx, ContentViewMode::Full);
+                                        }
+                                    >
+                                        "Full"
+                                    </button>
+                                </div>
+                                {move || (ctx.content_mode.get() == ContentViewMode::Diff).then(|| view! {
+                                    <div class="segmented" role="group" aria-label="Diff layout mode">
+                                        <button
+                                            type="button"
+                                            class=move || if ctx.diff_mode.get() == DiffViewMode::Unified {
+                                                "segmented__btn segmented__btn--active"
+                                            } else {
+                                                "segmented__btn"
+                                            }
+                                            on:click=move |_| {
+                                                set_diff_mode(ctx, DiffViewMode::Unified);
+                                            }
+                                        >
+                                            "Unified"
+                                        </button>
+                                        <button
+                                            type="button"
+                                            class=move || if ctx.diff_mode.get() == DiffViewMode::Split {
+                                                "segmented__btn segmented__btn--active"
+                                            } else {
+                                                "segmented__btn"
+                                            }
+                                            on:click=move |_| {
+                                                set_diff_mode(ctx, DiffViewMode::Split);
+                                            }
+                                        >
+                                            "Split"
+                                        </button>
+                                    </div>
+                                })}
                             </div>
                             <UnresolvedJumpMenu
                                 threads=scoped_comments
@@ -3859,6 +3934,7 @@ pub fn App() -> impl IntoView {
 
                 <main
                     class="diff-main"
+                    data-content-mode=move || ctx.content_mode.get().as_str()
                     data-diff-mode=move || ctx.diff_mode.get().as_str()
                     data-diff-width=move || if ctx.diff_width_chars.get().is_some() {
                         "fixed"
@@ -4007,6 +4083,8 @@ pub fn App() -> impl IntoView {
                                                         ordered_file_slots=ctx.ordered_file_slots
                                                         reviewed_files=ctx.reviewed_files
                                                         all_threads=scoped_comments
+                                                        commit_description=active_commit_description
+                                                        content_mode=ctx.content_mode
                                                         diff_mode=ctx.diff_mode
                                                         show_resolved_inline=ctx.show_resolved_inline
                                                         expanded_lines=ctx.expanded_lines
@@ -4030,6 +4108,7 @@ pub fn App() -> impl IntoView {
                                                         overview_expanded_files=ctx.overview_expanded_files
                                                         reviewed_files=ctx.reviewed_files
                                                         all_threads=scoped_comments
+                                                        content_mode=ctx.content_mode
                                                         diff_mode=ctx.diff_mode
                                                         show_resolved_inline=ctx.show_resolved_inline
                                                         expanded_lines=ctx.expanded_lines
@@ -4158,9 +4237,7 @@ fn handle_diff_main_mousedown(ctx: AppCtx, ev: &MouseEvent) {
             .set_value(Some((file_path.clone(), side, line_num)));
         let range = LineRangeSpec { start, end };
         let file_arc = slot.file.get_untracked();
-        let snippet = ctx.expanded_lines.with_untracked(|map| {
-            extract_snippet_for_file(&file_arc, map.get(&file_path), side, range)
-        });
+        let snippet = extract_snippet_for_selection(ctx, &file_arc, side, range);
         slot.active_composer.set(Some(ActiveComposer {
             side,
             range,
@@ -4259,14 +4336,34 @@ fn finish_active_line_drag(ctx: AppCtx) {
         end: drag.anchor_line.max(drag.current_line),
     };
     let file_arc = slot.file.get_untracked();
-    let snippet = ctx.expanded_lines.with_untracked(|map| {
-        extract_snippet_for_file(&file_arc, map.get(&file_path), drag.side, range)
-    });
+    let snippet = extract_snippet_for_selection(ctx, &file_arc, drag.side, range);
     slot.active_composer.set(Some(ActiveComposer {
         side: drag.side,
         range,
         code_snippet: snippet,
     }));
+}
+
+fn extract_snippet_for_selection(
+    ctx: AppCtx,
+    file: &Arc<DiffFile>,
+    side: CommentSide,
+    range: LineRangeSpec,
+) -> String {
+    if file.path == route::COMMIT_MESSAGE_PATH && side == CommentSide::New {
+        let target = ctx.target_commit_id.get_untracked();
+        let desc = ctx.commits.with_untracked(|list| {
+            list.iter()
+                .find(|c| commit_ids_match(&c.commit_id, &target))
+                .map(|c| c.description.clone())
+        });
+        if let Some(desc) = desc {
+            let lines = build_commit_message_lines(file, Some(&desc));
+            return extract_highlighted_slice_snippet(&lines, range);
+        }
+    }
+    ctx.expanded_lines
+        .with_untracked(|map| extract_snippet_for_file(file, map.get(&file.path), side, range))
 }
 
 fn handle_diff_main_click(
@@ -4555,11 +4652,11 @@ fn handle_global_keydown(ctx: AppCtx, ev: &KeyboardEvent) {
                         let card_el = web_sys::window()
                             .and_then(|w| w.document())
                             .and_then(|d| d.get_element_by_id(&state::file_element_id(&file.path)));
-                        switch_markdown_tab_for_line(
+                        switch_markdown_mode_for_line(
                             card_el.as_ref(),
-                            slot.md_tab,
+                            slot.md_mode,
                             slot.pending_md_scroll,
-                            MarkdownTab::Code,
+                            MarkdownRenderMode::Code,
                             ln,
                         );
                     }

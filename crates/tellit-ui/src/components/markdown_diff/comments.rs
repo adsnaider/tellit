@@ -10,11 +10,12 @@ use std::collections::HashMap;
 use tellit_md_render::{AnnotationSide, LeafTarget, SourceLineRange};
 use tellit_types::{CommentSide, FileStatus, JjCommentThread, LineRangeSpec};
 
-use crate::components::markdown_diff::MarkdownTab;
+use crate::components::markdown_diff::MarkdownRenderMode;
 use crate::components::text_diff::expanded::MergedChunk;
 use crate::components::text_diff::{
     ActiveComposer, commit_oid_matches, extract_snippet_across_merged,
 };
+use crate::state::ContentViewMode;
 
 /// Partitioned review threads eligible to render on the active Markdown tab.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -77,27 +78,28 @@ pub fn format_leaf_action_label(range: SourceLineRange) -> String {
     }
 }
 
-/// Filters visible file threads to those eligible for the active Markdown `tab`.
+/// Filters visible file threads to those eligible for the active Markdown `(content_mode, render_mode)`.
 ///
 /// Only threads whose `commit_id` matches `target_commit` or `base_commit` (via
 /// [`commit_oid_matches`]) are eligible:
-/// - In [`MarkdownTab::Code`], returns empty sets (the Code diff table renders threads).
-/// - In [`MarkdownTab::Full`], keeps only `base_commit` line threads when `file_status` is
-///   [`FileStatus::Deleted`], and only `target_commit` threads otherwise.
-/// - In [`MarkdownTab::Preview`], keeps `target_commit` (`New`) and `base_commit` (`Old`)
-///   line-range threads.
+/// - In [`MarkdownRenderMode::Code`], returns empty sets (the diff table or full code view renders threads).
+/// - In [`ContentViewMode::Full`] + [`MarkdownRenderMode::Preview`], keeps only `base_commit` line
+///   threads when `file_status` is [`FileStatus::Deleted`], and only `target_commit` threads otherwise.
+/// - In [`ContentViewMode::Diff`] + [`MarkdownRenderMode::Preview`], keeps `target_commit` (`New`)
+///   and `base_commit` (`Old`) line-range threads.
 /// - Whole-file (`line_range: None`) threads match `target_commit` on non-deleted files and
 ///   either `target_commit` (authored on the deletion revision via the card header) or
 ///   `base_commit` on deleted files.
 #[must_use]
 pub fn filter_markdown_threads(
     threads: &[JjCommentThread],
-    tab: MarkdownTab,
+    content_mode: ContentViewMode,
+    render_mode: MarkdownRenderMode,
     file_status: FileStatus,
     base_commit: &str,
     target_commit: &str,
 ) -> FilteredMarkdownThreads {
-    if tab == MarkdownTab::Code {
+    if render_mode == MarkdownRenderMode::Code {
         return FilteredMarkdownThreads::default();
     }
 
@@ -123,19 +125,18 @@ pub fn filter_markdown_threads(
             continue;
         }
 
-        let matches_inline = match tab {
-            MarkdownTab::Full => {
+        let matches_inline = match content_mode {
+            ContentViewMode::Full => {
                 if is_deleted {
                     is_base && thread.side == CommentSide::Old
                 } else {
                     is_target && thread.side == CommentSide::New
                 }
             }
-            MarkdownTab::Preview => {
+            ContentViewMode::Diff => {
                 (thread.side == CommentSide::New && is_target)
                     || (thread.side == CommentSide::Old && is_base)
             }
-            MarkdownTab::Code => false,
         };
         if matches_inline {
             out.inline.push(thread.clone());
@@ -307,33 +308,48 @@ pub fn is_thread_line_in_chunks(chunks: &[MergedChunk], side: CommentSide, line:
     })
 }
 
-/// Selects the best [`MarkdownTab`] to display `thread` when jumping from the Comments Drawer or
-/// Unresolved Jump Menu.
+/// Target content scope and Markdown render mode selected when jumping to a thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MarkdownJumpTarget {
+    /// Global [`ContentViewMode`] override required to make the thread visible, or `None` to keep the current scope.
+    pub content_mode: Option<ContentViewMode>,
+    /// Destination [`MarkdownRenderMode`] for the Markdown card.
+    pub render_mode: MarkdownRenderMode,
+}
+
+/// Selects the best `(content_mode, render_mode)` to display `thread` on a Markdown card when
+/// jumping from the Comments Drawer or Unresolved Jump Menu.
 ///
 /// Routing rules:
-/// - Whole-file threads (`line_range: None`) stay on `current_tab` when eligible on rendered tabs
-///   (`target_commit` on non-deleted files; `target_commit` or `base_commit` on deleted files),
-///   falling back to [`MarkdownTab::Code`] otherwise.
-/// - Threads on older evolog commits (matching neither `base_commit` nor `target_commit`) always
-///   fall back to [`MarkdownTab::Code`].
-/// - `target_commit` (`New`) line threads on non-deleted files stay on `Preview` when
-///   `in_preview_hunk` is `true`, stay on `Full` or `Code` when already there, and switch from
-///   `Preview` to `Full` when out of hunk.
-/// - `base_commit` (`Old`) line threads on deleted files stay on `Preview` when `in_preview_hunk`
-///   is `true`, stay on `Full` or `Code` when already there, and switch from `Preview` to `Full`
-///   when out of hunk.
-/// - `base_commit` (`Old`) line threads on non-deleted files stay on `Code` when already there,
-///   switch to (or stay on) `Preview` when `in_preview_hunk` is `true`, and fall back to `Code`
-///   when out of hunk.
+/// - Whole-file threads (`line_range: None`) stay on the current view when eligible (`target_commit`
+///   on non-deleted files; `target_commit` or `base_commit` on deleted files), switching to
+///   `Diff + Code` otherwise.
+/// - Threads on older evolog commits (matching neither `base_commit` nor `target_commit`) switch
+///   to `Diff + Code`.
+/// - `target_commit` (`New`) line threads on non-deleted files (and `base_commit` (`Old`) line
+///   threads on deleted files) stay on `Code` when already in `Code`, stay on `Full + Preview`
+///   when already in `Full`, stay on `Diff + Preview` when `in_preview_hunk` is `true`, and
+///   switch to `Full + Preview` when out of hunk in `Diff`.
+/// - `base_commit` (`Old`) line threads on non-deleted files require `ContentViewMode::Diff`,
+///   staying on `Code` when already in `Code`, using `Diff + Preview` when `in_preview_hunk` is
+///   `true`, and falling back to `Diff + Code` when out of hunk.
 #[must_use]
-pub fn preferred_markdown_tab_for_thread(
+pub fn preferred_markdown_view_for_thread(
     thread: &JjCommentThread,
-    current_tab: MarkdownTab,
+    current_content_mode: ContentViewMode,
+    current_render_mode: MarkdownRenderMode,
     file_status: FileStatus,
     base_commit: &str,
     target_commit: &str,
     in_preview_hunk: bool,
-) -> MarkdownTab {
+) -> MarkdownJumpTarget {
+    let force_diff =
+        (current_content_mode != ContentViewMode::Diff).then_some(ContentViewMode::Diff);
+    let diff_code = MarkdownJumpTarget {
+        content_mode: force_diff,
+        render_mode: MarkdownRenderMode::Code,
+    };
+
     let is_deleted = file_status == FileStatus::Deleted;
     let is_base = commit_oid_matches(&thread.commit_id, base_commit);
     let is_target = commit_oid_matches(&thread.commit_id, target_commit);
@@ -345,44 +361,60 @@ pub fn preferred_markdown_tab_for_thread(
             is_target
         };
         return if eligible {
-            current_tab
+            MarkdownJumpTarget {
+                content_mode: None,
+                render_mode: current_render_mode,
+            }
         } else {
-            MarkdownTab::Code
+            diff_code
         };
     }
 
     if !is_base && !is_target {
-        return MarkdownTab::Code;
+        return diff_code;
     }
 
-    if is_deleted {
-        if is_base && thread.side == CommentSide::Old {
-            return match current_tab {
-                MarkdownTab::Preview if in_preview_hunk => MarkdownTab::Preview,
-                MarkdownTab::Preview | MarkdownTab::Full => MarkdownTab::Full,
-                MarkdownTab::Code => MarkdownTab::Code,
-            };
-        }
-        return MarkdownTab::Code;
-    }
+    let is_primary_full_side = if is_deleted {
+        is_base && thread.side == CommentSide::Old
+    } else {
+        is_target && thread.side == CommentSide::New
+    };
 
-    if is_target && thread.side == CommentSide::New {
-        return match current_tab {
-            MarkdownTab::Preview if in_preview_hunk => MarkdownTab::Preview,
-            MarkdownTab::Preview | MarkdownTab::Full => MarkdownTab::Full,
-            MarkdownTab::Code => MarkdownTab::Code,
+    if is_primary_full_side {
+        return match (current_content_mode, current_render_mode) {
+            (_, MarkdownRenderMode::Code) => MarkdownJumpTarget {
+                content_mode: None,
+                render_mode: MarkdownRenderMode::Code,
+            },
+            (ContentViewMode::Full, MarkdownRenderMode::Preview) => MarkdownJumpTarget {
+                content_mode: None,
+                render_mode: MarkdownRenderMode::Preview,
+            },
+            (ContentViewMode::Diff, MarkdownRenderMode::Preview) if in_preview_hunk => {
+                MarkdownJumpTarget {
+                    content_mode: None,
+                    render_mode: MarkdownRenderMode::Preview,
+                }
+            }
+            (ContentViewMode::Diff, MarkdownRenderMode::Preview) => MarkdownJumpTarget {
+                content_mode: Some(ContentViewMode::Full),
+                render_mode: MarkdownRenderMode::Preview,
+            },
         };
     }
 
-    if is_base && thread.side == CommentSide::Old {
-        return match current_tab {
-            MarkdownTab::Code => MarkdownTab::Code,
-            MarkdownTab::Preview | MarkdownTab::Full if in_preview_hunk => MarkdownTab::Preview,
-            MarkdownTab::Preview | MarkdownTab::Full => MarkdownTab::Code,
+    if !is_deleted && is_base && thread.side == CommentSide::Old {
+        return match current_render_mode {
+            MarkdownRenderMode::Code => diff_code,
+            MarkdownRenderMode::Preview if in_preview_hunk => MarkdownJumpTarget {
+                content_mode: force_diff,
+                render_mode: MarkdownRenderMode::Preview,
+            },
+            MarkdownRenderMode::Preview => diff_code,
         };
     }
 
-    MarkdownTab::Code
+    diff_code
 }
 
 #[cfg(test)]
@@ -459,10 +491,11 @@ mod tests {
             mk_thread("t-evolog-file", OLDER_OID, CommentSide::New, None),
         ];
 
-        // Modified file on Preview: both target New and base Old inline threads + target whole-file.
+        // Modified file on Diff + Preview: both target New and base Old inline threads + target whole-file.
         let preview_mod = filter_markdown_threads(
             &threads,
-            MarkdownTab::Preview,
+            ContentViewMode::Diff,
+            MarkdownRenderMode::Preview,
             FileStatus::Modified,
             BASE_OID,
             TARGET_OID,
@@ -476,10 +509,11 @@ mod tests {
         assert_eq!(preview_whole, alloc::vec!["t-head-file"]);
         assert_eq!(preview_inline, alloc::vec!["t-new-line", "t-old-line"]);
 
-        // Modified file on Full: target commit only (no base Old threads, no older evolog).
+        // Modified file on Full + Preview: target commit only (no base Old threads, no older evolog).
         let full_mod = filter_markdown_threads(
             &threads,
-            MarkdownTab::Full,
+            ContentViewMode::Full,
+            MarkdownRenderMode::Preview,
             FileStatus::Modified,
             BASE_OID,
             TARGET_OID,
@@ -501,11 +535,12 @@ mod tests {
             alloc::vec!["t-new-line"],
         );
 
-        // Deleted file on Full: base commit line threads + both target and base whole-file threads
+        // Deleted file on Full + Preview: base commit line threads + both target and base whole-file threads
         // (excluding older evolog commits).
         let full_del = filter_markdown_threads(
             &threads,
-            MarkdownTab::Full,
+            ContentViewMode::Full,
+            MarkdownRenderMode::Preview,
             FileStatus::Deleted,
             BASE_OID,
             TARGET_OID,
@@ -527,10 +562,11 @@ mod tests {
             alloc::vec!["t-old-line"],
         );
 
-        // Deleted file on Preview also keeps target whole-file threads created from the card header.
+        // Deleted file on Diff + Preview also keeps target whole-file threads created from the card header.
         let preview_del = filter_markdown_threads(
             &threads,
-            MarkdownTab::Preview,
+            ContentViewMode::Diff,
+            MarkdownRenderMode::Preview,
             FileStatus::Deleted,
             BASE_OID,
             TARGET_OID,
@@ -544,16 +580,19 @@ mod tests {
             alloc::vec!["t-head-file", "t-base-file"],
         );
 
-        // Code tab returns empty so MarkdownPreviewBody never duplicates Code view thread IDs.
-        let code_res = filter_markdown_threads(
-            &threads,
-            MarkdownTab::Code,
-            FileStatus::Modified,
-            BASE_OID,
-            TARGET_OID,
-        );
-        assert!(code_res.whole_file.is_empty());
-        assert!(code_res.inline.is_empty());
+        // Code render mode returns empty in both Diff and Full so MarkdownPreviewBody never duplicates Code view thread IDs.
+        for cm in [ContentViewMode::Diff, ContentViewMode::Full] {
+            let code_res = filter_markdown_threads(
+                &threads,
+                cm,
+                MarkdownRenderMode::Code,
+                FileStatus::Modified,
+                BASE_OID,
+                TARGET_OID,
+            );
+            assert!(code_res.whole_file.is_empty());
+            assert!(code_res.inline.is_empty());
+        }
     }
 
     #[test]
@@ -835,8 +874,9 @@ mod tests {
         assert!(!is_thread_line_in_chunks(&chunks, CommentSide::New, 99));
     }
 
+    /// Verifies `preferred_markdown_view_for_thread` across Diff/Full and Preview/Code combinations.
     #[test]
-    fn preferred_markdown_tab_for_thread_covers_all_routing_branches() {
+    fn preferred_markdown_view_for_thread_covers_all_routing_branches() {
         let new_line = mk_thread(
             "t-new",
             TARGET_OID,
@@ -865,236 +905,291 @@ mod tests {
         let base_whole = mk_thread("t-base-file", BASE_OID, CommentSide::Old, None);
         let evolog_whole = mk_thread("t-evo-file", OLDER_OID, CommentSide::New, None);
 
+        let target = |cm: Option<ContentViewMode>, rm: MarkdownRenderMode| MarkdownJumpTarget {
+            content_mode: cm,
+            render_mode: rm,
+        };
+
         // 1. Target-commit New line thread on modified file:
         assert_eq!(
-            preferred_markdown_tab_for_thread(
+            preferred_markdown_view_for_thread(
                 &new_line,
-                MarkdownTab::Preview,
+                ContentViewMode::Diff,
+                MarkdownRenderMode::Preview,
                 FileStatus::Modified,
                 BASE_OID,
                 TARGET_OID,
                 true,
             ),
-            MarkdownTab::Preview,
+            target(None, MarkdownRenderMode::Preview),
         );
         assert_eq!(
-            preferred_markdown_tab_for_thread(
+            preferred_markdown_view_for_thread(
                 &new_line,
-                MarkdownTab::Preview,
+                ContentViewMode::Diff,
+                MarkdownRenderMode::Preview,
                 FileStatus::Modified,
                 BASE_OID,
                 TARGET_OID,
                 false,
             ),
-            MarkdownTab::Full,
+            target(Some(ContentViewMode::Full), MarkdownRenderMode::Preview),
         );
         assert_eq!(
-            preferred_markdown_tab_for_thread(
+            preferred_markdown_view_for_thread(
                 &new_line,
-                MarkdownTab::Full,
+                ContentViewMode::Full,
+                MarkdownRenderMode::Preview,
                 FileStatus::Modified,
                 BASE_OID,
                 TARGET_OID,
                 false,
             ),
-            MarkdownTab::Full,
+            target(None, MarkdownRenderMode::Preview),
         );
         assert_eq!(
-            preferred_markdown_tab_for_thread(
+            preferred_markdown_view_for_thread(
                 &new_line,
-                MarkdownTab::Code,
+                ContentViewMode::Diff,
+                MarkdownRenderMode::Code,
                 FileStatus::Modified,
                 BASE_OID,
                 TARGET_OID,
                 true,
             ),
-            MarkdownTab::Code,
+            target(None, MarkdownRenderMode::Code),
+        );
+        assert_eq!(
+            preferred_markdown_view_for_thread(
+                &new_line,
+                ContentViewMode::Full,
+                MarkdownRenderMode::Code,
+                FileStatus::Modified,
+                BASE_OID,
+                TARGET_OID,
+                false,
+            ),
+            target(None, MarkdownRenderMode::Code),
         );
 
-        // 2. Base-commit Old line thread on modified file:
+        // 2. Base-commit Old line thread on modified file (requires Diff scope):
         assert_eq!(
-            preferred_markdown_tab_for_thread(
+            preferred_markdown_view_for_thread(
                 &old_line,
-                MarkdownTab::Preview,
+                ContentViewMode::Diff,
+                MarkdownRenderMode::Preview,
                 FileStatus::Modified,
                 BASE_OID,
                 TARGET_OID,
                 true,
             ),
-            MarkdownTab::Preview,
+            target(None, MarkdownRenderMode::Preview),
         );
         assert_eq!(
-            preferred_markdown_tab_for_thread(
+            preferred_markdown_view_for_thread(
                 &old_line,
-                MarkdownTab::Full,
+                ContentViewMode::Full,
+                MarkdownRenderMode::Preview,
                 FileStatus::Modified,
                 BASE_OID,
                 TARGET_OID,
                 true,
             ),
-            MarkdownTab::Preview,
+            target(Some(ContentViewMode::Diff), MarkdownRenderMode::Preview),
         );
         assert_eq!(
-            preferred_markdown_tab_for_thread(
+            preferred_markdown_view_for_thread(
                 &old_line,
-                MarkdownTab::Preview,
+                ContentViewMode::Diff,
+                MarkdownRenderMode::Preview,
                 FileStatus::Modified,
                 BASE_OID,
                 TARGET_OID,
                 false,
             ),
-            MarkdownTab::Code,
+            target(None, MarkdownRenderMode::Code),
         );
         assert_eq!(
-            preferred_markdown_tab_for_thread(
+            preferred_markdown_view_for_thread(
                 &old_line,
-                MarkdownTab::Full,
+                ContentViewMode::Full,
+                MarkdownRenderMode::Preview,
                 FileStatus::Modified,
                 BASE_OID,
                 TARGET_OID,
                 false,
             ),
-            MarkdownTab::Code,
+            target(Some(ContentViewMode::Diff), MarkdownRenderMode::Code),
         );
         assert_eq!(
-            preferred_markdown_tab_for_thread(
+            preferred_markdown_view_for_thread(
                 &old_line,
-                MarkdownTab::Code,
+                ContentViewMode::Full,
+                MarkdownRenderMode::Code,
                 FileStatus::Modified,
                 BASE_OID,
                 TARGET_OID,
                 true,
             ),
-            MarkdownTab::Code,
+            target(Some(ContentViewMode::Diff), MarkdownRenderMode::Code),
+        );
+        assert_eq!(
+            preferred_markdown_view_for_thread(
+                &old_line,
+                ContentViewMode::Diff,
+                MarkdownRenderMode::Code,
+                FileStatus::Modified,
+                BASE_OID,
+                TARGET_OID,
+                true,
+            ),
+            target(None, MarkdownRenderMode::Code),
         );
 
         // 3. Deleted file line threads:
         assert_eq!(
-            preferred_markdown_tab_for_thread(
+            preferred_markdown_view_for_thread(
                 &old_line,
-                MarkdownTab::Preview,
+                ContentViewMode::Diff,
+                MarkdownRenderMode::Preview,
                 FileStatus::Deleted,
                 BASE_OID,
                 TARGET_OID,
                 true,
             ),
-            MarkdownTab::Preview,
+            target(None, MarkdownRenderMode::Preview),
         );
         assert_eq!(
-            preferred_markdown_tab_for_thread(
+            preferred_markdown_view_for_thread(
                 &old_line,
-                MarkdownTab::Preview,
+                ContentViewMode::Diff,
+                MarkdownRenderMode::Preview,
                 FileStatus::Deleted,
                 BASE_OID,
                 TARGET_OID,
                 false,
             ),
-            MarkdownTab::Full,
+            target(Some(ContentViewMode::Full), MarkdownRenderMode::Preview),
         );
         assert_eq!(
-            preferred_markdown_tab_for_thread(
+            preferred_markdown_view_for_thread(
                 &old_line,
-                MarkdownTab::Full,
+                ContentViewMode::Full,
+                MarkdownRenderMode::Preview,
                 FileStatus::Deleted,
                 BASE_OID,
                 TARGET_OID,
                 false,
             ),
-            MarkdownTab::Full,
+            target(None, MarkdownRenderMode::Preview),
         );
         assert_eq!(
-            preferred_markdown_tab_for_thread(
+            preferred_markdown_view_for_thread(
                 &new_line,
-                MarkdownTab::Preview,
+                ContentViewMode::Diff,
+                MarkdownRenderMode::Preview,
                 FileStatus::Deleted,
                 BASE_OID,
                 TARGET_OID,
                 true,
             ),
-            MarkdownTab::Code,
+            target(None, MarkdownRenderMode::Code),
         );
 
-        // 4. Older evolog and mismatched side/commit always fall back to Code:
-        for tab in [MarkdownTab::Preview, MarkdownTab::Full, MarkdownTab::Code] {
+        // 4. Older evolog and mismatched side/commit always fall back to Diff + Code:
+        for (cm, rm) in [
+            (ContentViewMode::Diff, MarkdownRenderMode::Preview),
+            (ContentViewMode::Full, MarkdownRenderMode::Preview),
+            (ContentViewMode::Diff, MarkdownRenderMode::Code),
+            (ContentViewMode::Full, MarkdownRenderMode::Code),
+        ] {
+            let expected_cm = (cm != ContentViewMode::Diff).then_some(ContentViewMode::Diff);
             assert_eq!(
-                preferred_markdown_tab_for_thread(
+                preferred_markdown_view_for_thread(
                     &evolog_line,
-                    tab,
+                    cm,
+                    rm,
                     FileStatus::Modified,
                     BASE_OID,
                     TARGET_OID,
                     true,
                 ),
-                MarkdownTab::Code,
+                target(expected_cm, MarkdownRenderMode::Code),
             );
             assert_eq!(
-                preferred_markdown_tab_for_thread(
+                preferred_markdown_view_for_thread(
                     &mismatched_side,
-                    tab,
+                    cm,
+                    rm,
                     FileStatus::Modified,
                     BASE_OID,
                     TARGET_OID,
                     true,
                 ),
-                MarkdownTab::Code,
+                target(expected_cm, MarkdownRenderMode::Code),
             );
         }
 
         // 5. Whole-file threads:
         assert_eq!(
-            preferred_markdown_tab_for_thread(
+            preferred_markdown_view_for_thread(
                 &head_whole,
-                MarkdownTab::Preview,
+                ContentViewMode::Diff,
+                MarkdownRenderMode::Preview,
                 FileStatus::Modified,
                 BASE_OID,
                 TARGET_OID,
                 false,
             ),
-            MarkdownTab::Preview,
+            target(None, MarkdownRenderMode::Preview),
         );
         assert_eq!(
-            preferred_markdown_tab_for_thread(
+            preferred_markdown_view_for_thread(
                 &base_whole,
-                MarkdownTab::Preview,
+                ContentViewMode::Diff,
+                MarkdownRenderMode::Preview,
                 FileStatus::Modified,
                 BASE_OID,
                 TARGET_OID,
                 false,
             ),
-            MarkdownTab::Code,
+            target(None, MarkdownRenderMode::Code),
         );
         assert_eq!(
-            preferred_markdown_tab_for_thread(
+            preferred_markdown_view_for_thread(
                 &head_whole,
-                MarkdownTab::Full,
+                ContentViewMode::Full,
+                MarkdownRenderMode::Preview,
                 FileStatus::Deleted,
                 BASE_OID,
                 TARGET_OID,
                 false,
             ),
-            MarkdownTab::Full,
+            target(None, MarkdownRenderMode::Preview),
         );
         assert_eq!(
-            preferred_markdown_tab_for_thread(
+            preferred_markdown_view_for_thread(
                 &base_whole,
-                MarkdownTab::Preview,
+                ContentViewMode::Diff,
+                MarkdownRenderMode::Preview,
                 FileStatus::Deleted,
                 BASE_OID,
                 TARGET_OID,
                 false,
             ),
-            MarkdownTab::Preview,
+            target(None, MarkdownRenderMode::Preview),
         );
         assert_eq!(
-            preferred_markdown_tab_for_thread(
+            preferred_markdown_view_for_thread(
                 &evolog_whole,
-                MarkdownTab::Preview,
+                ContentViewMode::Full,
+                MarkdownRenderMode::Preview,
                 FileStatus::Modified,
                 BASE_OID,
                 TARGET_OID,
                 false,
             ),
-            MarkdownTab::Code,
+            target(Some(ContentViewMode::Diff), MarkdownRenderMode::Code),
         );
     }
 }

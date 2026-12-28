@@ -3,6 +3,7 @@
 extern crate alloc;
 
 pub(crate) mod expanded;
+pub mod full_view;
 pub(crate) mod split;
 pub(crate) mod word_highlight;
 
@@ -27,22 +28,23 @@ use crate::components::file_list::status_badge_class;
 use crate::components::image_diff::ImageDiffBody;
 use crate::components::is_plain_primary_click;
 use crate::components::markdown_diff::scroll_anchor::{
-    CodeRestoreFollowUp, MAX_NEAREST_LINE_DISTANCE, RestoreDistanceLimit, TabScrollAnchor,
-    capture_tab_scroll_anchor, clear_chunk_content_visibility_overrides,
+    CodeRestoreFollowUp, MAX_NEAREST_LINE_DISTANCE, RestoreDistanceLimit, ScrollSurface,
+    TabScrollAnchor, capture_tab_scroll_anchor, clear_chunk_content_visibility_overrides,
     finish_code_scroll_restore, force_chunks_content_visibility_visible,
     is_card_scrolled_into_view, required_window_limit_for_line,
     required_window_limit_for_line_with_limit, restore_tab_scroll_anchor,
-    restore_tab_scroll_anchor_with_limit, switch_markdown_tab,
+    restore_tab_scroll_anchor_with_limit, switch_markdown_mode,
 };
-use crate::components::markdown_diff::{MarkdownPreviewBody, MarkdownTab};
+use crate::components::markdown_diff::{MarkdownPreviewBody, MarkdownRenderMode};
 use crate::components::viewed_check::{ViewedCheckIndicator, ViewedCheckState};
-use crate::state::{self, AutoCollapseReason, DiffViewMode};
+use crate::state::{self, AutoCollapseReason, ContentViewMode, DiffViewMode};
 
 use expanded::{
     DEFAULT_EXPAND_COUNT, ExpandEdge, ExpandedLinesMap, FileExpandedState, GapBounds, GapSlice,
     HiddenGap, MergedChunk, compute_auto_expand_plan, has_hidden_context, matches_surviving_gap,
     merge_chunks_for_file, supports_expansion,
 };
+use full_view::{FullCodeView, FullLinesLoadedEvent, extract_full_file_snippet};
 use split::{SideBySideRow, pair_side_by_side_rows};
 use word_highlight::render_code_line;
 
@@ -440,6 +442,18 @@ pub fn extract_snippet_for_file(
     side: CommentSide,
     range: LineRangeSpec,
 ) -> String {
+    if let Some(exp) = exp_state {
+        let (cached, total) = match side {
+            CommentSide::Old => (&exp.old_lines, exp.old_total_lines),
+            CommentSide::New => (&exp.new_lines, exp.new_total_lines),
+        };
+        if cached.is_complete() || cached.has_range(range.start, range.end, total) {
+            let from_cache = extract_full_file_snippet(cached, range);
+            if !from_cache.is_empty() {
+                return from_cache;
+            }
+        }
+    }
     let merged = merge_chunks_for_file(file, exp_state);
     extract_snippet_across_merged(&merged, side, range)
 }
@@ -1288,24 +1302,25 @@ pub struct SingleFileHeaderProps {
     pub on_viewed_and_next: Callback<String>,
 }
 
-const fn card_columns_attr(is_md: bool, tab: MarkdownTab) -> &'static str {
-    if is_md && matches!(tab, MarkdownTab::Full) {
-        "1"
-    } else {
-        "auto"
+const fn card_columns_attr(content_mode: ContentViewMode) -> &'static str {
+    match content_mode {
+        ContentViewMode::Full => "1",
+        ContentViewMode::Diff => "auto",
     }
 }
 
-/// Interactive diff card supporting Text, Markdown, Image views, expansion, drag selection, and threads.
+/// Interactive diff card supporting Text, Markdown, Image views, full-file mode, expansion,
+/// drag selection, and threads.
 #[component]
 pub fn TextDiffCard(
     path: String,
     #[prop(into)] file: Signal<Arc<DiffFile>>,
     #[prop(into)] file_index: Signal<usize>,
     #[prop(into)] commits: Signal<(String, String)>,
+    #[prop(into)] commit_description: Signal<Option<String>>,
     drag_state: RwSignal<Option<LineSelectionDrag>>,
     active_composer: RwSignal<Option<ActiveComposer>>,
-    md_tab: RwSignal<MarkdownTab>,
+    md_mode: RwSignal<MarkdownRenderMode>,
     md_full_ready: RwSignal<bool>,
     pending_md_scroll: RwSignal<Option<TabScrollAnchor>>,
     #[prop(into)] is_near_viewport: Signal<bool>,
@@ -1316,6 +1331,7 @@ pub fn TextDiffCard(
     #[prop(into)] all_threads: Signal<Vec<JjCommentThread>>,
     #[prop(into)] reviewed_files: Signal<HashSet<String>>,
     #[prop(into)] collapsed_files: Signal<HashSet<String>>,
+    #[prop(into)] content_mode: Signal<ContentViewMode>,
     #[prop(into)] diff_mode: Signal<DiffViewMode>,
     #[prop(into)] show_resolved_inline: Signal<bool>,
     #[prop(into)] expanded_lines: Signal<ExpandedLinesMap>,
@@ -1325,6 +1341,7 @@ pub fn TextDiffCard(
     on_register_card: Callback<(String, web_sys::Element)>,
     on_unregister_card: Callback<web_sys::Element>,
     on_request_file_diff: Callback<String>,
+    on_store_full_lines: Callback<FullLinesLoadedEvent>,
     on_window_expanded: Callback<()>,
     on_toggle_viewed: Callback<String>,
     on_toggle_collapse: Callback<String>,
@@ -1390,9 +1407,12 @@ pub fn TextDiffCard(
         }
     });
 
-    // Hydrate summary-only files lazily once the card is both uncollapsed and near the viewport.
+    // Hydrate summary-only files lazily once the card is uncollapsed, near the viewport, and in `Diff` scope.
     Effect::new(move |_| {
-        if is_collapsed_sig.get() || !is_near_viewport.get() {
+        if content_mode.get() == ContentViewMode::Full
+            || is_collapsed_sig.get()
+            || !is_near_viewport.get()
+        {
             return;
         }
         let needs_load = file.with(|f| !f.chunks_loaded);
@@ -1449,9 +1469,12 @@ pub fn TextDiffCard(
         }
     });
 
-    // Defer `/api/line-count` until the card is uncollapsed, near the viewport, and hydrated.
+    // Defer `/api/line-count` until the card is uncollapsed, near the viewport, in `Diff` scope, and hydrated.
     Effect::new(move |_| {
-        if is_collapsed_sig.get() || (!is_single_file && !is_near_viewport.get()) {
+        if content_mode.get() == ContentViewMode::Full
+            || is_collapsed_sig.get()
+            || (!is_single_file && !is_near_viewport.get())
+        {
             return;
         }
         let can_expand =
@@ -1491,8 +1514,10 @@ pub fn TextDiffCard(
             });
             return;
         }
+        content_mode.track();
         diff_mode.track();
         merged_chunks_memo.track();
+        file_exp_memo.track();
         visible_line_limit.track();
 
         if selection_sync_pending.get_value() {
@@ -1518,6 +1543,9 @@ pub fn TextDiffCard(
             if is_collapsed_sig.try_get_untracked().unwrap_or(true) {
                 return;
             }
+            let Some(cm_now) = content_mode.try_get_untracked() else {
+                return;
+            };
             let Some(mode_now) = diff_mode.try_get_untracked() else {
                 return;
             };
@@ -1528,6 +1556,7 @@ pub fn TextDiffCard(
             let mut newly_marked = Vec::new();
             apply_selection_classes_to_card(
                 article_el,
+                cm_now,
                 mode_now,
                 drag_now,
                 comp_now.as_ref(),
@@ -1549,7 +1578,7 @@ pub fn TextDiffCard(
         on_toggle_resolve,
     };
 
-    let show_code = Memo::new(move |_| !is_md || md_tab.get() == MarkdownTab::Code);
+    let show_code = Memo::new(move |_| !is_md || md_mode.get() == MarkdownRenderMode::Code);
 
     // Clear stale scroll anchors whenever the compared commits change.
     Effect::new(move |_| {
@@ -1568,9 +1597,13 @@ pub fn TextDiffCard(
 
     // Auto-expand surrounding context for unresolved inline comments outside visible diff hunks
     // (both Old and New sides) and widen progressive windows for unresolved inline threads once
-    // the card is uncollapsed, near viewport (or active in single-file view), and hydrated.
+    // the card is uncollapsed, near viewport (or active in single-file view), in `Diff` scope, and hydrated.
     Effect::new(move |_| {
-        if is_commit_msg || is_img || is_collapsed_sig.get() {
+        if content_mode.get() == ContentViewMode::Full
+            || is_commit_msg
+            || is_img
+            || is_collapsed_sig.get()
+        {
             return;
         }
         if !is_single_file && !is_near_viewport.get() {
@@ -1617,7 +1650,7 @@ pub fn TextDiffCard(
         }
     });
 
-    // Restore viewport scroll position once the destination Markdown tab mounts and lays out.
+    // Restore viewport scroll position once the destination Markdown mode mounts and lays out.
     Effect::new(move |_| {
         if !is_md {
             return;
@@ -1625,53 +1658,71 @@ pub fn TextDiffCard(
         let Some(anchor) = pending_md_scroll.get() else {
             return;
         };
-        let current_tab = md_tab.get();
-        if current_tab != anchor.target_tab || is_collapsed_sig.get() {
+        let current_surface = ScrollSurface::for_markdown_mode(md_mode.get());
+        if current_surface != anchor.target_surface || is_collapsed_sig.get() {
             scroll_restore.cancel_if(RestoreRafKind::MarkdownTab);
             pending_md_scroll.set(None);
             return;
         }
 
-        match current_tab {
-            MarkdownTab::Code => {
-                let chunks_loaded = file.with(|f| f.chunks_loaded);
-                if !chunks_loaded {
-                    if load_error.with(Option::is_some) {
-                        pending_md_scroll.set(None);
-                    }
-                    return;
-                }
-                let merged_chunks = merged_chunks_memo.get();
-                let mode = diff_mode.get();
-                if let Some(target_line) = anchor.source_line {
-                    let current_limit = visible_line_limit.get();
-                    if let Some(next_limit) = required_window_limit_for_line(
-                        &merged_chunks,
-                        mode,
-                        current_limit,
-                        target_line,
-                    ) {
-                        visible_line_limit.set(next_limit);
-                        on_window_expanded.run(());
+        let cm = content_mode.get();
+        match current_surface {
+            ScrollSurface::CodeLines => {
+                if cm == ContentViewMode::Full {
+                    let is_deleted = file.with(|f| f.status == FileStatus::Deleted);
+                    let ready = file_exp_memo.with(|exp_opt| {
+                        exp_opt.as_ref().is_some_and(|exp| {
+                            if is_deleted {
+                                exp.old_lines.is_complete()
+                            } else {
+                                exp.new_lines.is_complete()
+                            }
+                        })
+                    });
+                    if !ready {
                         return;
                     }
-                }
-            }
-            MarkdownTab::Full => {
-                if !is_near_viewport.get() || !md_full_ready.get() {
-                    return;
-                }
-            }
-            MarkdownTab::Preview => {
-                diff_mode.track();
-                if !is_near_viewport.get() {
-                    return;
-                }
-                if !file.with(|f| f.chunks_loaded) {
-                    if load_error.with(Option::is_some) {
-                        pending_md_scroll.set(None);
+                } else {
+                    let chunks_loaded = file.with(|f| f.chunks_loaded);
+                    if !chunks_loaded {
+                        if load_error.with(Option::is_some) {
+                            pending_md_scroll.set(None);
+                        }
+                        return;
                     }
-                    return;
+                    let merged_chunks = merged_chunks_memo.get();
+                    let mode = diff_mode.get();
+                    if let Some(target_line) = anchor.source_line {
+                        let current_limit = visible_line_limit.get();
+                        if let Some(next_limit) = required_window_limit_for_line(
+                            &merged_chunks,
+                            mode,
+                            current_limit,
+                            target_line,
+                        ) {
+                            visible_line_limit.set(next_limit);
+                            on_window_expanded.run(());
+                            return;
+                        }
+                    }
+                }
+            }
+            ScrollSurface::RenderedMarkdown => {
+                if cm == ContentViewMode::Full {
+                    if !is_near_viewport.get() || !md_full_ready.get() {
+                        return;
+                    }
+                } else {
+                    diff_mode.track();
+                    if !is_near_viewport.get() {
+                        return;
+                    }
+                    if !file.with(|f| f.chunks_loaded) {
+                        if load_error.with(Option::is_some) {
+                            pending_md_scroll.set(None);
+                        }
+                        return;
+                    }
                 }
             }
         }
@@ -1691,7 +1742,8 @@ pub fn TextDiffCard(
         let Some(anchor) = pending_expand_scroll.get() else {
             return;
         };
-        if is_collapsed_sig.get() || !show_code.get() {
+        if content_mode.get() == ContentViewMode::Full || is_collapsed_sig.get() || !show_code.get()
+        {
             scroll_restore.cancel_if(RestoreRafKind::ExpandBar);
             pending_expand_scroll.set(None);
             return;
@@ -1727,12 +1779,12 @@ pub fn TextDiffCard(
         );
     });
 
-    let on_select_md_tab = move |next_tab: MarkdownTab| {
+    let on_select_md_mode = move |next_mode: MarkdownRenderMode| {
         scroll_restore.cancel_if(RestoreRafKind::ExpandBar);
         pending_expand_scroll.set(None);
         let article = card_ref.get_untracked();
         let card_el: Option<&web_sys::Element> = article.as_deref().map(AsRef::as_ref);
-        switch_markdown_tab(card_el, md_tab, pending_md_scroll, next_tab);
+        switch_markdown_mode(card_el, md_mode, pending_md_scroll, next_mode);
     };
     let display_path = Memo::new(move |_| {
         file.with(|f| match f.old_path {
@@ -1741,7 +1793,12 @@ pub fn TextDiffCard(
         })
     });
     let expand_file_btn_state = Memo::new(move |_| {
-        if is_commit_msg || is_img || is_collapsed_sig.get() || !show_code.get() {
+        if content_mode.get() == ContentViewMode::Full
+            || is_commit_msg
+            || is_img
+            || is_collapsed_sig.get()
+            || !show_code.get()
+        {
             return ExpandFileButtonState::Hidden;
         }
         let mode = diff_mode.get();
@@ -1770,7 +1827,7 @@ pub fn TextDiffCard(
             id=path_for_id
             data-file=path_attr
             data-file-idx=move || file_index.get().to_string()
-            data-card-columns=move || card_columns_attr(is_md, md_tab.get())
+            data-card-columns=move || card_columns_attr(content_mode.get())
             class=move || {
                 match (is_single_file, is_viewed_sig.get()) {
                     (true, true) => "diff-card diff-card--single diff-card--viewed",
@@ -1863,25 +1920,18 @@ pub fn TextDiffCard(
 
                 <div class="diff-card__right">
                     {is_md.then(|| view! {
-                        <div class="segmented" role="group" aria-label="Markdown view mode">
+                        <div class="segmented" role="group" aria-label="Markdown render mode">
                             <button
                                 type="button"
-                                class=move || if md_tab.get() == MarkdownTab::Preview { "segmented__btn segmented__btn--active" } else { "segmented__btn" }
-                                on:click=move |_| on_select_md_tab(MarkdownTab::Preview)
+                                class=move || if md_mode.get() == MarkdownRenderMode::Preview { "segmented__btn segmented__btn--active" } else { "segmented__btn" }
+                                on:click=move |_| on_select_md_mode(MarkdownRenderMode::Preview)
                             >
                                 "Preview"
                             </button>
                             <button
                                 type="button"
-                                class=move || if md_tab.get() == MarkdownTab::Full { "segmented__btn segmented__btn--active" } else { "segmented__btn" }
-                                on:click=move |_| on_select_md_tab(MarkdownTab::Full)
-                            >
-                                "Full"
-                            </button>
-                            <button
-                                type="button"
-                                class=move || if md_tab.get() == MarkdownTab::Code { "segmented__btn segmented__btn--active" } else { "segmented__btn" }
-                                on:click=move |_| on_select_md_tab(MarkdownTab::Code)
+                                class=move || if md_mode.get() == MarkdownRenderMode::Code { "segmented__btn segmented__btn--active" } else { "segmented__btn" }
+                                on:click=move |_| on_select_md_mode(MarkdownRenderMode::Code)
                             >
                                 "Code"
                             </button>
@@ -1905,8 +1955,8 @@ pub fn TextDiffCard(
                                         .and_then(|article| {
                                             capture_tab_scroll_anchor(
                                                 article.as_ref(),
-                                                MarkdownTab::Code,
-                                                MarkdownTab::Code,
+                                                ScrollSurface::CodeLines,
+                                                ScrollSurface::CodeLines,
                                             )
                                         })
                                         .map(|tab_anchor| ContextScrollAnchor::FocalLine {
@@ -1952,8 +2002,8 @@ pub fn TextDiffCard(
                                                 .and_then(|article| {
                                                     capture_tab_scroll_anchor(
                                                         article.as_ref(),
-                                                        MarkdownTab::Code,
-                                                        MarkdownTab::Code,
+                                                        ScrollSurface::CodeLines,
+                                                        ScrollSurface::CodeLines,
                                                     )
                                                 })
                                                 .map(|tab_anchor| ContextScrollAnchor::FocalLine {
@@ -2173,6 +2223,7 @@ pub fn TextDiffCard(
                                                 file=file_arc
                                                 base_commit=base_c
                                                 target_commit=target_c
+                                                content_mode=content_mode
                                             />
                                         }.into_any()
                                     }}
@@ -2202,7 +2253,8 @@ pub fn TextDiffCard(
                                                     merged_chunks=merged_chunks_memo
                                                     base_commit=md_base
                                                     target_commit=md_target
-                                                    active_tab=md_tab
+                                                    content_mode=content_mode
+                                                    render_mode=md_mode
                                                     diff_mode=diff_mode
                                                     visible_threads=visible_threads
                                                     active_composer=active_composer
@@ -2217,6 +2269,7 @@ pub fn TextDiffCard(
                                 }
                             });
 
+                            let path_for_full = path_for_code_retry.clone();
                             view! {
                                 <>
                                     {md_preview_panel}
@@ -2225,6 +2278,40 @@ pub fn TextDiffCard(
                                             composer_selector.with_value(Selector::clear);
                                             thread_notifier.update_value(ThreadSlotNotifier::clear);
                                             return ().into_any();
+                                        }
+
+                                        if content_mode.get() == ContentViewMode::Full {
+                                            composer_selector.with_value(Selector::clear);
+                                            thread_notifier.update_value(ThreadSlotNotifier::clear);
+                                            let has_pending_scroll = Signal::derive(move || {
+                                                pending_md_scroll.with(Option::is_some)
+                                                    || pending_expand_scroll.with(Option::is_some)
+                                            });
+                                            let is_scroll_restore_active =
+                                                Callback::new(move |()| scroll_restore.is_active());
+                                            return view! {
+                                                <FullCodeView
+                                                    path=path_for_full.clone()
+                                                    file=file
+                                                    commits=commits
+                                                    commit_description=commit_description
+                                                    is_near_viewport=is_near_viewport
+                                                    is_single_file=is_single_file
+                                                    file_exp=file_exp_memo
+                                                    visible_threads=visible_threads
+                                                    card_ref=card_ref
+                                                    visible_line_limit=visible_line_limit
+                                                    has_pending_scroll=has_pending_scroll
+                                                    is_scroll_restore_active=is_scroll_restore_active
+                                                    active_composer=active_composer
+                                                    on_store_full_lines=on_store_full_lines
+                                                    on_window_expanded=on_window_expanded
+                                                    on_create_thread=on_create_thread
+                                                    on_reply=on_reply
+                                                    on_toggle_resolve=on_toggle_resolve
+                                                />
+                                            }
+                                            .into_any();
                                         }
 
                                         let chunks_loaded = file.with(|f| f.chunks_loaded);
@@ -2606,16 +2693,23 @@ pub fn TextDiffCard(
                                                     }.into_any()
                                                 }}
 
-                                                {move || has_remaining_memo.get().then(|| view! {
-                                                    <WindowSentinelBar
-                                                        card_ref=card_ref
-                                                        window_plan=window_plan_memo
-                                                        visible_line_limit=visible_line_limit
-                                                        pending_md_scroll=pending_md_scroll
-                                                        pending_expand_scroll=pending_expand_scroll
-                                                        scroll_restore=scroll_restore
-                                                        on_window_expanded=on_window_expanded
-                                                    />
+                                                {move || has_remaining_memo.get().then(|| {
+                                                    let has_pending_scroll = Signal::derive(move || {
+                                                        pending_md_scroll.with(Option::is_some)
+                                                            || pending_expand_scroll.with(Option::is_some)
+                                                    });
+                                                    let is_scroll_restore_active =
+                                                        Callback::new(move |()| scroll_restore.is_active());
+                                                    view! {
+                                                        <WindowSentinelBar
+                                                            card_ref=card_ref
+                                                            window_plan=window_plan_memo
+                                                            visible_line_limit=visible_line_limit
+                                                            has_pending_scroll=has_pending_scroll
+                                                            is_scroll_restore_active=is_scroll_restore_active
+                                                            on_window_expanded=on_window_expanded
+                                                        />
+                                                    }
                                                 })}
                                             </>
                                         }.into_any()
@@ -2632,71 +2726,68 @@ pub fn TextDiffCard(
 
 fn apply_selection_classes_to_card(
     article_el: &web_sys::Element,
+    content_mode: ContentViewMode,
     mode: DiffViewMode,
     drag: Option<LineSelectionDrag>,
     composer: Option<&ActiveComposer>,
     marked: &mut Vec<web_sys::Element>,
 ) {
-    match mode {
-        DiffViewMode::Unified => {
-            let Ok(rows) = article_el.query_selector_all("tr[data-old-line], tr[data-new-line]")
-            else {
-                return;
+    if content_mode == ContentViewMode::Full || mode == DiffViewMode::Unified {
+        let Ok(rows) = article_el.query_selector_all("tr[data-old-line], tr[data-new-line]") else {
+            return;
+        };
+        for idx in 0..rows.length() {
+            let Some(node) = rows.item(idx) else {
+                continue;
             };
-            for idx in 0..rows.length() {
-                let Some(node) = rows.item(idx) else {
-                    continue;
-                };
-                let Ok(el) = node.dyn_into::<web_sys::Element>() else {
-                    continue;
-                };
-                let old_num = el
-                    .get_attribute("data-old-line")
-                    .and_then(|s| s.parse::<u32>().ok());
-                let new_num = el
-                    .get_attribute("data-new-line")
-                    .and_then(|s| s.parse::<u32>().ok());
+            let Ok(el) = node.dyn_into::<web_sys::Element>() else {
+                continue;
+            };
+            let old_num = el
+                .get_attribute("data-old-line")
+                .and_then(|s| s.parse::<u32>().ok());
+            let new_num = el
+                .get_attribute("data-new-line")
+                .and_then(|s| s.parse::<u32>().ok());
 
-                let sel_new = selection_class(drag, composer, CommentSide::New, new_num);
-                let sel = if sel_new.is_empty() {
-                    selection_class(drag, composer, CommentSide::Old, old_num)
-                } else {
-                    sel_new
-                };
-                if !sel.is_empty() {
-                    let _ = el.class_list().add_1(sel);
-                    marked.push(el);
-                }
+            let sel_new = selection_class(drag, composer, CommentSide::New, new_num);
+            let sel = if sel_new.is_empty() {
+                selection_class(drag, composer, CommentSide::Old, old_num)
+            } else {
+                sel_new
+            };
+            if !sel.is_empty() {
+                let _ = el.class_list().add_1(sel);
+                marked.push(el);
             }
         }
-        DiffViewMode::Split => {
-            let Ok(cells) = article_el.query_selector_all("td[data-split-side][data-split-line]")
-            else {
-                return;
-            };
-            for idx in 0..cells.length() {
-                let Some(node) = cells.item(idx) else {
-                    continue;
-                };
-                let Ok(el) = node.dyn_into::<web_sys::Element>() else {
-                    continue;
-                };
-                let Some(side) = el
-                    .get_attribute("data-split-side")
-                    .as_deref()
-                    .and_then(parse_comment_side)
-                else {
-                    continue;
-                };
-                let line_num = el
-                    .get_attribute("data-split-line")
-                    .and_then(|s| s.parse::<u32>().ok());
-                let sel = selection_class(drag, composer, side, line_num);
-                if !sel.is_empty() {
-                    let _ = el.class_list().add_1(sel);
-                    marked.push(el);
-                }
-            }
+        return;
+    }
+
+    let Ok(cells) = article_el.query_selector_all("td[data-split-side][data-split-line]") else {
+        return;
+    };
+    for idx in 0..cells.length() {
+        let Some(node) = cells.item(idx) else {
+            continue;
+        };
+        let Ok(el) = node.dyn_into::<web_sys::Element>() else {
+            continue;
+        };
+        let Some(side) = el
+            .get_attribute("data-split-side")
+            .as_deref()
+            .and_then(parse_comment_side)
+        else {
+            continue;
+        };
+        let line_num = el
+            .get_attribute("data-split-line")
+            .and_then(|s| s.parse::<u32>().ok());
+        let sel = selection_class(drag, composer, side, line_num);
+        if !sel.is_empty() {
+            let _ = el.class_list().add_1(sel);
+            marked.push(el);
         }
     }
 }
@@ -2891,9 +2982,8 @@ struct WindowSentinelController {
     sentinel_ref: NodeRef<leptos::html::Div>,
     window_plan: Memo<ChunkWindowPlan>,
     visible_line_limit: RwSignal<usize>,
-    pending_md_scroll: RwSignal<Option<TabScrollAnchor>>,
-    pending_expand_scroll: RwSignal<Option<ContextScrollAnchor>>,
-    scroll_restore: ScrollRestoreState,
+    has_pending_scroll: Signal<bool>,
+    is_scroll_restore_active: Callback<(), bool>,
     on_window_expanded: Callback<()>,
     raf_id: StoredValue<Option<i32>, LocalStorage>,
     raf_cb: StoredValue<Option<Closure<dyn FnMut()>>, LocalStorage>,
@@ -2979,17 +3069,9 @@ impl WindowSentinelController {
             let _ = self.raf_id.try_set_value(None);
             let _current_cb = self.raf_cb.try_update_value(Option::take);
 
-            let has_pending = self
-                .pending_md_scroll
-                .try_get_untracked()
-                .flatten()
-                .is_some()
-                || self
-                    .pending_expand_scroll
-                    .try_get_untracked()
-                    .flatten()
-                    .is_some();
-            match decide_sentinel_step(has_pending, self.scroll_restore.is_active()) {
+            let has_pending = self.has_pending_scroll.try_get_untracked().unwrap_or(false);
+            let restore_active = self.is_scroll_restore_active.run(());
+            match decide_sentinel_step(has_pending, restore_active) {
                 SentinelStepDecision::DeferUntilPendingClears => {
                     let _ = self.deferred_wakeup.try_set_value(true);
                     return;
@@ -3047,9 +3129,8 @@ fn WindowSentinelBar(
     card_ref: NodeRef<leptos::html::Article>,
     window_plan: Memo<ChunkWindowPlan>,
     visible_line_limit: RwSignal<usize>,
-    pending_md_scroll: RwSignal<Option<TabScrollAnchor>>,
-    pending_expand_scroll: RwSignal<Option<ContextScrollAnchor>>,
-    scroll_restore: ScrollRestoreState,
+    #[prop(into)] has_pending_scroll: Signal<bool>,
+    is_scroll_restore_active: Callback<(), bool>,
     on_window_expanded: Callback<()>,
 ) -> impl IntoView {
     let sentinel_ref = NodeRef::<leptos::html::Div>::new();
@@ -3059,9 +3140,8 @@ fn WindowSentinelBar(
         sentinel_ref,
         window_plan,
         visible_line_limit,
-        pending_md_scroll,
-        pending_expand_scroll,
-        scroll_restore,
+        has_pending_scroll,
+        is_scroll_restore_active,
         on_window_expanded,
         raf_id: StoredValue::new_local(None),
         raf_cb: StoredValue::new_local(None),
@@ -3070,9 +3150,7 @@ fn WindowSentinelBar(
 
     // Re-arm an edge-triggered observer wakeup that arrived while a scroll anchor was pending.
     Effect::new(move |_| {
-        let pending =
-            pending_md_scroll.with(Option::is_some) || pending_expand_scroll.with(Option::is_some);
-        if !pending && controller.take_deferred_wakeup() {
+        if !has_pending_scroll.get() && controller.take_deferred_wakeup() {
             controller.schedule_step();
         }
     });
@@ -4714,7 +4792,7 @@ mod tests {
         // `ExpandEntireFile` waits until every gap (top, middle, trailing) is expanded.
         let expand_file_anchor = ContextScrollAnchor::FocalLine {
             tab_anchor: TabScrollAnchor {
-                target_tab: MarkdownTab::Code,
+                target_surface: ScrollSurface::CodeLines,
                 source_line: Some(360),
                 viewport_offset: 240.0,
                 fallback_ratio: 0.5,
@@ -4746,7 +4824,7 @@ mod tests {
         // line inside the collapsed middle gap snaps to the nearest surviving hunk row.
         let collapse_anchor = ContextScrollAnchor::FocalLine {
             tab_anchor: TabScrollAnchor {
-                target_tab: MarkdownTab::Code,
+                target_surface: ScrollSurface::CodeLines,
                 source_line: Some(350),
                 viewport_offset: 220.0,
                 fallback_ratio: 0.5,
@@ -5056,15 +5134,11 @@ mod tests {
         assert_eq!(unplaced_ids, alloc::vec!["t-same-old", "t-head-file"]);
     }
 
-    /// Verifies `data-card-columns` constrains only single-column Markdown `Full` views to `"1"`
-    /// while letting Markdown `Preview`, Markdown `Code`, and non-Markdown cards use `"auto"`.
+    /// Verifies `data-card-columns` constrains all cards in `Full` mode to `"1"` while letting
+    /// cards in `Diff` mode use `"auto"`.
     #[test]
-    fn card_columns_attr_constrains_only_markdown_full_tab() {
-        assert_eq!(card_columns_attr(false, MarkdownTab::Preview), "auto");
-        assert_eq!(card_columns_attr(false, MarkdownTab::Full), "auto");
-        assert_eq!(card_columns_attr(false, MarkdownTab::Code), "auto");
-        assert_eq!(card_columns_attr(true, MarkdownTab::Preview), "auto");
-        assert_eq!(card_columns_attr(true, MarkdownTab::Code), "auto");
-        assert_eq!(card_columns_attr(true, MarkdownTab::Full), "1");
+    fn card_columns_attr_constrains_full_content_mode_cards() {
+        assert_eq!(card_columns_attr(ContentViewMode::Diff), "auto");
+        assert_eq!(card_columns_attr(ContentViewMode::Full), "1");
     }
 }

@@ -17,7 +17,7 @@ use crate::components::text_diff::expanded::ExpandedLinesMap;
 use crate::components::text_diff::{TextDiffCard, thread_matches_file};
 use crate::components::viewed_check::{ViewedCheckButton, ViewedCheckState};
 use crate::route::{AppRoute, COMMIT_MESSAGE_PATH, RouteQuery};
-use crate::state::{self, AutoCollapseReason, DiffViewMode};
+use crate::state::{self, AutoCollapseReason, ContentViewMode, DiffViewMode};
 use crate::{DiffCardCallbacks, FileCardSlot};
 
 fn select_commit_message_body(
@@ -83,6 +83,7 @@ pub fn ChangeOverview(
     overview_expanded_files: RwSignal<HashSet<String>>,
     #[prop(into)] reviewed_files: Signal<HashSet<String>>,
     #[prop(into)] all_threads: Signal<Vec<JjCommentThread>>,
+    #[prop(into)] content_mode: Signal<ContentViewMode>,
     #[prop(into)] diff_mode: Signal<DiffViewMode>,
     #[prop(into)] show_resolved_inline: Signal<bool>,
     #[prop(into)] expanded_lines: Signal<ExpandedLinesMap>,
@@ -479,9 +480,10 @@ pub fn ChangeOverview(
                                                     file=card_slot.file
                                                     file_index=card_slot.file_index
                                                     commits=card_slot.commits
+                                                    commit_description=active_commit_description
                                                     drag_state=card_slot.drag_state
                                                     active_composer=card_slot.active_composer
-                                                    md_tab=card_slot.md_tab
+                                                    md_mode=card_slot.md_mode
                                                     md_full_ready=card_slot.md_full_ready
                                                     pending_md_scroll=card_slot.pending_md_scroll
                                                     is_near_viewport=card_slot.is_near_viewport
@@ -492,6 +494,7 @@ pub fn ChangeOverview(
                                                     all_threads=all_threads
                                                     reviewed_files=reviewed_files
                                                     collapsed_files=empty_collapsed
+                                                    content_mode=content_mode
                                                     diff_mode=diff_mode
                                                     show_resolved_inline=show_resolved_inline
                                                     expanded_lines=expanded_lines
@@ -500,6 +503,7 @@ pub fn ChangeOverview(
                                                     on_register_card=callbacks.on_register_card
                                                     on_unregister_card=callbacks.on_unregister_card
                                                     on_request_file_diff=callbacks.on_request_file_diff
+                                                    on_store_full_lines=callbacks.on_store_full_lines
                                                     on_window_expanded=callbacks.on_window_expanded
                                                     on_toggle_viewed=callbacks.on_toggle_viewed
                                                     on_toggle_collapse=on_toggle_inline_expand

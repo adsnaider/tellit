@@ -13,6 +13,7 @@ use wasm_bindgen::JsCast;
 use web_sys::HtmlImageElement;
 
 use crate::api;
+use crate::state::ContentViewMode;
 
 /// Visual comparison mode when both old and new versions of an image exist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -127,12 +128,14 @@ fn SingleImageCard(
     }
 }
 
-/// Interactive image diff viewer supporting single-sided, side-by-side, swipe, and onion-skin modes.
+/// Interactive image viewer supporting single-revision `Full` mode and `Diff` comparison modes
+/// (single-sided, side-by-side, swipe, and onion-skin).
 #[component]
 pub fn ImageDiffBody(
     file: Arc<DiffFile>,
     base_commit: String,
     target_commit: String,
+    #[prop(into)] content_mode: Signal<ContentViewMode>,
 ) -> impl IntoView {
     let old_meta = RwSignal::new(ImageMetadata::default());
     let new_meta = RwSignal::new(ImageMetadata::default());
@@ -140,81 +143,37 @@ pub fn ImageDiffBody(
     let swipe_pct = RwSignal::new(50u32);
     let opacity_pct = RwSignal::new(50u32);
 
+    let file_status = file.status;
+    let file_path = file.path.clone();
     let old_path = file.old_path.clone().unwrap_or_else(|| file.path.clone());
     let old_url = api::blob_url(&old_path, &base_commit);
     let new_url = api::blob_url(&file.path, &target_commit);
-
-    if file.status == FileStatus::Deleted {
-        return view! {
-            <div class="img-diff-body">
-                <div class="img-status-banner img-status-banner--del">"Deleted Image"</div>
-                <SingleImageCard
-                    title="Previous version"
-                    src=old_url
-                    alt=alloc::format!("Previous version of {old_path}")
-                    meta=old_meta
-                />
-            </div>
-        }
-        .into_any();
-    }
-
-    if file.status == FileStatus::Added {
-        return view! {
-            <div class="img-diff-body">
-                <div class="img-status-banner img-status-banner--add">"Added Image"</div>
-                <SingleImageCard
-                    title="New file"
-                    src=new_url
-                    alt=alloc::format!("New image {}", file.path)
-                    meta=new_meta
-                />
-            </div>
-        }
-        .into_any();
-    }
-
     let old_alt = alloc::format!("Previous version of {old_path}");
-    let new_alt = alloc::format!("Current version of {}", file.path);
+    let new_alt = alloc::format!("Current version of {file_path}");
+    let added_alt = alloc::format!("New image {file_path}");
 
     view! {
-        <div class="img-diff-body">
-            <div class="img-toolbar">
-                <span class="img-status-banner">"Modified Image"</span>
-                <div class="segmented" role="group" aria-label="Image comparison mode">
-                    <button
-                        type="button"
-                        class=move || if compare_mode.get() == ImageCompareMode::SideBySide { "segmented__btn segmented__btn--active" } else { "segmented__btn" }
-                        on:click=move |_| compare_mode.set(ImageCompareMode::SideBySide)
-                    >
-                        "Side by Side"
-                    </button>
-                    <button
-                        type="button"
-                        class=move || if compare_mode.get() == ImageCompareMode::Swipe { "segmented__btn segmented__btn--active" } else { "segmented__btn" }
-                        on:click=move |_| compare_mode.set(ImageCompareMode::Swipe)
-                    >
-                        "Swipe"
-                    </button>
-                    <button
-                        type="button"
-                        class=move || if compare_mode.get() == ImageCompareMode::OnionSkin { "segmented__btn segmented__btn--active" } else { "segmented__btn" }
-                        on:click=move |_| compare_mode.set(ImageCompareMode::OnionSkin)
-                    >
-                        "Onion Skin"
-                    </button>
-                </div>
-            </div>
+        {move || {
+            if content_mode.get() == ContentViewMode::Full {
+                if file_status == FileStatus::Deleted {
+                    return view! {
+                        <>
+                            <div class="full-view-notice">"Deleted file (base revision)"</div>
+                            <div class="img-diff-body">
+                                <SingleImageCard
+                                    title="Previous version"
+                                    src=old_url.clone()
+                                    alt=old_alt.clone()
+                                    meta=old_meta
+                                />
+                            </div>
+                        </>
+                    }
+                    .into_any();
+                }
 
-            {move || match compare_mode.get() {
-                ImageCompareMode::SideBySide => view! {
-                    <div class="img-side-grid">
-                        <SingleImageCard
-                            title="Previous version"
-                            src=old_url.clone()
-                            alt=old_alt.clone()
-                            meta=old_meta
-                        />
+                return view! {
+                    <div class="img-diff-body">
                         <SingleImageCard
                             title="Current version"
                             src=new_url.clone()
@@ -222,105 +181,191 @@ pub fn ImageDiffBody(
                             meta=new_meta
                         />
                     </div>
-                }.into_any(),
-                ImageCompareMode::Swipe => {
-                    let load_old = attach_load_metadata(old_url.clone(), old_meta);
-                    let load_new = attach_load_metadata(new_url.clone(), new_meta);
-                    view! {
-                        <div class="img-overlay-wrap">
-                            <div class="img-stage img-checkerboard">
-                                <img
-                                    src=old_url.clone()
-                                    alt=old_alt.clone()
-                                    class="img-stage__base"
-                                    loading="lazy"
-                                    on:load=load_old
-                                />
-                                <img
-                                    src=new_url.clone()
-                                    alt=new_alt.clone()
-                                    class="img-stage__overlay"
-                                    loading="lazy"
-                                    style=move || alloc::format!("clip-path: inset(0 {}% 0 0);", 100u32.saturating_sub(swipe_pct.get()))
-                                    on:load=load_new
-                                />
-                                <div
-                                    class="img-swipe-line"
-                                    style=move || alloc::format!("left: {}%;", swipe_pct.get())
-                                ></div>
-                                <span class="img-corner-tag img-corner-tag--left">"Before"</span>
-                                <span class="img-corner-tag img-corner-tag--right">"After"</span>
-                            </div>
-                            <label class="img-slider-row">
-                                <span>"Swipe split"</span>
-                                <input
-                                    type="range"
-                                    min="0"
-                                    max="100"
-                                    prop:value=move || swipe_pct.get().to_string()
-                                    on:input=move |ev| {
-                                        if let Ok(v) = event_target_value(&ev).parse::<u32>() {
-                                            swipe_pct.set(v.min(100));
-                                        }
-                                    }
-                                />
-                                <span class="img-slider-val">{move || alloc::format!("{}%", swipe_pct.get())}</span>
-                            </label>
-                            <div class="img-meta-pair">
-                                {move || format_image_meta(&old_meta.get()).map(|m| view! { <span>{alloc::format!("Before: {m}")}</span> })}
-                                {move || format_image_meta(&new_meta.get()).map(|m| view! { <span>{alloc::format!("After: {m}")}</span> })}
-                            </div>
-                        </div>
-                    }.into_any()
                 }
-                ImageCompareMode::OnionSkin => {
-                    let load_old = attach_load_metadata(old_url.clone(), old_meta);
-                    let load_new = attach_load_metadata(new_url.clone(), new_meta);
-                    view! {
-                        <div class="img-overlay-wrap">
-                            <div class="img-stage img-checkerboard">
-                                <img
-                                    src=old_url.clone()
-                                    alt=old_alt.clone()
-                                    class="img-stage__base"
-                                    loading="lazy"
-                                    on:load=load_old
-                                />
-                                <img
-                                    src=new_url.clone()
-                                    alt=new_alt.clone()
-                                    class="img-stage__overlay"
-                                    loading="lazy"
-                                    style=move || alloc::format!("opacity: {:.2};", f64::from(opacity_pct.get()) / 100.0)
-                                    on:load=load_new
-                                />
-                            </div>
-                            <label class="img-slider-row">
-                                <span>"New version opacity"</span>
-                                <input
-                                    type="range"
-                                    min="0"
-                                    max="100"
-                                    prop:value=move || opacity_pct.get().to_string()
-                                    on:input=move |ev| {
-                                        if let Ok(v) = event_target_value(&ev).parse::<u32>() {
-                                            opacity_pct.set(v.min(100));
-                                        }
-                                    }
-                                />
-                                <span class="img-slider-val">{move || alloc::format!("{}%", opacity_pct.get())}</span>
-                            </label>
-                            <div class="img-meta-pair">
-                                {move || format_image_meta(&old_meta.get()).map(|m| view! { <span>{alloc::format!("Before: {m}")}</span> })}
-                                {move || format_image_meta(&new_meta.get()).map(|m| view! { <span>{alloc::format!("After: {m}")}</span> })}
-                            </div>
-                        </div>
-                    }.into_any()
+                .into_any();
+            }
+
+            if file_status == FileStatus::Deleted {
+                return view! {
+                    <div class="img-diff-body">
+                        <div class="img-status-banner img-status-banner--del">"Deleted Image"</div>
+                        <SingleImageCard
+                            title="Previous version"
+                            src=old_url.clone()
+                            alt=old_alt.clone()
+                            meta=old_meta
+                        />
+                    </div>
                 }
-            }}
-        </div>
+                .into_any();
+            }
+
+            if file_status == FileStatus::Added {
+                return view! {
+                    <div class="img-diff-body">
+                        <div class="img-status-banner img-status-banner--add">"Added Image"</div>
+                        <SingleImageCard
+                            title="New file"
+                            src=new_url.clone()
+                            alt=added_alt.clone()
+                            meta=new_meta
+                        />
+                    </div>
+                }
+                .into_any();
+            }
+
+            let old_url_diff = old_url.clone();
+            let new_url_diff = new_url.clone();
+            let old_alt_diff = old_alt.clone();
+            let new_alt_diff = new_alt.clone();
+
+            view! {
+                <div class="img-diff-body">
+                    <div class="img-toolbar">
+                        <span class="img-status-banner">"Modified Image"</span>
+                        <div class="segmented" role="group" aria-label="Image comparison mode">
+                            <button
+                                type="button"
+                                class=move || if compare_mode.get() == ImageCompareMode::SideBySide { "segmented__btn segmented__btn--active" } else { "segmented__btn" }
+                                on:click=move |_| compare_mode.set(ImageCompareMode::SideBySide)
+                            >
+                                "Side by Side"
+                            </button>
+                            <button
+                                type="button"
+                                class=move || if compare_mode.get() == ImageCompareMode::Swipe { "segmented__btn segmented__btn--active" } else { "segmented__btn" }
+                                on:click=move |_| compare_mode.set(ImageCompareMode::Swipe)
+                            >
+                                "Swipe"
+                            </button>
+                            <button
+                                type="button"
+                                class=move || if compare_mode.get() == ImageCompareMode::OnionSkin { "segmented__btn segmented__btn--active" } else { "segmented__btn" }
+                                on:click=move |_| compare_mode.set(ImageCompareMode::OnionSkin)
+                            >
+                                "Onion Skin"
+                            </button>
+                        </div>
+                    </div>
+
+                    {move || match compare_mode.get() {
+                        ImageCompareMode::SideBySide => view! {
+                            <div class="img-side-grid">
+                                <SingleImageCard
+                                    title="Previous version"
+                                    src=old_url_diff.clone()
+                                    alt=old_alt_diff.clone()
+                                    meta=old_meta
+                                />
+                                <SingleImageCard
+                                    title="Current version"
+                                    src=new_url_diff.clone()
+                                    alt=new_alt_diff.clone()
+                                    meta=new_meta
+                                />
+                            </div>
+                        }.into_any(),
+                        ImageCompareMode::Swipe => {
+                            let load_old = attach_load_metadata(old_url_diff.clone(), old_meta);
+                            let load_new = attach_load_metadata(new_url_diff.clone(), new_meta);
+                            view! {
+                                <div class="img-overlay-wrap">
+                                    <div class="img-stage img-checkerboard">
+                                        <img
+                                            src=old_url_diff.clone()
+                                            alt=old_alt_diff.clone()
+                                            class="img-stage__base"
+                                            loading="lazy"
+                                            on:load=load_old
+                                        />
+                                        <img
+                                            src=new_url_diff.clone()
+                                            alt=new_alt_diff.clone()
+                                            class="img-stage__overlay"
+                                            loading="lazy"
+                                            style=move || alloc::format!("clip-path: inset(0 {}% 0 0);", 100u32.saturating_sub(swipe_pct.get()))
+                                            on:load=load_new
+                                        />
+                                        <div
+                                            class="img-swipe-line"
+                                            style=move || alloc::format!("left: {}%;", swipe_pct.get())
+                                        ></div>
+                                        <span class="img-corner-tag img-corner-tag--left">"Before"</span>
+                                        <span class="img-corner-tag img-corner-tag--right">"After"</span>
+                                    </div>
+                                    <label class="img-slider-row">
+                                        <span>"Swipe split"</span>
+                                        <input
+                                            type="range"
+                                            min="0"
+                                            max="100"
+                                            prop:value=move || swipe_pct.get().to_string()
+                                            on:input=move |ev| {
+                                                if let Ok(v) = event_target_value(&ev).parse::<u32>() {
+                                                    swipe_pct.set(v.min(100));
+                                                }
+                                            }
+                                        />
+                                        <span class="img-slider-val">{move || alloc::format!("{}%", swipe_pct.get())}</span>
+                                    </label>
+                                    <div class="img-meta-pair">
+                                        {move || format_image_meta(&old_meta.get()).map(|m| view! { <span>{alloc::format!("Before: {m}")}</span> })}
+                                        {move || format_image_meta(&new_meta.get()).map(|m| view! { <span>{alloc::format!("After: {m}")}</span> })}
+                                    </div>
+                                </div>
+                            }.into_any()
+                        }
+                        ImageCompareMode::OnionSkin => {
+                            let load_old = attach_load_metadata(old_url_diff.clone(), old_meta);
+                            let load_new = attach_load_metadata(new_url_diff.clone(), new_meta);
+                            view! {
+                                <div class="img-overlay-wrap">
+                                    <div class="img-stage img-checkerboard">
+                                        <img
+                                            src=old_url_diff.clone()
+                                            alt=old_alt_diff.clone()
+                                            class="img-stage__base"
+                                            loading="lazy"
+                                            on:load=load_old
+                                        />
+                                        <img
+                                            src=new_url_diff.clone()
+                                            alt=new_alt_diff.clone()
+                                            class="img-stage__overlay"
+                                            loading="lazy"
+                                            style=move || alloc::format!("opacity: {:.2};", f64::from(opacity_pct.get()) / 100.0)
+                                            on:load=load_new
+                                        />
+                                    </div>
+                                    <label class="img-slider-row">
+                                        <span>"New version opacity"</span>
+                                        <input
+                                            type="range"
+                                            min="0"
+                                            max="100"
+                                            prop:value=move || opacity_pct.get().to_string()
+                                            on:input=move |ev| {
+                                                if let Ok(v) = event_target_value(&ev).parse::<u32>() {
+                                                    opacity_pct.set(v.min(100));
+                                                }
+                                            }
+                                        />
+                                        <span class="img-slider-val">{move || alloc::format!("{}%", opacity_pct.get())}</span>
+                                    </label>
+                                    <div class="img-meta-pair">
+                                        {move || format_image_meta(&old_meta.get()).map(|m| view! { <span>{alloc::format!("Before: {m}")}</span> })}
+                                        {move || format_image_meta(&new_meta.get()).map(|m| view! { <span>{alloc::format!("After: {m}")}</span> })}
+                                    </div>
+                                </div>
+                            }.into_any()
+                        }
+                    }}
+                </div>
+            }
+            .into_any()
+        }}
     }
-    .into_any()
 }
 
 #[cfg(test)]

@@ -247,6 +247,12 @@ impl SharedCachedLines {
         self.0.complete
     }
 
+    /// Returns the number of cached lines currently stored in this map.
+    #[must_use]
+    pub fn cached_line_count(&self) -> u32 {
+        u32::try_from(self.0.by_line.len()).unwrap_or(u32::MAX)
+    }
+
     /// Returns `true` when every line in inclusive `start..=end` (clamped to `total_lines` if
     /// known) is already cached.
     #[must_use]

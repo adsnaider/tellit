@@ -736,10 +736,13 @@ pub enum CommentSide {
 pub struct JjCommentThread {
     /// Thread UUID.
     pub id: String,
-    /// Jujutsu change ID directory under `.tellit/`.
+    /// Jujutsu change ID directory under `.tellit/` that owns this thread.
     pub change_id: String,
-    /// Git commit hash directory under `.tellit/<change_id>/`.
+    /// Effective text-anchor commit hash for `file_path` and `line_range`.
     pub commit_id: String,
+    /// Originating commit hash under `.tellit/<change_id>/` when anchored to a different commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub originated_commit_id: Option<String>,
     /// Repository-relative file path.
     pub file_path: String,
     /// Diff side (`old` or `new`) for this comparison.
@@ -765,8 +768,12 @@ pub struct JjCommentsResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateCommentRequest {
-    /// Target commit hash or revision on which to record the thread.
+    /// Originating commit hash or revision under which to store the thread.
     pub commit_id: String,
+    /// Optional commit hash or revision anchoring `file_path` and `line_range` when different
+    /// from `commit_id` (such as a parent or interdiff base commit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_commit_id: Option<String>,
     /// Repository-relative file path.
     pub file_path: String,
     /// Optional 1-based inclusive line range.

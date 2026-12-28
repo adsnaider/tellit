@@ -25,6 +25,7 @@ fn test_full_comment_workflow() {
     let data = ThreadData {
         filepath: "src/lib.rs".to_string(),
         line_range: Some(LineRange { start: 10, end: 25 }),
+        anchor_commit_id: None,
         comments: vec!["Consider refactoring this loop".to_string()],
         resolved: false,
     };
@@ -91,6 +92,7 @@ fn test_full_comment_workflow() {
     let data_2 = ThreadData {
         filepath: "src/main.rs".to_string(),
         line_range: None,
+        anchor_commit_id: None,
         comments: vec!["Looks good".to_string()],
         resolved: true,
     };

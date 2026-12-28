@@ -1209,6 +1209,7 @@ mod tests {
         JjCommentThread {
             id: String::from(id),
             commit_id: String::from("0123456789abcdef0123456789abcdef01234567"),
+            originated_commit_id: None,
             change_id: String::from("klyvutpsqrvz"),
             file_path: String::from(file_path),
             side,

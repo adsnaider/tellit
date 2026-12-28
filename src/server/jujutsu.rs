@@ -540,46 +540,7 @@ impl JujutsuService {
             })
             .collect();
 
-        // Prepend historical revisions referenced in `.tellit/` that are absent from evolog.
-        let mut historical: Vec<JjCommit> = Vec::new();
-        for thread in &threads {
-            let exists = commits
-                .iter()
-                .chain(historical.iter())
-                .any(|c| commit_id_matches(&c.commit_id, &thread.commit_id));
-            if !exists {
-                historical.push(JjCommit {
-                    commit_id: thread.commit_id.clone(),
-                    short_commit_id: short_id(&thread.commit_id),
-                    parent_commit_ids: Vec::new(),
-                    timestamp: String::new(),
-                    description: String::from("(historical revision)"),
-                    is_working_copy: false,
-                    comment_count: 0,
-                    unresolved_comment_count: 0,
-                    approved: false,
-                    clean_rebase_approved: false,
-                    clean_rebase_source_commit_id: None,
-                    clean_rebase_source_commit_number: None,
-                });
-            }
-        }
-        if !historical.is_empty() {
-            historical.extend(commits);
-            commits = historical;
-        }
-
-        for thread in &threads {
-            if let Some(commit) = commits
-                .iter_mut()
-                .find(|c| commit_id_matches(&c.commit_id, &thread.commit_id))
-            {
-                commit.comment_count += 1;
-                if !thread.resolved {
-                    commit.unresolved_comment_count += 1;
-                }
-            }
-        }
+        apply_threads_to_evolog_commits(&mut commits, &threads);
 
         for commit in &mut commits {
             commit.approved = approved_commits
@@ -1471,41 +1432,32 @@ impl JujutsuService {
         let store = self.store_dir();
         let change_id_for_store = target_change_id.clone();
         let target_commit_for_store = target_commit_id.clone();
-        let base_commit_for_store = base_commit_id.clone();
 
-        let (change_threads, target_only_threads, base_only_threads) =
-            tokio::task::spawn_blocking(move || {
-                let change_threads = change_id_for_store
-                    .as_deref()
-                    .and_then(|cid| crate::get_change_threads(&store, cid).ok())
-                    .unwrap_or_default();
-                let target_threads = if change_threads.is_empty() {
-                    crate::get_commit_thread_infos(&store, &target_commit_for_store)
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-                let base_threads = match base_commit_for_store.as_deref() {
-                    Some(base_cid) => {
-                        crate::get_commit_thread_infos(&store, base_cid).unwrap_or_default()
-                    }
-                    None => Vec::new(),
-                };
-                (change_threads, target_threads, base_threads)
-            })
-            .await
-            .map_err(|err| JujutsuError::Io(io::Error::other(err)))?;
+        let (change_threads, target_only_threads) = tokio::task::spawn_blocking(move || {
+            let change_threads = change_id_for_store
+                .as_deref()
+                .and_then(|cid| crate::get_change_threads(&store, cid).ok())
+                .unwrap_or_default();
+            let target_threads = if change_id_for_store.is_none() {
+                crate::get_commit_thread_infos(&store, &target_commit_for_store).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            (change_threads, target_threads)
+        })
+        .await
+        .map_err(|err| JujutsuError::Io(io::Error::other(err)))?;
 
         Ok(map_threads_for_diff(
             &target_commit_id,
             base_commit_id.as_deref(),
             change_threads,
             target_only_threads,
-            base_only_threads,
         ))
     }
 
-    /// Creates a new `.tellit/` comment thread on `commit_id` and returns its UUID.
+    /// Creates a new `.tellit/` comment thread on `commit_id` (optionally anchored to
+    /// `anchor_commit_id`) and returns its UUID.
     ///
     /// # Errors
     ///
@@ -1513,6 +1465,7 @@ impl JujutsuService {
     pub async fn add_comment(
         &self,
         commit_id: &str,
+        anchor_commit_id: Option<&str>,
         file_path: &str,
         line_range: Option<LineRangeSpec>,
         content: &str,
@@ -1544,13 +1497,18 @@ impl JujutsuService {
         let store = self.store_dir();
         let repo_root = self.repo_path.clone();
         let commit_owned = String::from(trimmed_commit);
+        let anchor_owned = anchor_commit_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
         let content_owned = String::from(content);
 
         tokio::task::spawn_blocking(move || {
-            crate::add_comment_in(
+            crate::add_comment_anchored_in(
                 &store,
                 &repo_root,
                 &commit_owned,
+                anchor_owned.as_deref(),
                 &clean_path,
                 range,
                 content_owned,
@@ -2603,58 +2561,91 @@ fn resolve_comment_base_commit_id(
     })
 }
 
+fn apply_threads_to_evolog_commits(commits: &mut Vec<JjCommit>, threads: &[ThreadInfo]) {
+    // Prepend historical revisions referenced in `.tellit/` by directory commit that are absent
+    // from evolog; anchor commits never synthesize fake revisions.
+    let mut historical: Vec<JjCommit> = Vec::new();
+    for thread in threads {
+        let exists = commits
+            .iter()
+            .chain(historical.iter())
+            .any(|c| commit_id_matches(&c.commit_id, &thread.commit_id));
+        if !exists {
+            historical.push(JjCommit {
+                commit_id: thread.commit_id.clone(),
+                short_commit_id: short_id(&thread.commit_id),
+                parent_commit_ids: Vec::new(),
+                timestamp: String::new(),
+                description: String::from("(historical revision)"),
+                is_working_copy: false,
+                comment_count: 0,
+                unresolved_comment_count: 0,
+                approved: false,
+                clean_rebase_approved: false,
+                clean_rebase_source_commit_id: None,
+                clean_rebase_source_commit_number: None,
+            });
+        }
+    }
+    if !historical.is_empty() {
+        historical.append(commits);
+        *commits = historical;
+    }
+
+    for thread in threads {
+        if let Some(commit) = commits
+            .iter_mut()
+            .find(|c| commit_id_matches(&c.commit_id, &thread.commit_id))
+        {
+            commit.comment_count += 1;
+            if !thread.resolved {
+                commit.unresolved_comment_count += 1;
+            }
+        }
+    }
+}
+
 fn map_threads_for_diff(
     target_commit_id: &str,
     base_commit_id: Option<&str>,
     change_threads: Vec<ThreadInfo>,
     target_only_threads: Vec<ThreadInfo>,
-    base_only_threads: Vec<ThreadInfo>,
 ) -> Vec<JjCommentThread> {
+    let source_threads = if change_threads.is_empty() {
+        target_only_threads
+    } else {
+        change_threads
+    };
     let mut ordered_ids: Vec<String> = Vec::new();
     let mut by_id: HashMap<String, JjCommentThread> = HashMap::new();
 
     if let Some(base_cid) = base_commit_id {
-        if change_threads.is_empty() {
-            for t in base_only_threads {
-                insert_thread(&mut ordered_ids, &mut by_id, t, CommentSide::Old, true);
-            }
-        } else {
-            for t in &change_threads {
-                if commit_id_matches(&t.commit_id, base_cid) {
-                    insert_thread(
-                        &mut ordered_ids,
-                        &mut by_id,
-                        t.clone(),
-                        CommentSide::Old,
-                        true,
-                    );
-                }
-            }
-            for t in base_only_threads {
-                insert_thread(&mut ordered_ids, &mut by_id, t, CommentSide::Old, false);
-            }
-        }
-    }
-
-    if change_threads.is_empty() {
-        for t in target_only_threads {
-            insert_thread(&mut ordered_ids, &mut by_id, t, CommentSide::New, true);
-        }
-    } else {
-        for t in &change_threads {
-            if commit_id_matches(&t.commit_id, target_commit_id) {
+        for t in &source_threads {
+            if commit_id_matches(t.effective_anchor_commit_id(), base_cid) {
                 insert_thread(
                     &mut ordered_ids,
                     &mut by_id,
                     t.clone(),
-                    CommentSide::New,
+                    CommentSide::Old,
                     true,
                 );
             }
         }
-        for t in change_threads {
-            insert_thread(&mut ordered_ids, &mut by_id, t, CommentSide::New, false);
+    }
+
+    for t in &source_threads {
+        if commit_id_matches(t.effective_anchor_commit_id(), target_commit_id) {
+            insert_thread(
+                &mut ordered_ids,
+                &mut by_id,
+                t.clone(),
+                CommentSide::New,
+                false,
+            );
         }
+    }
+    for t in source_threads {
+        insert_thread(&mut ordered_ids, &mut by_id, t, CommentSide::New, false);
     }
 
     ordered_ids
@@ -2664,10 +2655,18 @@ fn map_threads_for_diff(
 }
 
 fn thread_info_to_wire(thread: ThreadInfo, side: CommentSide) -> JjCommentThread {
+    let effective_anchor = String::from(thread.effective_anchor_commit_id());
+    let originated_commit_id = thread
+        .anchor_commit_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|a| !a.is_empty() && !commit_id_matches(a, &thread.commit_id))
+        .map(|_| thread.commit_id);
     JjCommentThread {
         id: thread.thread_id,
         change_id: thread.change_id,
-        commit_id: thread.commit_id,
+        commit_id: effective_anchor,
+        originated_commit_id,
         file_path: thread.filepath,
         side,
         line_range: thread.line_range.map(|lr| LineRangeSpec {
@@ -2923,16 +2922,29 @@ mod tests {
         )));
     }
 
+    /// Verifies interdiff mapping places both older-commit threads and anchored base threads on Old.
     #[test]
     fn maps_threads_onto_old_and_new_sides_for_interdiff() {
-        let base_thread = ThreadInfo {
+        let old_rev_thread = ThreadInfo {
             thread_id: String::from("t-base"),
             change_id: String::from("chg1"),
             commit_id: String::from("base1111"),
             git_commit_hash: String::from("base1111"),
+            anchor_commit_id: None,
             filepath: String::from("src/lib.rs"),
             line_range: Some(LineRange { start: 4, end: 6 }),
             comments: alloc::vec![String::from("Old note")],
+            resolved: false,
+        };
+        let anchored_old_thread = ThreadInfo {
+            thread_id: String::from("t-interdiff-old"),
+            change_id: String::from("chg1"),
+            commit_id: String::from("targ2222"),
+            git_commit_hash: String::from("targ2222"),
+            anchor_commit_id: Some(String::from("base1111")),
+            filepath: String::from("src/lib.rs"),
+            line_range: Some(LineRange { start: 7, end: 7 }),
+            comments: alloc::vec![String::from("Left-side interdiff note")],
             resolved: false,
         };
         let target_thread = ThreadInfo {
@@ -2940,6 +2952,7 @@ mod tests {
             change_id: String::from("chg1"),
             commit_id: String::from("targ2222"),
             git_commit_hash: String::from("targ2222"),
+            anchor_commit_id: None,
             filepath: String::from("src/lib.rs"),
             line_range: Some(LineRange { start: 10, end: 10 }),
             comments: alloc::vec![String::from("New note")],
@@ -2949,24 +2962,34 @@ mod tests {
         let mapped = map_threads_for_diff(
             "targ2222",
             Some("base1111"),
-            alloc::vec![base_thread, target_thread],
-            Vec::new(),
+            alloc::vec![old_rev_thread, anchored_old_thread, target_thread],
             Vec::new(),
         );
-        assert_eq!(mapped.len(), 2);
+        assert_eq!(mapped.len(), 3);
         assert_eq!(mapped[0].id, "t-base");
         assert_eq!(mapped[0].side, CommentSide::Old);
-        assert_eq!(mapped[1].id, "t-target");
-        assert_eq!(mapped[1].side, CommentSide::New);
+        assert_eq!(mapped[0].commit_id, "base1111");
+        assert_eq!(mapped[0].originated_commit_id, None);
+        assert_eq!(mapped[1].id, "t-interdiff-old");
+        assert_eq!(mapped[1].side, CommentSide::Old);
+        assert_eq!(mapped[1].commit_id, "base1111");
+        assert_eq!(mapped[1].originated_commit_id.as_deref(), Some("targ2222"));
+        assert_eq!(mapped[2].id, "t-target");
+        assert_eq!(mapped[2].side, CommentSide::New);
+        assert_eq!(mapped[2].commit_id, "targ2222");
+        assert_eq!(mapped[2].originated_commit_id, None);
     }
 
+    /// Verifies anchored left-side deletion comments stay isolated to child B across amends,
+    /// parent rebases, and evolog attribution without synthesizing fake parent commits.
     #[test]
-    fn maps_parent_diff_cross_change_base_threads_onto_old_side() {
-        let parent_thread = ThreadInfo {
-            thread_id: String::from("t-parent"),
-            change_id: String::from("chg-parent"),
-            commit_id: String::from("parent1111"),
-            git_commit_hash: String::from("parent1111"),
+    fn maps_anchored_deletion_threads_across_amends_rebases_and_evolog() {
+        let deletion_thread = ThreadInfo {
+            thread_id: String::from("t-del"),
+            change_id: String::from("chg-child"),
+            commit_id: String::from("child1111"),
+            git_commit_hash: String::from("child1111"),
+            anchor_commit_id: Some(String::from("parent1111")),
             filepath: String::from("docs/guide.md"),
             line_range: Some(LineRange { start: 3, end: 5 }),
             comments: alloc::vec![String::from("Why delete this?")],
@@ -2974,42 +2997,82 @@ mod tests {
         };
         let head_thread = ThreadInfo {
             thread_id: String::from("t-head"),
-            change_id: String::from("chg-head"),
-            commit_id: String::from("head2222"),
-            git_commit_hash: String::from("head2222"),
+            change_id: String::from("chg-child"),
+            commit_id: String::from("child1111"),
+            git_commit_hash: String::from("child1111"),
+            anchor_commit_id: None,
             filepath: String::from("docs/guide.md"),
             line_range: Some(LineRange { start: 8, end: 8 }),
             comments: alloc::vec![String::from("Clarify heading")],
             resolved: false,
         };
 
-        // Case 1: head change already has threads alongside a parent-commit deletion thread.
-        let both = map_threads_for_diff(
-            "head2222",
+        // 1. Child diff A1 -> B1 places the anchored deletion thread on Old and head thread on New.
+        let child_diff = map_threads_for_diff(
+            "child1111",
             Some("parent1111"),
-            alloc::vec![head_thread],
+            alloc::vec![deletion_thread.clone(), head_thread.clone()],
             Vec::new(),
-            alloc::vec![parent_thread.clone()],
         );
-        assert_eq!(both.len(), 2);
-        assert_eq!(both[0].id, "t-parent");
-        assert_eq!(both[0].change_id, "chg-parent");
-        assert_eq!(both[0].side, CommentSide::Old);
-        assert_eq!(both[1].id, "t-head");
-        assert_eq!(both[1].change_id, "chg-head");
-        assert_eq!(both[1].side, CommentSide::New);
+        assert_eq!(child_diff.len(), 2);
+        assert_eq!(child_diff[0].id, "t-del");
+        assert_eq!(child_diff[0].change_id, "chg-child");
+        assert_eq!(child_diff[0].side, CommentSide::Old);
+        assert_eq!(child_diff[0].commit_id, "parent1111");
+        assert_eq!(
+            child_diff[0].originated_commit_id.as_deref(),
+            Some("child1111")
+        );
+        assert_eq!(child_diff[1].id, "t-head");
+        assert_eq!(child_diff[1].side, CommentSide::New);
+        assert_eq!(child_diff[1].commit_id, "child1111");
+        assert_eq!(child_diff[1].originated_commit_id, None);
 
-        // Case 2: head change has no threads yet; parent-commit deletion thread still loads as Old.
-        let base_only = map_threads_for_diff(
-            "head2222",
+        // 2. Amending B1 -> B2 with the same parent A1 keeps the deletion thread inline on Old.
+        let after_amend = map_threads_for_diff(
+            "child2222",
             Some("parent1111"),
+            alloc::vec![deletion_thread.clone(), head_thread.clone()],
             Vec::new(),
-            Vec::new(),
-            alloc::vec![parent_thread],
         );
-        assert_eq!(base_only.len(), 1);
-        assert_eq!(base_only[0].id, "t-parent");
-        assert_eq!(base_only[0].side, CommentSide::Old);
+        assert_eq!(after_amend[0].id, "t-del");
+        assert_eq!(after_amend[0].side, CommentSide::Old);
+        assert_eq!(after_amend[0].commit_id, "parent1111");
+
+        // 3. Amending parent A1 -> A2 and rebasing B onto A2 keeps B's ownership without
+        //    mis-anchoring the historical A1 thread onto A2's Old side.
+        let after_parent_rebase = map_threads_for_diff(
+            "child2222",
+            Some("parent2222"),
+            alloc::vec![deletion_thread.clone()],
+            Vec::new(),
+        );
+        assert_eq!(after_parent_rebase.len(), 1);
+        assert_eq!(after_parent_rebase[0].id, "t-del");
+        assert_eq!(after_parent_rebase[0].change_id, "chg-child");
+        assert_eq!(after_parent_rebase[0].commit_id, "parent1111");
+        assert_eq!(after_parent_rebase[0].side, CommentSide::New);
+
+        // 4. Evolog attribution counts both threads on `child1111` and never synthesizes `parent1111`.
+        let mut evolog_commits = alloc::vec![JjCommit {
+            commit_id: String::from("child1111"),
+            short_commit_id: String::from("child111"),
+            parent_commit_ids: alloc::vec![String::from("parent1111")],
+            timestamp: String::from("2026-12-28 00:00:00"),
+            description: String::from("child commit"),
+            is_working_copy: true,
+            comment_count: 0,
+            unresolved_comment_count: 0,
+            approved: false,
+            clean_rebase_approved: false,
+            clean_rebase_source_commit_id: None,
+            clean_rebase_source_commit_number: None,
+        }];
+        apply_threads_to_evolog_commits(&mut evolog_commits, &[deletion_thread, head_thread]);
+        assert_eq!(evolog_commits.len(), 1);
+        assert_eq!(evolog_commits[0].commit_id, "child1111");
+        assert_eq!(evolog_commits[0].comment_count, 2);
+        assert_eq!(evolog_commits[0].unresolved_comment_count, 2);
     }
 
     #[test]
@@ -3058,6 +3121,7 @@ mod tests {
             change_id: String::from("chg-head"),
             commit_id: String::from("head2222"),
             git_commit_hash: String::from("head2222"),
+            anchor_commit_id: None,
             filepath: String::from("src/lib.rs"),
             line_range: Some(LineRange { start: 1, end: 1 }),
             comments: alloc::vec![String::from("Keep on New")],
@@ -3067,7 +3131,6 @@ mod tests {
             "head2222",
             self_base.as_deref(),
             alloc::vec![target_thread],
-            Vec::new(),
             Vec::new(),
         );
         assert_eq!(mapped.len(), 1);

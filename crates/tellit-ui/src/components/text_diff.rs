@@ -3993,6 +3993,7 @@ mod tests {
             side,
             resolved: false,
             commit_id: String::from("abc"),
+            originated_commit_id: None,
             change_id: String::from("ch1"),
             comments: Vec::new(),
         };
@@ -4409,6 +4410,7 @@ mod tests {
             id: String::from("t-in-hunk"),
             change_id: String::from("chg"),
             commit_id: String::from("cid"),
+            originated_commit_id: None,
             file_path: String::from("src/new_big.rs"),
             side: CommentSide::New,
             line_range: Some(LineRangeSpec {
@@ -4775,6 +4777,7 @@ mod tests {
             id: String::from("t-1"),
             change_id: String::from("chg1"),
             commit_id: String::from(commit_id),
+            originated_commit_id: None,
             file_path: String::from("src/lib.rs"),
             side: CommentSide::New,
             line_range: Some(LineRangeSpec { start: 1, end: 1 }),
@@ -4953,6 +4956,7 @@ mod tests {
         let mk_thread = |file_path: &str, side: CommentSide| JjCommentThread {
             id: String::from("t-1"),
             commit_id: String::from("0123456789abcdef0123456789abcdef01234567"),
+            originated_commit_id: None,
             change_id: String::from("chg-1"),
             file_path: String::from(file_path),
             side,
@@ -4991,6 +4995,7 @@ mod tests {
                 JjCommentThread {
                     id: String::from(id),
                     commit_id: String::from("0123456789abcdef0123456789abcdef01234567"),
+                    originated_commit_id: None,
                     change_id: String::from(change_id),
                     file_path: String::from("src/lib.rs"),
                     side,

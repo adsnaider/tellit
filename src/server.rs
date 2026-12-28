@@ -841,7 +841,13 @@ async fn post_jj_comment(
 ) -> Result<Json<CreateCommentResponse>, ApiError> {
     let thread_id = state
         .jj
-        .add_comment(&req.commit_id, &req.file_path, req.line_range, &req.content)
+        .add_comment(
+            &req.commit_id,
+            req.anchor_commit_id.as_deref(),
+            &req.file_path,
+            req.line_range,
+            &req.content,
+        )
         .await?;
     state.watch.broadcast_comments_changed();
     Ok(Json(CreateCommentResponse { thread_id }))

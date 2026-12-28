@@ -880,6 +880,7 @@ async fn jj_comments_crud_and_watch_sse_stream_work_end_to_end() {
         .post(format!("{}/api/jj/comments", server.url))
         .json(&CreateCommentRequest {
             commit_id: target_commit_1.clone(),
+            anchor_commit_id: None,
             file_path: String::from("src/main.rs"),
             line_range: Some(LineRangeSpec { start: 2, end: 2 }),
             content: String::from("nit on v1"),
@@ -1485,6 +1486,7 @@ async fn sse_endpoints_stream_uncompressed_when_client_accepts_gzip() {
         .post(format!("{}/api/jj/comments", server.url))
         .json(&CreateCommentRequest {
             commit_id: commit_oid,
+            anchor_commit_id: None,
             file_path: String::from("src/lib.rs"),
             line_range: Some(LineRangeSpec { start: 1, end: 1 }),
             content: String::from("stream check"),
@@ -2219,11 +2221,13 @@ async fn jj_parent_diff_comments_include_base_commit_old_threads_alongside_head_
     .unwrap();
     let client = reqwest::Client::new();
 
-    // Anchor a deletion comment on the parent commit and an addition comment on the head commit.
+    // Anchor a left-side deletion comment on the child commit (anchored to parent_commit) and an
+    // addition comment on the child commit, plus a separate comment authored directly on parent.
     let base_created: CreateCommentResponse = client
         .post(format!("{}/api/jj/comments", server.url))
         .json(&CreateCommentRequest {
-            commit_id: parent_commit.clone(),
+            commit_id: head_commit.clone(),
+            anchor_commit_id: Some(parent_commit.clone()),
             file_path: String::from("docs/guide.md"),
             line_range: Some(LineRangeSpec { start: 3, end: 3 }),
             content: String::from("Why remove the old paragraph?"),
@@ -2239,6 +2243,7 @@ async fn jj_parent_diff_comments_include_base_commit_old_threads_alongside_head_
         .post(format!("{}/api/jj/comments", server.url))
         .json(&CreateCommentRequest {
             commit_id: head_commit.clone(),
+            anchor_commit_id: None,
             file_path: String::from("docs/guide.md"),
             line_range: Some(LineRangeSpec { start: 3, end: 3 }),
             content: String::from("Nice replacement."),
@@ -2250,8 +2255,25 @@ async fn jj_parent_diff_comments_include_base_commit_old_threads_alongside_head_
         .await
         .unwrap();
 
-    // Parent-diff query (no `base` parameter) must return the parent-commit thread as `Old`
-    // alongside the head-commit thread as `New`.
+    let parent_own_created: CreateCommentResponse = client
+        .post(format!("{}/api/jj/comments", server.url))
+        .json(&CreateCommentRequest {
+            commit_id: parent_commit.clone(),
+            anchor_commit_id: None,
+            file_path: String::from("docs/guide.md"),
+            line_range: Some(LineRangeSpec { start: 1, end: 1 }),
+            content: String::from("Parent-only note."),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Child's parent-diff query returns only child-owned threads: the anchored deletion thread as
+    // `Old` (with `originated_commit_id = Some(head_commit)`) and the addition thread as `New`,
+    // never leaking `parent_own_created` from the parent change.
     let comments_resp: JjCommentsResponse = client
         .get(format!(
             "{}/api/jj/comments?target={head_commit}",
@@ -2269,9 +2291,13 @@ async fn jj_parent_diff_comments_include_base_commit_old_threads_alongside_head_
         .threads
         .iter()
         .find(|t| t.id == base_created.thread_id)
-        .expect("parent-commit thread must be returned for parent diff");
+        .expect("anchored deletion thread must be returned for child parent diff");
     assert_eq!(old_thread.side, CommentSide::Old);
     assert_eq!(old_thread.commit_id, parent_commit);
+    assert_eq!(
+        old_thread.originated_commit_id.as_deref(),
+        Some(head_commit.as_str())
+    );
     assert_eq!(old_thread.comments, vec!["Why remove the old paragraph?"]);
 
     let new_thread = comments_resp
@@ -2281,7 +2307,24 @@ async fn jj_parent_diff_comments_include_base_commit_old_threads_alongside_head_
         .expect("head-commit thread must be returned for parent diff");
     assert_eq!(new_thread.side, CommentSide::New);
     assert_eq!(new_thread.commit_id, head_commit);
+    assert_eq!(new_thread.originated_commit_id, None);
     assert_eq!(new_thread.comments, vec!["Nice replacement."]);
+
+    // Parent change sees only its own thread and never receives child's deletion comment.
+    let parent_resp: JjCommentsResponse = client
+        .get(format!(
+            "{}/api/jj/comments?target={parent_commit}",
+            server.url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(parent_resp.threads.len(), 1);
+    assert_eq!(parent_resp.threads[0].id, parent_own_created.thread_id);
+    assert_eq!(parent_resp.threads[0].side, CommentSide::New);
 
     server.shutdown();
     server.wait().await.unwrap();

@@ -406,6 +406,7 @@ mod tests {
             id: String::from(id),
             change_id: String::from("chg-1"),
             commit_id: String::from(commit_id),
+            originated_commit_id: None,
             file_path: String::from("docs/guide.md"),
             side,
             line_range,

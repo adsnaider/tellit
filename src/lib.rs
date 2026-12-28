@@ -61,6 +61,9 @@ pub struct ThreadData {
     pub filepath: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub line_range: Option<LineRange>,
+    /// Commit hash that `filepath` and `line_range` anchor to when different from the storing commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_commit_id: Option<String>,
     pub comments: Vec<String>,
     pub resolved: bool,
 }
@@ -71,11 +74,28 @@ pub struct ThreadInfo {
     pub change_id: String,
     pub commit_id: String,
     pub git_commit_hash: String,
+    /// Commit hash that `filepath` and `line_range` anchor to when different from `commit_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_commit_id: Option<String>,
     pub filepath: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub line_range: Option<LineRange>,
     pub comments: Vec<String>,
     pub resolved: bool,
+}
+
+impl ThreadInfo {
+    /// Returns the commit hash whose tree `filepath` and `line_range` refer to.
+    ///
+    /// Falls back to `commit_id` when `anchor_commit_id` is absent or blank.
+    #[must_use]
+    pub fn effective_anchor_commit_id(&self) -> &str {
+        self.anchor_commit_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.commit_id.as_str())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -774,6 +794,7 @@ pub fn add_comment(
         &current_dir,
         &change_id,
         &commit_id,
+        None,
         file,
         at,
         content,
@@ -810,13 +831,62 @@ pub fn add_comment_in(
     at: Option<LineRange>,
     content: String,
 ) -> Result<String> {
+    add_comment_anchored_in(store, workspace_root, rev, None, file, at, content)
+}
+
+/// Creates a `.tellit/` comment thread stored under `rev`'s originating change and commit,
+/// optionally anchoring `file` and `at` to a different `anchor_rev`.
+///
+/// When `anchor_rev` is `None`, empty, or resolves to the same commit as `rev`, `anchor_commit_id`
+/// is omitted from the serialized thread JSON.
+///
+/// # Errors
+///
+/// Returns an error if `rev` or `anchor_rev` cannot be resolved in `workspace_root`, or writing
+/// the JSON file fails.
+///
+/// # Examples
+///
+/// ```no_run
+/// use std::path::Path;
+///
+/// let id = tellit_cli::add_comment_anchored_in(
+///     Path::new("/repo/.tellit"),
+///     Path::new("/repo"),
+///     "@",
+///     Some("@-"),
+///     Path::new("src/lib.rs"),
+///     None,
+///     String::from("Why remove this?"),
+/// )?;
+/// assert!(!id.is_empty());
+/// # Ok::<(), anyhow::Error>(())
+/// ```
+pub fn add_comment_anchored_in(
+    store: &Path,
+    workspace_root: &Path,
+    rev: &str,
+    anchor_rev: Option<&str>,
+    file: &Path,
+    at: Option<LineRange>,
+    content: String,
+) -> Result<String> {
     let ids = get_rev_info_in(workspace_root, rev)?;
+    let anchor_commit_id = match anchor_rev.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(anchor) => {
+            let anchor_ids = get_rev_info_in(workspace_root, anchor)?;
+            (!commit_id_matches(&anchor_ids.commit_id, &ids.commit_id))
+                .then_some(anchor_ids.commit_id)
+        }
+        None => None,
+    };
     write_comment_thread(
         store,
         workspace_root,
         workspace_root,
         &ids.change_id,
         &ids.commit_id,
+        anchor_commit_id,
         file,
         at,
         content,
@@ -830,6 +900,7 @@ fn write_comment_thread(
     base_dir: &Path,
     change_id: &str,
     commit_id: &str,
+    anchor_commit_id: Option<String>,
     file: &Path,
     at: Option<LineRange>,
     content: String,
@@ -856,10 +927,15 @@ fn write_comment_thread(
         )
     })?;
 
+    let normalized_anchor = anchor_commit_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !commit_id_matches(s, commit_id));
+
     let thread_file = thread_dir.join(format!("{thread_id}.json"));
     let thread_data = ThreadData {
         filepath: rel_filepath,
         line_range: at,
+        anchor_commit_id: normalized_anchor,
         comments: vec![content],
         resolved: false,
     };
@@ -931,6 +1007,7 @@ pub fn get_thread(store: &Path, thread_id_query: &str) -> Result<ThreadInfo> {
         change_id: found.change_id,
         commit_id: found.git_commit_hash.clone(),
         git_commit_hash: found.git_commit_hash,
+        anchor_commit_id: thread_data.anchor_commit_id,
         filepath: thread_data.filepath,
         line_range: thread_data.line_range,
         comments: thread_data.comments,
@@ -1080,6 +1157,7 @@ impl StoreIndex {
                             change_id: change_name.clone(),
                             commit_id: commit_id.clone(),
                             git_commit_hash: commit_id.clone(),
+                            anchor_commit_id: thread_data.anchor_commit_id,
                             filepath: thread_data.filepath,
                             line_range: thread_data.line_range,
                             comments: thread_data.comments,
@@ -1288,6 +1366,7 @@ pub fn get_change_threads(store: &Path, change_query: &str) -> Result<Vec<Thread
                                 change_id: change_id.clone(),
                                 commit_id: commit_id.clone(),
                                 git_commit_hash: commit_id.clone(),
+                                anchor_commit_id: thread_data.anchor_commit_id,
                                 filepath: thread_data.filepath,
                                 line_range: thread_data.line_range,
                                 comments: thread_data.comments,
@@ -1345,6 +1424,7 @@ pub fn get_commit_thread_infos(store: &Path, commit_query: &str) -> Result<Vec<T
                                 change_id: change_id.clone(),
                                 commit_id: commit_id.clone(),
                                 git_commit_hash: commit_id.clone(),
+                                anchor_commit_id: thread_data.anchor_commit_id,
                                 filepath: thread_data.filepath,
                                 line_range: thread_data.line_range,
                                 comments: thread_data.comments,
@@ -1696,6 +1776,7 @@ mod tests {
         let initial_data = ThreadData {
             filepath: "src/main.rs".to_string(),
             line_range: Some(LineRange { start: 1, end: 5 }),
+            anchor_commit_id: None,
             comments: vec!["Initial comment".to_string()],
             resolved: false,
         };
@@ -1807,12 +1888,14 @@ mod tests {
         let thread_a = ThreadData {
             filepath: "src/a.rs".to_string(),
             line_range: None,
+            anchor_commit_id: None,
             comments: vec!["Thread on head".to_string()],
             resolved: false,
         };
         let thread_b = ThreadData {
             filepath: "src/b.rs".to_string(),
             line_range: None,
+            anchor_commit_id: None,
             comments: vec!["Thread on earlier".to_string()],
             resolved: true,
         };
@@ -2087,6 +2170,7 @@ esac
             serde_json::to_string(&ThreadData {
                 filepath: String::from("src/lib.rs"),
                 line_range: Some(LineRange { start: 1, end: 2 }),
+                anchor_commit_id: None,
                 comments: vec![String::from(msg)],
                 resolved,
             })
@@ -2116,5 +2200,124 @@ esac
         assert!(!index.is_commit_approved(commit_b));
         assert!(index.is_commit_approved(commit_c));
         assert!(!index.is_commit_approved("4444444444444444444444444444444444444444"));
+    }
+
+    /// Verifies legacy JSON decoding, anchored thread ownership under child B/B1, reply/resolve
+    /// round-tripping, and clean isolation from parent change A across all store readers.
+    #[test]
+    fn anchored_threads_stay_owned_by_originating_change_and_preserve_legacy_json() {
+        let dir = tempdir().unwrap();
+        let store = dir.path().join(".tellit");
+        let workspace = dir.path();
+
+        let parent_change = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let parent_commit = "1111111111111111111111111111111111111111";
+        let child_change = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let child_commit = "2222222222222222222222222222222222222222";
+
+        // 1. Legacy JSON without `anchor_commit_id` decodes cleanly with effective anchor = commit_id.
+        let legacy_dir = store.join(parent_change).join(parent_commit);
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        std::fs::write(
+            legacy_dir.join("legacy-1.json"),
+            r#"{"filepath":"src/a.rs","line_range":{"start":1,"end":1},"comments":["Legacy"],"resolved":false}"#,
+        )
+        .unwrap();
+        let legacy = get_thread(&store, "legacy-1").unwrap();
+        assert_eq!(legacy.anchor_commit_id, None);
+        assert_eq!(legacy.effective_anchor_commit_id(), parent_commit);
+
+        // 2. Writing a left-side comment on child B/B1 anchored to parent A1 stores under B/B1
+        //    with `anchor_commit_id = Some(parent_commit)`.
+        let anchored_id = write_comment_thread(
+            &store,
+            workspace,
+            workspace,
+            child_change,
+            child_commit,
+            Some(String::from(parent_commit)),
+            Path::new("src/a.rs"),
+            Some(LineRange { start: 3, end: 5 }),
+            String::from("Why remove this?"),
+        )
+        .unwrap();
+
+        // Same-commit anchor is omitted from stored JSON.
+        let same_commit_id = write_comment_thread(
+            &store,
+            workspace,
+            workspace,
+            child_change,
+            child_commit,
+            Some(String::from(child_commit)),
+            Path::new("src/b.rs"),
+            None,
+            String::from("Looks good"),
+        )
+        .unwrap();
+        let same_raw = std::fs::read_to_string(
+            store
+                .join(child_change)
+                .join(child_commit)
+                .join(format!("{same_commit_id}.json")),
+        )
+        .unwrap();
+        assert!(!same_raw.contains("anchor_commit_id"));
+
+        // 3. Replying and resolving preserves `anchor_commit_id`.
+        reply_comment(&store, &anchored_id, String::from("Fixed")).unwrap();
+        resolve_comment(&store, &anchored_id, false).unwrap();
+        let loaded = get_thread(&store, &anchored_id).unwrap();
+        assert_eq!(loaded.change_id, child_change);
+        assert_eq!(loaded.commit_id, child_commit);
+        assert_eq!(loaded.anchor_commit_id.as_deref(), Some(parent_commit));
+        assert_eq!(loaded.effective_anchor_commit_id(), parent_commit);
+        assert_eq!(loaded.comments, vec!["Why remove this?", "Fixed"]);
+        assert!(loaded.resolved);
+
+        // 4. Parent change A only sees its own legacy thread; child change B and commit B1 own
+        //    both child threads across StoreIndex, get_change_threads, get_commit_thread_infos,
+        //    and get_all_threads.
+        let index = StoreIndex::load(&store);
+        let parent_threads = index.change_threads(parent_change);
+        assert_eq!(parent_threads.len(), 1);
+        assert_eq!(parent_threads[0].thread_id, "legacy-1");
+        assert_eq!(
+            get_change_threads(&store, parent_change).unwrap(),
+            parent_threads
+        );
+        assert_eq!(
+            get_all_threads(&store, parent_change, None).unwrap(),
+            vec![String::from("legacy-1")]
+        );
+        assert_eq!(
+            get_commit_thread_infos(&store, parent_commit)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let child_threads = index.change_threads(child_change);
+        assert_eq!(child_threads.len(), 2);
+        assert_eq!(
+            get_change_threads(&store, child_change).unwrap(),
+            child_threads
+        );
+        assert_eq!(
+            get_commit_thread_infos(&store, child_commit).unwrap(),
+            child_threads
+        );
+        assert_eq!(
+            get_all_threads(&store, child_change, None).unwrap().len(),
+            2
+        );
+        let anchored_from_index = child_threads
+            .iter()
+            .find(|t| t.thread_id == anchored_id)
+            .unwrap();
+        assert_eq!(
+            anchored_from_index.anchor_commit_id.as_deref(),
+            Some(parent_commit)
+        );
     }
 }

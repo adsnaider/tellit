@@ -813,6 +813,7 @@ mod tests {
             id: String::from("t1"),
             change_id: String::from("chg1"),
             commit_id: String::from("111122223333"),
+            originated_commit_id: None,
             file_path: String::from("src/main.rs"),
             side: CommentSide::New,
             line_range: Some(LineRangeSpec { start: 10, end: 12 }),

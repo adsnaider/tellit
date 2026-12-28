@@ -75,8 +75,8 @@ use components::text_diff::expanded::{
 use components::text_diff::word_highlight;
 use components::text_diff::{
     ActiveComposer, CHUNK_WINDOW_STEP_LINES, CreateThreadEvent, ExpandAction, ExpandLinesEvent,
-    LineSelectionDrag, commit_oid_matches, extract_snippet_for_file, is_thread_visible_inline,
-    parse_comment_side, thread_matches_file,
+    LineSelectionDrag, extract_snippet_for_file, is_thread_visible_inline, parse_comment_side,
+    thread_matches_file,
 };
 use route::{AppRoute, RouteQuery};
 pub use state::{ConnectionState, DiffViewMode, RepoStatusState, ResolvedTheme};
@@ -2293,45 +2293,38 @@ fn connect_watch(
     }
 }
 
-fn select_comment_commit_id<'a>(
+/// Originating commit and optional base-commit anchor submitted when creating a comment thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CommentCommitTarget {
+    commit_id: String,
+    anchor_commit_id: Option<String>,
+}
+
+fn build_comment_commit_target(
     side: CommentSide,
-    base_commit: &'a str,
-    target_commit: &'a str,
-) -> &'a str {
-    if side == CommentSide::Old && !base_commit.is_empty() {
-        base_commit
-    } else {
-        target_commit
+    base_commit: &str,
+    target_commit: &str,
+) -> CommentCommitTarget {
+    let anchor_commit_id = (side == CommentSide::Old
+        && !base_commit.is_empty()
+        && !commit_ids_match(base_commit, target_commit))
+    .then(|| String::from(base_commit));
+    CommentCommitTarget {
+        commit_id: String::from(target_commit),
+        anchor_commit_id,
     }
 }
 
 fn scope_threads_for_diff(
     threads: &[JjCommentThread],
     selected_change_id: &str,
-    diff_base_commit: &str,
-    diff_target_commit: &str,
-    files: &[Arc<DiffFile>],
 ) -> Vec<JjCommentThread> {
+    if selected_change_id.is_empty() {
+        return threads.to_vec();
+    }
     threads
         .iter()
-        .filter(|t| {
-            if !selected_change_id.is_empty() && t.change_id == selected_change_id {
-                return true;
-            }
-            if t.side == CommentSide::New
-                && !diff_target_commit.is_empty()
-                && commit_oid_matches(&t.commit_id, diff_target_commit)
-            {
-                return true;
-            }
-            if t.side == CommentSide::Old
-                && !diff_base_commit.is_empty()
-                && commit_oid_matches(&t.commit_id, diff_base_commit)
-            {
-                return files.iter().any(|f| thread_matches_file(t, f));
-            }
-            selected_change_id.is_empty()
-        })
+        .filter(|t| commit_ids_match(&t.change_id, selected_change_id))
         .cloned()
         .collect()
 }
@@ -2348,14 +2341,8 @@ fn resolve_thread_card_path<'a>(
 
 fn scoped_comments_untracked(ctx: AppCtx) -> Vec<JjCommentThread> {
     let selected_cid = ctx.selected_change_id.get_untracked();
-    ctx.comments.with_untracked(|threads| {
-        ctx.diff_data.with_untracked(|diff| match diff.as_ref() {
-            Some(d) => {
-                scope_threads_for_diff(threads, &selected_cid, &d.base_commit, &d.commit, &d.files)
-            }
-            None => scope_threads_for_diff(threads, &selected_cid, "", "", &[]),
-        })
-    })
+    ctx.comments
+        .with_untracked(|threads| scope_threads_for_diff(threads, &selected_cid))
 }
 
 struct ThreadScrollRequest {
@@ -3380,13 +3367,13 @@ pub fn App() -> impl IntoView {
             evt.on_done.run(Err(String::from("No active diff loaded")));
             return;
         };
-        let commit_id =
-            select_comment_commit_id(evt.side, &diff.base_commit, &diff.commit).to_owned();
+        let target = build_comment_commit_target(evt.side, &diff.base_commit, &diff.commit);
 
         spawn_local(async move {
             let _comment_guard = CommentMutationSuppressionGuard::enter(ctx);
             let req = CreateCommentRequest {
-                commit_id,
+                commit_id: target.commit_id,
+                anchor_commit_id: target.anchor_commit_id,
                 file_path: evt.file_path,
                 line_range: evt.line_range,
                 content: evt.body,
@@ -3463,18 +3450,8 @@ pub fn App() -> impl IntoView {
 
     let scoped_comments = Memo::new(move |_| {
         let selected_cid = ctx.selected_change_id.get();
-        ctx.comments.with(|threads| {
-            ctx.diff_data.with(|diff| match diff.as_ref() {
-                Some(d) => scope_threads_for_diff(
-                    threads,
-                    &selected_cid,
-                    &d.base_commit,
-                    &d.commit,
-                    &d.files,
-                ),
-                None => scope_threads_for_diff(threads, &selected_cid, "", "", &[]),
-            })
-        })
+        ctx.comments
+            .with(|threads| scope_threads_for_diff(threads, &selected_cid))
     });
 
     let comment_counts_by_file = Memo::new(move |_| {
@@ -4822,31 +4799,50 @@ mod tests {
         );
     }
 
+    /// Verifies new comments always originate on the target commit and attach `anchor_commit_id`
+    /// only for left-side comments against a distinct non-empty base commit.
     #[test]
-    fn select_comment_commit_id_routes_old_side_to_base_on_parent_and_interdiff() {
+    fn build_comment_commit_target_stores_on_target_and_anchors_old_side_to_base() {
         let base = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let target = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
         assert_eq!(
-            select_comment_commit_id(CommentSide::Old, base, target),
-            base
+            build_comment_commit_target(CommentSide::Old, base, target),
+            CommentCommitTarget {
+                commit_id: String::from(target),
+                anchor_commit_id: Some(String::from(base)),
+            }
         );
         assert_eq!(
-            select_comment_commit_id(CommentSide::New, base, target),
-            target
+            build_comment_commit_target(CommentSide::New, base, target),
+            CommentCommitTarget {
+                commit_id: String::from(target),
+                anchor_commit_id: None,
+            }
         );
-        // Empty base falls back to target so submission never sends an empty commit ID.
+        // Empty base or self-diff omits `anchor_commit_id`.
         assert_eq!(
-            select_comment_commit_id(CommentSide::Old, "", target),
-            target
+            build_comment_commit_target(CommentSide::Old, "", target),
+            CommentCommitTarget {
+                commit_id: String::from(target),
+                anchor_commit_id: None,
+            }
+        );
+        assert_eq!(
+            build_comment_commit_target(CommentSide::Old, target, target),
+            CommentCommitTarget {
+                commit_id: String::from(target),
+                anchor_commit_id: None,
+            }
         );
     }
 
+    /// Verifies strict per-change scoping retains only the selected change's threads (including
+    /// anchored Old-side threads on renamed files) and excludes parent-change threads.
     #[test]
-    fn scope_threads_for_diff_keeps_change_threads_and_in_diff_base_threads_only() {
+    fn scope_threads_for_diff_enforces_strict_per_change_isolation() {
         let base = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let target = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-        let unrelated_commit = "cccccccccccccccccccccccccccccccccccccccc";
 
         let mk_file = |path: &str, old_path: Option<&str>, status: tellit_types::FileStatus| {
             Arc::new(DiffFile {
@@ -4869,19 +4865,24 @@ mod tests {
             ),
         ];
 
-        let mk_thread =
-            |id: &str, change_id: &str, commit_id: &str, file_path: &str, side: CommentSide| {
-                JjCommentThread {
-                    id: String::from(id),
-                    change_id: String::from(change_id),
-                    commit_id: String::from(commit_id),
-                    file_path: String::from(file_path),
-                    side,
-                    line_range: Some(LineRangeSpec { start: 3, end: 3 }),
-                    resolved: false,
-                    comments: alloc::vec![String::from("note")],
-                }
-            };
+        let mk_thread = |id: &str,
+                         change_id: &str,
+                         commit_id: &str,
+                         originated_commit_id: Option<&str>,
+                         file_path: &str,
+                         side: CommentSide| {
+            JjCommentThread {
+                id: String::from(id),
+                change_id: String::from(change_id),
+                commit_id: String::from(commit_id),
+                originated_commit_id: originated_commit_id.map(String::from),
+                file_path: String::from(file_path),
+                side,
+                line_range: Some(LineRangeSpec { start: 3, end: 3 }),
+                resolved: false,
+                comments: alloc::vec![String::from("note")],
+            }
+        };
 
         let threads = alloc::vec![
             // Selected change thread on a modified file -> kept.
@@ -4889,6 +4890,7 @@ mod tests {
                 "t-head-doc",
                 "chg-head",
                 target,
+                None,
                 "docs/guide.md",
                 CommentSide::New
             ),
@@ -4897,58 +4899,40 @@ mod tests {
                 "t-head-reverted",
                 "chg-head",
                 target,
+                None,
                 "src/reverted.rs",
                 CommentSide::New
             ),
-            // Parent-commit Old thread on a file touched in diff.files -> kept.
+            // Selected change left-side deletion thread on renamed file's old_path -> kept.
             mk_thread(
-                "t-base-doc",
-                "chg-parent",
+                "t-head-renamed-old",
+                "chg-head",
                 base,
-                "docs/guide.md",
-                CommentSide::Old
-            ),
-            // Parent-commit Old thread on a renamed file's old_path -> kept.
-            mk_thread(
-                "t-base-renamed",
-                "chg-parent",
-                base,
+                Some(target),
                 "docs/old_name.md",
                 CommentSide::Old
             ),
-            // Parent-commit Old thread on an untouched file NOT in diff.files -> dropped.
+            // Parent-change thread on the same file -> strictly excluded.
             mk_thread(
-                "t-base-untouched",
+                "t-parent-doc",
                 "chg-parent",
                 base,
-                "src/untouched.rs",
-                CommentSide::Old
-            ),
-            // Cross-change Old thread from an unrelated commit -> dropped.
-            mk_thread(
-                "t-other-commit",
-                "chg-other",
-                unrelated_commit,
+                None,
                 "docs/guide.md",
                 CommentSide::Old
             ),
         ];
 
-        let scoped = scope_threads_for_diff(&threads, "chg-head", base, target, &files);
+        let scoped = scope_threads_for_diff(&threads, "chg-head");
         let ids: Vec<&str> = scoped.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(
             ids,
-            alloc::vec![
-                "t-head-doc",
-                "t-head-reverted",
-                "t-base-doc",
-                "t-base-renamed",
-            ]
+            alloc::vec!["t-head-doc", "t-head-reverted", "t-head-renamed-old"]
         );
 
         // Renamed file Old-side thread maps onto the file's new card path.
         assert_eq!(
-            resolve_thread_card_path(&scoped[3], &files),
+            resolve_thread_card_path(&scoped[2], &files),
             "docs/new_name.md"
         );
     }

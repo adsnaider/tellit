@@ -4028,65 +4028,54 @@ pub fn App() -> impl IntoView {
                 <div class="topbar-meta">
                     {move || is_jj_workspace.get().then(|| view! {
                         <>
-                            <div class="topbar-view-controls">
-                                <div class="segmented" role="group" aria-label="Content view mode">
-                                    <button
-                                        type="button"
-                                        class=move || if ctx.content_mode.get() == ContentViewMode::Diff {
-                                            "segmented__btn segmented__btn--active"
-                                        } else {
-                                            "segmented__btn"
-                                        }
-                                        on:click=move |_| {
-                                            set_content_mode(ctx, ContentViewMode::Diff);
-                                        }
-                                    >
-                                        "Diff"
-                                    </button>
-                                    <button
-                                        type="button"
-                                        class=move || if ctx.content_mode.get() == ContentViewMode::Full {
-                                            "segmented__btn segmented__btn--active"
-                                        } else {
-                                            "segmented__btn"
-                                        }
-                                        on:click=move |_| {
-                                            set_content_mode(ctx, ContentViewMode::Full);
-                                        }
-                                    >
-                                        "Full"
-                                    </button>
-                                </div>
-                                {move || (ctx.content_mode.get() == ContentViewMode::Diff).then(|| view! {
-                                    <div class="segmented" role="group" aria-label="Diff layout mode">
-                                        <button
-                                            type="button"
-                                            class=move || if ctx.diff_mode.get() == DiffViewMode::Unified {
-                                                "segmented__btn segmented__btn--active"
-                                            } else {
-                                                "segmented__btn"
-                                            }
-                                            on:click=move |_| {
-                                                set_diff_mode(ctx, DiffViewMode::Unified);
-                                            }
-                                        >
-                                            "Unified"
-                                        </button>
-                                        <button
-                                            type="button"
-                                            class=move || if ctx.diff_mode.get() == DiffViewMode::Split {
-                                                "segmented__btn segmented__btn--active"
-                                            } else {
-                                                "segmented__btn"
-                                            }
-                                            on:click=move |_| {
-                                                set_diff_mode(ctx, DiffViewMode::Split);
-                                            }
-                                        >
-                                            "Split"
-                                        </button>
-                                    </div>
-                                })}
+                            <div class="segmented" role="group" aria-label="View mode">
+                                <button
+                                    type="button"
+                                    title="Unified diff (Shift+U)"
+                                    class=move || if ctx.content_mode.get() == ContentViewMode::Diff
+                                        && ctx.diff_mode.get() == DiffViewMode::Unified
+                                    {
+                                        "segmented__btn segmented__btn--active"
+                                    } else {
+                                        "segmented__btn"
+                                    }
+                                    on:click=move |_| {
+                                        set_diff_mode(ctx, DiffViewMode::Unified);
+                                    }
+                                >
+                                    "Unified"
+                                </button>
+                                <button
+                                    type="button"
+                                    title="Split diff (s)"
+                                    class=move || if ctx.content_mode.get() == ContentViewMode::Diff
+                                        && ctx.diff_mode.get() == DiffViewMode::Split
+                                    {
+                                        "segmented__btn segmented__btn--active"
+                                    } else {
+                                        "segmented__btn"
+                                    }
+                                    on:click=move |_| {
+                                        set_diff_mode(ctx, DiffViewMode::Split);
+                                    }
+                                >
+                                    "Split"
+                                </button>
+                                <span class="segmented__divider" aria-hidden="true"></span>
+                                <button
+                                    type="button"
+                                    title="Full file view (f)"
+                                    class=move || if ctx.content_mode.get() == ContentViewMode::Full {
+                                        "segmented__btn segmented__btn--active"
+                                    } else {
+                                        "segmented__btn"
+                                    }
+                                    on:click=move |_| {
+                                        set_content_mode(ctx, ContentViewMode::Full);
+                                    }
+                                >
+                                    "Full"
+                                </button>
                             </div>
                             <UnresolvedJumpMenu
                                 threads=scoped_comments

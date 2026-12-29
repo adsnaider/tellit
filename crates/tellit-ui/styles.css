@@ -331,12 +331,6 @@ button {
   gap: 8px;
 }
 
-.topbar-view-controls {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
 .brand {
   display: flex;
   align-items: center;
@@ -1706,6 +1700,14 @@ button.viewed-toggle--checked {
 .segmented__btn--active {
   background-color: var(--color-bg-tertiary);
   color: var(--color-text-primary);
+}
+
+.segmented__divider {
+  width: 1px;
+  align-self: stretch;
+  margin: 3px 2px;
+  background-color: var(--color-border);
+  flex-shrink: 0;
 }
 
 .diff-card__body--flush {

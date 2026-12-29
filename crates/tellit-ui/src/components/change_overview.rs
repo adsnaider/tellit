@@ -485,7 +485,7 @@ pub fn ChangeOverview(
                                                     active_composer=card_slot.active_composer
                                                     md_mode=card_slot.md_mode
                                                     md_full_ready=card_slot.md_full_ready
-                                                    pending_md_scroll=card_slot.pending_md_scroll
+                                                    pending_view_scroll=card_slot.pending_view_scroll
                                                     is_near_viewport=card_slot.is_near_viewport
                                                     loading_chunks=card_slot.loading_chunks
                                                     load_error=card_slot.load_error

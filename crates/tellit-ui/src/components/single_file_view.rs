@@ -194,7 +194,7 @@ pub fn SingleFileView(
                             active_composer=slot.active_composer
                             md_mode=slot.md_mode
                             md_full_ready=slot.md_full_ready
-                            pending_md_scroll=slot.pending_md_scroll
+                            pending_view_scroll=slot.pending_view_scroll
                             is_near_viewport=slot.is_near_viewport
                             loading_chunks=slot.loading_chunks
                             load_error=slot.load_error

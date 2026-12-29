@@ -70,8 +70,9 @@ pub fn HelpModal(#[prop(into)] is_open: Signal<bool>, on_close: Callback<()>) ->
 
                         <section class="help-section">
                             <h3 class="help-section__title">"Review & View Actions"</h3>
-                            <ShortcutRow keys=&["Shift+U"] label="Unified diff view" />
-                            <ShortcutRow keys=&["s"] label="Split diff view" />
+                            <ShortcutRow keys=&["f"] label="Toggle Diff / Full file view" />
+                            <ShortcutRow keys=&["Shift+U"] label="Unified diff view (switches to Diff)" />
+                            <ShortcutRow keys=&["s"] label="Split diff view (switches to Diff)" />
                             <ShortcutRow keys=&["v"] label="Toggle viewed on active file" />
                             <ShortcutRow keys=&["Shift+V"] label="Mark viewed and open next unviewed (or overview)" />
                             <ShortcutRow keys=&["c"] label="Comment on focused line" />

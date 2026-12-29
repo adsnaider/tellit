@@ -29,11 +29,12 @@ use crate::components::image_diff::ImageDiffBody;
 use crate::components::is_plain_primary_click;
 use crate::components::markdown_diff::scroll_anchor::{
     CodeRestoreFollowUp, MAX_NEAREST_LINE_DISTANCE, RestoreDistanceLimit, ScrollSurface,
-    TabScrollAnchor, capture_tab_scroll_anchor, clear_chunk_content_visibility_overrides,
-    finish_code_scroll_restore, force_chunks_content_visibility_visible,
-    is_card_scrolled_into_view, required_window_limit_for_line,
-    required_window_limit_for_line_with_limit, restore_tab_scroll_anchor,
-    restore_tab_scroll_anchor_with_limit, switch_markdown_mode,
+    ViewScrollAnchor, ViewScrollTarget, capture_view_scroll_anchor,
+    clear_chunk_content_visibility_overrides, finish_code_scroll_restore,
+    force_chunks_content_visibility_visible, is_card_scrolled_into_view,
+    required_window_limit_for_full_line, required_window_limit_for_line,
+    required_window_limit_for_line_with_limit, restore_view_scroll_anchor,
+    restore_view_scroll_anchor_with_limit, switch_markdown_mode,
 };
 use crate::components::markdown_diff::{MarkdownPreviewBody, MarkdownRenderMode};
 use crate::components::viewed_check::{ViewedCheckIndicator, ViewedCheckState};
@@ -44,7 +45,9 @@ use expanded::{
     HiddenGap, MergedChunk, compute_auto_expand_plan, has_hidden_context, matches_surviving_gap,
     merge_chunks_for_file, supports_expansion,
 };
-use full_view::{FullCodeView, FullLinesLoadedEvent, extract_full_file_snippet};
+use full_view::{
+    FullCodeView, FullLinesLoadedEvent, build_commit_message_lines, extract_full_file_snippet,
+};
 use split::{SideBySideRow, pair_side_by_side_rows};
 use word_highlight::render_code_line;
 
@@ -467,7 +470,7 @@ enum ExpandBarPosition {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RestoreRafKind {
-    MarkdownTab,
+    ViewMode,
     ExpandBar,
 }
 
@@ -498,7 +501,7 @@ enum ContextScrollAnchor {
     /// viewport focal code line across the expansion or collapse.
     FocalLine {
         /// Captured code viewport anchor.
-        tab_anchor: TabScrollAnchor,
+        tab_anchor: ViewScrollAnchor,
         /// Maximum line-matching distance (`Bounded` on expand, `Unbounded` on collapse).
         distance_limit: RestoreDistanceLimit,
         /// `true` when waiting for manual expansions to collapse (`"Collapse context"`).
@@ -805,7 +808,7 @@ fn restore_context_scroll_anchor(
         ..
     } = anchor
     {
-        return restore_tab_scroll_anchor_with_limit(card_el, tab_anchor, distance_limit)
+        return restore_view_scroll_anchor_with_limit(card_el, tab_anchor, distance_limit)
             .map(ContextRestoreFollowUp::Focal);
     }
 
@@ -1322,7 +1325,7 @@ pub fn TextDiffCard(
     active_composer: RwSignal<Option<ActiveComposer>>,
     md_mode: RwSignal<MarkdownRenderMode>,
     md_full_ready: RwSignal<bool>,
-    pending_md_scroll: RwSignal<Option<TabScrollAnchor>>,
+    pending_view_scroll: RwSignal<Option<ViewScrollAnchor>>,
     #[prop(into)] is_near_viewport: Signal<bool>,
     #[prop(into)] loading_chunks: Signal<bool>,
     #[prop(into)] load_error: Signal<Option<String>>,
@@ -1377,6 +1380,7 @@ pub fn TextDiffCard(
         Memo::new(move |_| collapsed_files.with(|set| set.contains(&path_for_collapsed)));
 
     let whole_file_composing = RwSignal::new(false);
+    let full_code_failed = RwSignal::new(false);
     let pending_expand_scroll = RwSignal::new(Option::<ContextScrollAnchor>::None);
     let card_ref = NodeRef::<leptos::html::Article>::new();
     let observed_el = StoredValue::new_local(Option::<web_sys::Element>::None);
@@ -1396,7 +1400,7 @@ pub fn TextDiffCard(
     });
     on_cleanup(move || {
         scroll_restore.cancel();
-        let _ = pending_md_scroll.try_set(None);
+        let _ = pending_view_scroll.try_set(None);
         let _ = pending_expand_scroll.try_set(None);
         let mut prev = None;
         let _ = observed_el.try_update_value(|slot| {
@@ -1590,8 +1594,9 @@ pub fn TextDiffCard(
         last_commits.set_value(Some(cur_commits));
         if changed {
             scroll_restore.cancel();
-            let _ = pending_md_scroll.try_set(None);
+            let _ = pending_view_scroll.try_set(None);
             let _ = pending_expand_scroll.try_set(None);
+            let _ = full_code_failed.try_set(false);
         }
     });
 
@@ -1650,87 +1655,123 @@ pub fn TextDiffCard(
         }
     });
 
-    // Restore viewport scroll position once the destination Markdown mode mounts and lays out.
+    // Restore viewport scroll position once the destination view mode (`Diff <-> Full`,
+    // `Preview <-> Code`, or `Unified <-> Split`) mounts and lays out.
     Effect::new(move |_| {
-        if !is_md {
+        if is_img {
             return;
         }
-        let Some(anchor) = pending_md_scroll.get() else {
+        let Some(anchor) = pending_view_scroll.get() else {
             return;
         };
-        let current_surface = ScrollSurface::for_markdown_mode(md_mode.get());
-        if current_surface != anchor.target_surface || is_collapsed_sig.get() {
-            scroll_restore.cancel_if(RestoreRafKind::MarkdownTab);
-            pending_md_scroll.set(None);
+        let cm = content_mode.get();
+        let card_md_mode = if is_md {
+            md_mode.get()
+        } else {
+            MarkdownRenderMode::Code
+        };
+        let current_target = ViewScrollTarget::new(is_md, cm, card_md_mode);
+        if current_target != anchor.target || is_collapsed_sig.get() {
+            scroll_restore.cancel_if(RestoreRafKind::ViewMode);
+            pending_view_scroll.set(None);
             return;
         }
 
-        let cm = content_mode.get();
-        match current_surface {
-            ScrollSurface::CodeLines => {
-                if cm == ContentViewMode::Full {
-                    let is_deleted = file.with(|f| f.status == FileStatus::Deleted);
-                    let ready = file_exp_memo.with(|exp_opt| {
-                        exp_opt.as_ref().is_some_and(|exp| {
-                            if is_deleted {
-                                exp.old_lines.is_complete()
-                            } else {
-                                exp.new_lines.is_complete()
-                            }
-                        })
-                    });
-                    if !ready {
-                        return;
-                    }
+        match (cm, current_target.surface) {
+            (ContentViewMode::Full, ScrollSurface::CodeLines) => {
+                if !is_single_file && !is_near_viewport.get() {
+                    return;
+                }
+                if full_code_failed.get() {
+                    pending_view_scroll.set(None);
+                    return;
+                }
+                let total_lines = if is_commit_msg {
+                    let desc = commit_description.get();
+                    let count = file.with(|f| build_commit_message_lines(f, desc.as_deref()).len());
+                    Some(u32::try_from(count).unwrap_or(u32::MAX))
                 } else {
-                    let chunks_loaded = file.with(|f| f.chunks_loaded);
-                    if !chunks_loaded {
-                        if load_error.with(Option::is_some) {
-                            pending_md_scroll.set(None);
+                    let is_deleted = file.with(|f| f.status == FileStatus::Deleted);
+                    file_exp_memo.with(|exp_opt| {
+                        let exp = exp_opt.as_ref()?;
+                        if is_deleted {
+                            exp.old_lines.is_complete().then(|| {
+                                exp.old_total_lines
+                                    .unwrap_or_else(|| exp.old_lines.cached_line_count())
+                            })
+                        } else {
+                            exp.new_lines.is_complete().then(|| {
+                                exp.new_total_lines
+                                    .unwrap_or_else(|| exp.new_lines.cached_line_count())
+                            })
                         }
+                    })
+                };
+                let Some(total_lines) = total_lines else {
+                    return;
+                };
+                if let Some(target_line) = anchor.source_line {
+                    let current_limit = visible_line_limit.get();
+                    if let Some(next_limit) =
+                        required_window_limit_for_full_line(total_lines, current_limit, target_line)
+                    {
+                        visible_line_limit.set(next_limit);
+                        on_window_expanded.run(());
                         return;
-                    }
-                    let merged_chunks = merged_chunks_memo.get();
-                    let mode = diff_mode.get();
-                    if let Some(target_line) = anchor.source_line {
-                        let current_limit = visible_line_limit.get();
-                        if let Some(next_limit) = required_window_limit_for_line(
-                            &merged_chunks,
-                            mode,
-                            current_limit,
-                            target_line,
-                        ) {
-                            visible_line_limit.set(next_limit);
-                            on_window_expanded.run(());
-                            return;
-                        }
                     }
                 }
             }
-            ScrollSurface::RenderedMarkdown => {
-                if cm == ContentViewMode::Full {
-                    if !is_near_viewport.get() || !md_full_ready.get() {
+            (ContentViewMode::Diff, ScrollSurface::CodeLines) => {
+                diff_mode.track();
+                if !is_single_file && !is_near_viewport.get() {
+                    return;
+                }
+                let chunks_loaded = file.with(|f| f.chunks_loaded);
+                if !chunks_loaded {
+                    if load_error.with(Option::is_some) {
+                        pending_view_scroll.set(None);
+                    }
+                    return;
+                }
+                let merged_chunks = merged_chunks_memo.get();
+                let mode = diff_mode.get();
+                if let Some(target_line) = anchor.source_line {
+                    let current_limit = visible_line_limit.get();
+                    if let Some(next_limit) = required_window_limit_for_line(
+                        &merged_chunks,
+                        mode,
+                        current_limit,
+                        target_line,
+                    ) {
+                        visible_line_limit.set(next_limit);
+                        on_window_expanded.run(());
                         return;
                     }
-                } else {
-                    diff_mode.track();
-                    if !is_near_viewport.get() {
-                        return;
+                }
+            }
+            (ContentViewMode::Full, ScrollSurface::RenderedMarkdown) => {
+                if (!is_single_file && !is_near_viewport.get()) || !md_full_ready.get() {
+                    return;
+                }
+            }
+            (ContentViewMode::Diff, ScrollSurface::RenderedMarkdown) => {
+                diff_mode.track();
+                if !is_single_file && !is_near_viewport.get() {
+                    return;
+                }
+                if !file.with(|f| f.chunks_loaded) {
+                    if load_error.with(Option::is_some) {
+                        pending_view_scroll.set(None);
                     }
-                    if !file.with(|f| f.chunks_loaded) {
-                        if load_error.with(Option::is_some) {
-                            pending_md_scroll.set(None);
-                        }
-                        return;
-                    }
+                    return;
                 }
             }
         }
 
-        pending_md_scroll.set(None);
+        pending_view_scroll.set(None);
         scroll_restore.schedule(
-            RestoreRafKind::MarkdownTab,
-            move |el| restore_tab_scroll_anchor(el, anchor),
+            RestoreRafKind::ViewMode,
+            move |el| restore_view_scroll_anchor(el, anchor),
             move |card, follow_up| finish_code_scroll_restore(card, &follow_up),
         );
     });
@@ -1784,7 +1825,13 @@ pub fn TextDiffCard(
         pending_expand_scroll.set(None);
         let article = card_ref.get_untracked();
         let card_el: Option<&web_sys::Element> = article.as_deref().map(AsRef::as_ref);
-        switch_markdown_mode(card_el, md_mode, pending_md_scroll, next_mode);
+        switch_markdown_mode(
+            card_el,
+            content_mode.get_untracked(),
+            md_mode,
+            pending_view_scroll,
+            next_mode,
+        );
     };
     let display_path = Memo::new(move |_| {
         file.with(|f| match f.old_path {
@@ -1953,10 +2000,14 @@ pub fn TextDiffCard(
                                         .get_untracked()
                                         .filter(|article| is_card_scrolled_into_view(article.as_ref()))
                                         .and_then(|article| {
-                                            capture_tab_scroll_anchor(
+                                            capture_view_scroll_anchor(
                                                 article.as_ref(),
                                                 ScrollSurface::CodeLines,
-                                                ScrollSurface::CodeLines,
+                                                ViewScrollTarget::new(
+                                                    false,
+                                                    ContentViewMode::Diff,
+                                                    MarkdownRenderMode::Code,
+                                                ),
                                             )
                                         })
                                         .map(|tab_anchor| ContextScrollAnchor::FocalLine {
@@ -2000,10 +2051,14 @@ pub fn TextDiffCard(
                                                 .get_untracked()
                                                 .filter(|article| is_card_scrolled_into_view(article.as_ref()))
                                                 .and_then(|article| {
-                                                    capture_tab_scroll_anchor(
+                                                    capture_view_scroll_anchor(
                                                         article.as_ref(),
                                                         ScrollSurface::CodeLines,
-                                                        ScrollSurface::CodeLines,
+                                                        ViewScrollTarget::new(
+                                                            false,
+                                                            ContentViewMode::Diff,
+                                                            MarkdownRenderMode::Code,
+                                                        ),
                                                     )
                                                 })
                                                 .map(|tab_anchor| ContextScrollAnchor::FocalLine {
@@ -2275,16 +2330,18 @@ pub fn TextDiffCard(
                                     {md_preview_panel}
                                     {move || {
                                         if !show_code.get() {
+                                            full_code_failed.set(false);
                                             composer_selector.with_value(Selector::clear);
                                             thread_notifier.update_value(ThreadSlotNotifier::clear);
                                             return ().into_any();
                                         }
 
                                         if content_mode.get() == ContentViewMode::Full {
+                                            full_code_failed.set(false);
                                             composer_selector.with_value(Selector::clear);
                                             thread_notifier.update_value(ThreadSlotNotifier::clear);
                                             let has_pending_scroll = Signal::derive(move || {
-                                                pending_md_scroll.with(Option::is_some)
+                                                pending_view_scroll.with(Option::is_some)
                                                     || pending_expand_scroll.with(Option::is_some)
                                             });
                                             let is_scroll_restore_active =
@@ -2309,10 +2366,13 @@ pub fn TextDiffCard(
                                                     on_create_thread=on_create_thread
                                                     on_reply=on_reply
                                                     on_toggle_resolve=on_toggle_resolve
+                                                    full_code_failed=full_code_failed
                                                 />
                                             }
                                             .into_any();
                                         }
+
+                                        full_code_failed.set(false);
 
                                         let chunks_loaded = file.with(|f| f.chunks_loaded);
                                         if !chunks_loaded {
@@ -2695,7 +2755,7 @@ pub fn TextDiffCard(
 
                                                 {move || has_remaining_memo.get().then(|| {
                                                     let has_pending_scroll = Signal::derive(move || {
-                                                        pending_md_scroll.with(Option::is_some)
+                                                        pending_view_scroll.with(Option::is_some)
                                                             || pending_expand_scroll.with(Option::is_some)
                                                     });
                                                     let is_scroll_restore_active =
@@ -4791,8 +4851,12 @@ mod tests {
 
         // `ExpandEntireFile` waits until every gap (top, middle, trailing) is expanded.
         let expand_file_anchor = ContextScrollAnchor::FocalLine {
-            tab_anchor: TabScrollAnchor {
-                target_surface: ScrollSurface::CodeLines,
+            tab_anchor: ViewScrollAnchor {
+                target: ViewScrollTarget::new(
+                    false,
+                    ContentViewMode::Diff,
+                    MarkdownRenderMode::Code,
+                ),
                 source_line: Some(360),
                 viewport_offset: 240.0,
                 fallback_ratio: 0.5,
@@ -4823,8 +4887,12 @@ mod tests {
         // `CollapseManualContext` clears manual gaps and uses `Unbounded` matching so a focal
         // line inside the collapsed middle gap snaps to the nearest surviving hunk row.
         let collapse_anchor = ContextScrollAnchor::FocalLine {
-            tab_anchor: TabScrollAnchor {
-                target_surface: ScrollSurface::CodeLines,
+            tab_anchor: ViewScrollAnchor {
+                target: ViewScrollTarget::new(
+                    false,
+                    ContentViewMode::Diff,
+                    MarkdownRenderMode::Code,
+                ),
                 source_line: Some(350),
                 viewport_offset: 220.0,
                 fallback_ratio: 0.5,

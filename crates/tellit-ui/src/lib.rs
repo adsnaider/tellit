@@ -49,13 +49,16 @@ use components::change_overview::{
 use components::comments::{CommentReplyEvent, CommentsDrawer, UnresolvedJumpMenu};
 use components::file_list::{FileList, FileTreeEntry};
 use components::help_modal::HelpModal;
-use components::keyboard::{self, CursorPosition, NavigationDirection, NavigationTarget};
+use components::keyboard::{
+    self, CursorPosition, FullLineCursor, NavigationDirection, NavigationTarget,
+};
 use components::markdown_diff::MarkdownRenderMode;
 use components::markdown_diff::comments::{
     is_thread_line_in_chunks, preferred_markdown_view_for_thread,
 };
 use components::markdown_diff::scroll_anchor::{
-    ScrollSurface, TabScrollAnchor, capture_tab_scroll_anchor, switch_markdown_mode_for_line,
+    ScrollSurface, ViewScrollAnchor, ViewScrollTarget, capture_view_scroll_anchor,
+    required_window_limit_for_full_line, switch_markdown_mode_for_line,
 };
 use components::review_dot::ReviewDot;
 use components::revision_selector::{
@@ -78,8 +81,8 @@ use components::text_diff::full_view::{
 use components::text_diff::word_highlight;
 use components::text_diff::{
     ActiveComposer, CHUNK_WINDOW_STEP_LINES, CreateThreadEvent, ExpandAction, ExpandLinesEvent,
-    LineSelectionDrag, extract_snippet_for_file, is_thread_visible_inline, parse_comment_side,
-    thread_matches_file,
+    LineSelectionDrag, align_window_limit_to_step, commit_oid_matches, extract_snippet_for_file,
+    is_thread_visible_inline, parse_comment_side, thread_matches_file,
 };
 use route::{AppRoute, RouteQuery};
 pub use state::{ConnectionState, ContentViewMode, DiffViewMode, RepoStatusState, ResolvedTheme};
@@ -125,7 +128,7 @@ pub(crate) struct FileCardSlot {
     pub(crate) active_composer: RwSignal<Option<ActiveComposer>>,
     pub(crate) md_mode: RwSignal<MarkdownRenderMode>,
     pub(crate) md_full_ready: RwSignal<bool>,
-    pub(crate) pending_md_scroll: RwSignal<Option<TabScrollAnchor>>,
+    pub(crate) pending_view_scroll: RwSignal<Option<ViewScrollAnchor>>,
     pub(crate) is_near_viewport: RwSignal<bool>,
     pub(crate) loading_chunks: RwSignal<bool>,
     pub(crate) load_error: RwSignal<Option<String>>,
@@ -158,7 +161,7 @@ impl FileCardSlot {
         self.active_composer.dispose();
         self.md_mode.dispose();
         self.md_full_ready.dispose();
-        self.pending_md_scroll.dispose();
+        self.pending_view_scroll.dispose();
         self.is_near_viewport.dispose();
         self.loading_chunks.dispose();
         self.load_error.dispose();
@@ -470,6 +473,13 @@ struct PendingThreadScroll {
     thread: JjCommentThread,
 }
 
+struct PendingFullHunkStep {
+    generation: u64,
+    card_file_path: String,
+    file_index: usize,
+    dir: NavigationDirection,
+}
+
 #[derive(Clone, Copy)]
 struct AppCtx {
     repo_status: RwSignal<RepoStatusState>,
@@ -513,6 +523,7 @@ struct AppCtx {
     settings_open: RwSignal<bool>,
     help_open: RwSignal<bool>,
     active_cursor: RwSignal<Option<CursorPosition>>,
+    full_cursor: RwSignal<Option<FullLineCursor>>,
     hovered_file_index: RwSignal<Option<usize>>,
     active_drag_file: StoredValue<Option<String>, LocalStorage>,
     selection_anchor: StoredValue<Option<(String, CommentSide, u32)>, LocalStorage>,
@@ -524,6 +535,7 @@ struct AppCtx {
     diff_generation: StoredValue<u64, LocalStorage>,
     file_fetch_queue: StoredValue<FileFetchQueue, LocalStorage>,
     pending_thread_scroll: StoredValue<Option<PendingThreadScroll>, LocalStorage>,
+    pending_full_hunk_step: StoredValue<Option<PendingFullHunkStep>, LocalStorage>,
     thread_jump_seq: StoredValue<u64, LocalStorage>,
     pending_cursor_scroll_block: StoredValue<Option<ScrollLogicalPosition>, LocalStorage>,
     overview_scroll_restore: StoredValue<OverviewScrollRestoreState, LocalStorage>,
@@ -588,6 +600,7 @@ impl AppCtx {
             settings_open: RwSignal::new(false),
             help_open: RwSignal::new(false),
             active_cursor: RwSignal::new(None),
+            full_cursor: RwSignal::new(None),
             hovered_file_index: RwSignal::new(None),
             active_drag_file: StoredValue::new_local(None),
             selection_anchor: StoredValue::new_local(None),
@@ -599,6 +612,7 @@ impl AppCtx {
             diff_generation: StoredValue::new_local(0),
             file_fetch_queue: StoredValue::new_local(FileFetchQueue::default()),
             pending_thread_scroll: StoredValue::new_local(None),
+            pending_full_hunk_step: StoredValue::new_local(None),
             thread_jump_seq: StoredValue::new_local(0),
             pending_cursor_scroll_block: StoredValue::new_local(None),
             overview_scroll_restore: StoredValue::new_local(OverviewScrollRestoreState::default()),
@@ -816,8 +830,13 @@ fn pump_file_fetch_queue(ctx: AppCtx) {
                                 })
                                 .flatten();
                             if let Some(thread) = pending_thread {
-                                let target_md_mode =
-                                    apply_markdown_view_for_thread(ctx, &slot, &thread);
+                                let resolved = apply_view_mode_for_thread(ctx, &slot, &thread);
+                                ensure_slot_window_for_thread_jump(
+                                    ctx,
+                                    &slot,
+                                    &thread,
+                                    resolved.content_mode,
+                                );
                                 let thread_dom = state::thread_element_id(&thread.id);
                                 let file_dom = state::file_element_id(&path);
                                 let jump_seq = next_req_id(ctx.thread_jump_seq);
@@ -827,11 +846,48 @@ fn pump_file_fetch_queue(ctx: AppCtx) {
                                         generation,
                                         jump_seq,
                                         slot: Some(slot.clone()),
-                                        target_md_mode,
+                                        target_content_mode: resolved.content_mode,
+                                        target_md_mode: resolved.md_mode,
                                         thread_dom,
                                         file_dom,
                                         will_render_inline: true,
                                     },
+                                );
+                            }
+
+                            // Complete any pending `n`/`p` hunk jump in `Full` mode targeting this file.
+                            let pending_full_step = ctx
+                                .pending_full_hunk_step
+                                .try_update_value(|pending| {
+                                    if let Some(ref item) = *pending
+                                        && item.generation == generation
+                                        && item.card_file_path == path
+                                    {
+                                        pending.take()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .flatten();
+                            if let Some(step) = pending_full_step
+                                && ctx.content_mode.try_get_untracked()
+                                    == Some(ContentViewMode::Full)
+                            {
+                                let files_now: Vec<Arc<DiffFile>> = ctx
+                                    .ordered_file_slots
+                                    .try_with_untracked(|slots| {
+                                        slots
+                                            .iter()
+                                            .filter_map(|s| s.file.try_get_untracked())
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                apply_full_mode_cursor_step(
+                                    ctx,
+                                    step.file_index,
+                                    step.dir,
+                                    NavigationTarget::Chunk,
+                                    &files_now,
                                 );
                             }
 
@@ -841,6 +897,14 @@ fn pump_file_fetch_queue(ctx: AppCtx) {
                             let _ = slot.loading_chunks.try_set(false);
                             let _ = slot.load_error.try_set(Some(err.to_string()));
                             let _ = ctx.pending_thread_scroll.try_update_value(|pending| {
+                                if let Some(ref item) = *pending
+                                    && item.generation == generation
+                                    && item.card_file_path == path
+                                {
+                                    *pending = None;
+                                }
+                            });
+                            let _ = ctx.pending_full_hunk_step.try_update_value(|pending| {
                                 if let Some(ref item) = *pending
                                     && item.generation == generation
                                     && item.card_file_path == path
@@ -908,7 +972,7 @@ fn sync_file_slots(
                 }
                 if !same_commits {
                     slot.md_full_ready.set(false);
-                    slot.pending_md_scroll.set(None);
+                    slot.pending_view_scroll.set(None);
                     slot.commits
                         .set((loaded.base_commit.clone(), loaded.commit.clone()));
                 }
@@ -923,7 +987,7 @@ fn sync_file_slots(
                     active_composer: RwSignal::new(None),
                     md_mode: RwSignal::new(MarkdownRenderMode::Preview),
                     md_full_ready: RwSignal::new(false),
-                    pending_md_scroll: RwSignal::new(None),
+                    pending_view_scroll: RwSignal::new(None),
                     is_near_viewport: RwSignal::new(false),
                     loading_chunks: RwSignal::new(false),
                     load_error: RwSignal::new(None),
@@ -1398,6 +1462,8 @@ fn navigate_to_route(ctx: AppCtx, next: AppRoute, replace: bool, scroll_top: boo
         ctx.selected_file_path.set(Some(path.clone()));
     }
     ctx.active_cursor.set(None);
+    ctx.full_cursor.set(None);
+    ctx.pending_full_hunk_step.set_value(None);
     if replace {
         route::replace_browser_route(&next);
     } else {
@@ -1475,6 +1541,8 @@ fn handle_popstate(ctx: AppCtx) {
     let prev_route = ctx.route.get_untracked();
     let next = route::current_browser_route();
     ctx.active_cursor.set(None);
+    ctx.full_cursor.set(None);
+    ctx.pending_full_hunk_step.set_value(None);
 
     match next.clone() {
         AppRoute::Root => {
@@ -1610,6 +1678,7 @@ fn load_diff_and_comments(ctx: AppCtx, target: String, base: Option<String>, ign
                 ctx.file_fetch_queue.update_value(|q| q.reset(generation));
                 cancel_overview_scroll_restore(ctx);
                 ctx.pending_thread_scroll.set_value(None);
+                ctx.pending_full_hunk_step.set_value(None);
                 ctx.pending_cursor_scroll_block.set_value(None);
                 ctx.expanded_lines.set(HashMap::new());
                 ctx.prefetched_line_counts.update_value(HashSet::clear);
@@ -1617,6 +1686,7 @@ fn load_diff_and_comments(ctx: AppCtx, target: String, base: Option<String>, ign
                 ctx.expand_in_flight.set_value(0);
                 ctx.expand_loading.set(false);
                 ctx.active_cursor.set(None);
+                ctx.full_cursor.set(None);
 
                 let repo_root = ctx.repo_root_string();
                 let mut viewed = state::load_viewed_files(&repo_root, &loaded.commit);
@@ -2356,10 +2426,85 @@ struct ThreadScrollRequest {
     generation: u64,
     jump_seq: u64,
     slot: Option<FileCardSlot>,
+    target_content_mode: ContentViewMode,
     target_md_mode: Option<MarkdownRenderMode>,
     thread_dom: String,
     file_dom: String,
     will_render_inline: bool,
+}
+
+/// Destination content scope and optional Markdown render mode resolved for a thread jump.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct JumpViewMode {
+    content_mode: ContentViewMode,
+    md_mode: Option<MarkdownRenderMode>,
+}
+
+/// Resolves the destination `(content_mode, md_mode)` needed so `thread` renders visibly inline.
+///
+/// - For Markdown files (`current_md_mode: Some(md)`), delegates to
+///   [`preferred_markdown_view_for_thread`].
+/// - For non-Markdown files (`current_md_mode: None`), keeps `ContentViewMode::Diff` when already
+///   in `Diff`; when in `Full`, keeps `Full` for threads eligible on the active revision side
+///   (`target_commit` `New` or whole-file on non-deleted files; `base_commit` `Old` or
+///   `base`/`target` whole-file on deleted files) and switches to `Diff` for `Old`-side threads on
+///   non-deleted files or older evolog threads.
+#[must_use]
+fn resolve_jump_view_mode(
+    thread: &JjCommentThread,
+    current_content_mode: ContentViewMode,
+    current_md_mode: Option<MarkdownRenderMode>,
+    file_status: FileStatus,
+    base_commit: &str,
+    target_commit: &str,
+    in_preview_hunk: bool,
+) -> JumpViewMode {
+    if let Some(md_mode) = current_md_mode {
+        let target = preferred_markdown_view_for_thread(
+            thread,
+            current_content_mode,
+            md_mode,
+            file_status,
+            base_commit,
+            target_commit,
+            in_preview_hunk,
+        );
+        return JumpViewMode {
+            content_mode: target.content_mode.unwrap_or(current_content_mode),
+            md_mode: Some(target.render_mode),
+        };
+    }
+
+    if current_content_mode == ContentViewMode::Diff {
+        return JumpViewMode {
+            content_mode: ContentViewMode::Diff,
+            md_mode: None,
+        };
+    }
+
+    let is_deleted = file_status == FileStatus::Deleted;
+    let is_base = commit_oid_matches(&thread.commit_id, base_commit);
+    let is_target = commit_oid_matches(&thread.commit_id, target_commit);
+    let visible_in_full = if thread.line_range.is_none() {
+        if is_deleted {
+            is_target || is_base
+        } else {
+            is_target
+        }
+    } else if is_deleted {
+        is_base && thread.side == CommentSide::Old
+    } else {
+        is_target && thread.side == CommentSide::New
+    };
+
+    JumpViewMode {
+        content_mode: if visible_in_full {
+            ContentViewMode::Full
+        } else {
+            ContentViewMode::Diff
+        },
+        md_mode: None,
+    }
 }
 
 fn is_thread_jump_current(ctx: AppCtx, generation: u64, jump_seq: u64) -> bool {
@@ -2410,71 +2555,111 @@ fn brand_title_from_repo_status(status: &RepoStatusState) -> Option<String> {
     }
 }
 
+fn capture_visible_card_scroll_anchor(ctx: AppCtx, next_content_mode: ContentViewMode) {
+    let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+        return;
+    };
+    let active_single = ctx
+        .route
+        .with_untracked(|r| r.file_path().map(String::from));
+    let slots = ctx.ordered_file_slots.get_untracked();
+    for slot in slots {
+        if let Some(ref single_path) = active_single
+            && slot.path != *single_path
+        {
+            continue;
+        }
+        if slot.path != route::COMMIT_MESSAGE_PATH && state::is_image_file(&slot.path) {
+            continue;
+        }
+        let Some(card_el) = doc.get_element_by_id(&state::file_element_id(&slot.path)) else {
+            continue;
+        };
+        let is_md = slot.path != route::COMMIT_MESSAGE_PATH && state::is_markdown_file(&slot.path);
+        let card_md_mode = if is_md {
+            slot.md_mode
+                .try_get_untracked()
+                .unwrap_or(MarkdownRenderMode::Preview)
+        } else {
+            MarkdownRenderMode::Code
+        };
+        let current_surface = ScrollSurface::for_card(is_md, card_md_mode);
+        let target = ViewScrollTarget::new(is_md, next_content_mode, card_md_mode);
+        if let Some(anchor) = capture_view_scroll_anchor(&card_el, current_surface, target) {
+            let _ = slot.pending_view_scroll.try_set(Some(anchor));
+            break;
+        }
+    }
+}
+
 fn set_content_mode(ctx: AppCtx, mode: ContentViewMode) {
     if ctx.content_mode.get_untracked() == mode {
         return;
     }
     cancel_overview_scroll_restore(ctx);
+    ctx.pending_full_hunk_step.set_value(None);
+    capture_visible_card_scroll_anchor(ctx, mode);
+    match mode {
+        ContentViewMode::Full => ctx.active_cursor.set(None),
+        ContentViewMode::Diff => ctx.full_cursor.set(None),
+    }
     ctx.content_mode.set(mode);
     state::save_content_view_mode(mode);
 }
 
 fn set_diff_mode(ctx: AppCtx, mode: DiffViewMode) {
-    if ctx.diff_mode.get_untracked() == mode {
+    let cur_content = ctx.content_mode.get_untracked();
+    let cur_diff = ctx.diff_mode.get_untracked();
+    if cur_content == ContentViewMode::Diff && cur_diff == mode {
         return;
     }
     cancel_overview_scroll_restore(ctx);
-    if ctx.content_mode.get_untracked() == ContentViewMode::Diff
-        && let Some(doc) = web_sys::window().and_then(|w| w.document())
-    {
-        let slots = ctx.ordered_file_slots.get_untracked();
-        for slot in slots {
-            if !state::is_markdown_file(&slot.path) {
-                continue;
-            }
-            if slot.md_mode.try_get_untracked() != Some(MarkdownRenderMode::Preview) {
-                continue;
-            }
-            let Some(card_el) = doc.get_element_by_id(&state::file_element_id(&slot.path)) else {
-                continue;
-            };
-            if let Some(anchor) = capture_tab_scroll_anchor(
-                &card_el,
-                ScrollSurface::RenderedMarkdown,
-                ScrollSurface::RenderedMarkdown,
-            ) {
-                let _ = slot.pending_md_scroll.try_set(Some(anchor));
-                break;
-            }
-        }
+    ctx.pending_full_hunk_step.set_value(None);
+    capture_visible_card_scroll_anchor(ctx, ContentViewMode::Diff);
+    if cur_content != ContentViewMode::Diff {
+        ctx.full_cursor.set(None);
+        ctx.content_mode.set(ContentViewMode::Diff);
+        state::save_content_view_mode(ContentViewMode::Diff);
     }
-    ctx.diff_mode.set(mode);
-    state::save_diff_view_mode(mode);
+    if cur_diff != mode {
+        ctx.diff_mode.set(mode);
+        state::save_diff_view_mode(mode);
+    }
 }
 
-fn apply_markdown_view_for_thread(
+fn compute_jump_view_mode_for_slot(
     ctx: AppCtx,
     slot: &FileCardSlot,
     thread: &JjCommentThread,
-) -> Option<MarkdownRenderMode> {
-    if !state::is_markdown_file(&slot.path) {
-        return None;
-    }
-    let diff = ctx.current_diff()?;
-    let file = slot.file.try_get_untracked()?;
+) -> JumpViewMode {
     let current_content_mode = ctx.content_mode.get_untracked();
-    let current_md_mode = slot
-        .md_mode
-        .try_get_untracked()
-        .unwrap_or(MarkdownRenderMode::Preview);
-    let in_preview_hunk = thread.line_range.is_some_and(|lr| {
-        let exp = ctx
-            .expanded_lines
-            .with_untracked(|map| map.get(&slot.path).cloned());
-        let merged = merge_chunks_for_file(&file, exp.as_ref());
-        is_thread_line_in_chunks(&merged, thread.side, lr.end)
+    let is_md = slot.path != route::COMMIT_MESSAGE_PATH && state::is_markdown_file(&slot.path);
+    let current_md_mode = is_md.then(|| {
+        slot.md_mode
+            .try_get_untracked()
+            .unwrap_or(MarkdownRenderMode::Preview)
     });
-    let target = preferred_markdown_view_for_thread(
+    let Some(diff) = ctx.current_diff() else {
+        return JumpViewMode {
+            content_mode: current_content_mode,
+            md_mode: current_md_mode,
+        };
+    };
+    let Some(file) = slot.file.try_get_untracked() else {
+        return JumpViewMode {
+            content_mode: current_content_mode,
+            md_mode: current_md_mode,
+        };
+    };
+    let in_preview_hunk = is_md
+        && thread.line_range.is_some_and(|lr| {
+            let exp = ctx
+                .expanded_lines
+                .with_untracked(|map| map.get(&slot.path).cloned());
+            let merged = merge_chunks_for_file(&file, exp.as_ref());
+            is_thread_line_in_chunks(&merged, thread.side, lr.end)
+        });
+    resolve_jump_view_mode(
         thread,
         current_content_mode,
         current_md_mode,
@@ -2482,16 +2667,132 @@ fn apply_markdown_view_for_thread(
         &diff.base_commit,
         &diff.commit,
         in_preview_hunk,
-    );
-    let _ = slot.pending_md_scroll.try_set(None);
-    if let Some(next_cm) = target.content_mode {
-        ctx.content_mode.set(next_cm);
-        state::save_content_view_mode(next_cm);
+    )
+}
+
+fn apply_view_mode_for_thread(
+    ctx: AppCtx,
+    slot: &FileCardSlot,
+    thread: &JjCommentThread,
+) -> JumpViewMode {
+    let resolved = compute_jump_view_mode_for_slot(ctx, slot, thread);
+    let _ = slot.pending_view_scroll.try_set(None);
+    if ctx.content_mode.get_untracked() != resolved.content_mode {
+        match resolved.content_mode {
+            ContentViewMode::Full => ctx.active_cursor.set(None),
+            ContentViewMode::Diff => ctx.full_cursor.set(None),
+        }
+        ctx.content_mode.set(resolved.content_mode);
+        state::save_content_view_mode(resolved.content_mode);
     }
-    if current_md_mode != target.render_mode {
-        let _ = slot.md_mode.try_set(target.render_mode);
+    if let Some(next_md) = resolved.md_mode
+        && slot.md_mode.try_get_untracked() != Some(next_md)
+    {
+        let _ = slot.md_mode.try_set(next_md);
     }
-    Some(target.render_mode)
+    resolved
+}
+
+fn full_view_lines_ready_for_slot(ctx: AppCtx, slot: &FileCardSlot) -> bool {
+    if slot.path == route::COMMIT_MESSAGE_PATH || state::is_image_file(&slot.path) {
+        return true;
+    }
+    let is_deleted = slot
+        .file
+        .try_with_untracked(|f| f.status == FileStatus::Deleted)
+        .unwrap_or(false);
+    ctx.expanded_lines.with_untracked(|map| {
+        map.get(&slot.path).is_some_and(|exp| {
+            if is_deleted {
+                exp.old_lines.is_complete()
+            } else {
+                exp.new_lines.is_complete()
+            }
+        })
+    })
+}
+
+fn widen_slot_window_for_full_line(ctx: AppCtx, slot: &FileCardSlot, target_line: u32) -> bool {
+    let current_limit = slot
+        .visible_line_limit
+        .try_get_untracked()
+        .unwrap_or(usize::MAX);
+    let is_deleted = slot
+        .file
+        .try_with_untracked(|f| f.status == FileStatus::Deleted)
+        .unwrap_or(false);
+    let known_total = if slot.path == route::COMMIT_MESSAGE_PATH {
+        slot.file.try_with_untracked(|f| {
+            let desc = active_commit_description_untracked(ctx);
+            u32::try_from(build_commit_message_lines(f, desc.as_deref()).len()).unwrap_or(u32::MAX)
+        })
+    } else {
+        ctx.expanded_lines.with_untracked(|map| {
+            map.get(&slot.path).and_then(|exp| {
+                if is_deleted {
+                    exp.old_total_lines.or_else(|| {
+                        exp.old_lines
+                            .is_complete()
+                            .then(|| exp.old_lines.cached_line_count())
+                    })
+                } else {
+                    exp.new_total_lines.or_else(|| {
+                        exp.new_lines
+                            .is_complete()
+                            .then(|| exp.new_lines.cached_line_count())
+                    })
+                }
+            })
+        })
+    };
+    let next_limit = match known_total {
+        Some(total) => required_window_limit_for_full_line(total, current_limit, target_line),
+        None => {
+            let lookahead = CHUNK_WINDOW_STEP_LINES / 3;
+            let needed = align_window_limit_to_step(
+                usize::try_from(target_line)
+                    .unwrap_or(usize::MAX)
+                    .saturating_add(lookahead),
+            );
+            (needed > current_limit).then_some(needed)
+        }
+    };
+    if let Some(limit) = next_limit {
+        let _ = slot.visible_line_limit.try_set(limit);
+        let _ = ctx.hydrated_files_rev.try_update(|rev| *rev += 1);
+        return true;
+    }
+    false
+}
+
+fn ensure_slot_window_for_thread_jump(
+    ctx: AppCtx,
+    slot: &FileCardSlot,
+    thread: &JjCommentThread,
+    target_content_mode: ContentViewMode,
+) {
+    if target_content_mode == ContentViewMode::Full {
+        if let Some(lr) = thread.line_range {
+            widen_slot_window_for_full_line(ctx, slot, lr.end);
+        }
+    } else if slot
+        .visible_line_limit
+        .try_get_untracked()
+        .unwrap_or(usize::MAX)
+        < usize::MAX
+    {
+        let _ = slot.visible_line_limit.try_set(usize::MAX);
+        let _ = ctx.hydrated_files_rev.try_update(|rev| *rev += 1);
+    }
+}
+
+fn active_commit_description_untracked(ctx: AppCtx) -> Option<String> {
+    let target = ctx.target_commit_id.get_untracked();
+    ctx.commits.with_untracked(|list| {
+        list.iter()
+            .find(|c| commit_ids_match(&c.commit_id, &target))
+            .map(|c| c.description.clone())
+    })
 }
 
 fn schedule_scroll_to_thread(ctx: AppCtx, req: ThreadScrollRequest) {
@@ -2519,8 +2820,7 @@ fn schedule_scroll_to_thread(ctx: AppCtx, req: ThreadScrollRequest) {
         }
 
         // Wait briefly for `MarkdownPreviewBody` to finish fetching base/target blobs when jumping
-        // to an out-of-hunk `Full` thread or a `Preview` frontmatter thread whose table mounts
-        // once the blobs load.
+        // to a rendered Markdown thread.
         if req.target_md_mode == Some(MarkdownRenderMode::Preview)
             && let Some(ref slot) = req.slot
         {
@@ -2534,6 +2834,29 @@ fn schedule_scroll_to_thread(ctx: AppCtx, req: ThreadScrollRequest) {
                 }
             }
             sleep_ms(&window, 0).await;
+            if !is_thread_jump_current(ctx, req.generation, req.jump_seq) {
+                return;
+            }
+            if keyboard::scroll_to_element_id(&req.thread_dom, ScrollLogicalPosition::Center) {
+                return;
+            }
+        }
+
+        // Wait briefly for `FullCodeView` to finish fetching `/api/lines` when staying in Full code mode.
+        if req.target_content_mode == ContentViewMode::Full
+            && req.target_md_mode != Some(MarkdownRenderMode::Preview)
+            && let Some(ref slot) = req.slot
+        {
+            for _ in 0..60 {
+                if full_view_lines_ready_for_slot(ctx, slot) {
+                    break;
+                }
+                sleep_ms(&window, 50).await;
+                if !is_thread_jump_current(ctx, req.generation, req.jump_seq) {
+                    return;
+                }
+            }
+            sleep_ms(&window, 16).await;
             if !is_thread_jump_current(ctx, req.generation, req.jump_seq) {
                 return;
             }
@@ -2556,8 +2879,19 @@ fn schedule_scroll_to_thread(ctx: AppCtx, req: ThreadScrollRequest) {
         if req.target_md_mode == Some(MarkdownRenderMode::Preview)
             && let Some(ref slot) = req.slot
         {
-            let _ = slot.pending_md_scroll.try_set(None);
+            let _ = slot.pending_view_scroll.try_set(None);
             let _ = slot.md_mode.try_set(MarkdownRenderMode::Code);
+            if req.target_content_mode == ContentViewMode::Full {
+                for _ in 0..60 {
+                    if full_view_lines_ready_for_slot(ctx, slot) {
+                        break;
+                    }
+                    sleep_ms(&window, 50).await;
+                    if !is_thread_jump_current(ctx, req.generation, req.jump_seq) {
+                        return;
+                    }
+                }
+            }
             sleep_ms(&window, 16).await;
             if !is_thread_jump_current(ctx, req.generation, req.jump_seq) {
                 return;
@@ -2609,16 +2943,14 @@ fn jump_to_thread(ctx: AppCtx, thread: JjCommentThread) {
         .file_slot_map
         .try_with_value(|map| map.get(&card_file_path).cloned())
         .flatten();
+    let planned_view = if will_render_inline {
+        slot.as_ref()
+            .map(|s| compute_jump_view_mode_for_slot(ctx, s, &thread))
+    } else {
+        None
+    };
+
     if let Some(ref s) = slot {
-        if will_render_inline
-            && s.visible_line_limit
-                .try_get_untracked()
-                .unwrap_or(usize::MAX)
-                < usize::MAX
-        {
-            let _ = s.visible_line_limit.try_set(usize::MAX);
-            let _ = ctx.hydrated_files_rev.try_update(|rev| *rev += 1);
-        }
         needs_hydration = s
             .file
             .try_with_untracked(|f| !f.chunks_loaded)
@@ -2630,7 +2962,18 @@ fn jump_to_thread(ctx: AppCtx, thread: JjCommentThread) {
     let thread_dom = state::thread_element_id(&thread.id);
     let file_dom = state::file_element_id(&card_file_path);
 
-    if will_render_inline && needs_hydration {
+    let current_cm = ctx.content_mode.get_untracked();
+    let wait_for_diff_chunks = will_render_inline
+        && needs_hydration
+        && (current_cm == ContentViewMode::Diff
+            || planned_view.is_none_or(|v| v.content_mode == ContentViewMode::Diff));
+
+    if wait_for_diff_chunks {
+        if current_cm != ContentViewMode::Diff {
+            ctx.full_cursor.set(None);
+            ctx.content_mode.set(ContentViewMode::Diff);
+            state::save_content_view_mode(ContentViewMode::Diff);
+        }
         ctx.pending_thread_scroll
             .set_value(Some(PendingThreadScroll {
                 generation,
@@ -2644,22 +2987,30 @@ fn jump_to_thread(ctx: AppCtx, thread: JjCommentThread) {
         return;
     }
 
-    if needs_hydration {
+    if needs_hydration && planned_view.is_none_or(|v| v.content_mode == ContentViewMode::Diff) {
         enqueue_file_diff_fetch_priority(ctx, card_file_path);
     }
     ctx.pending_thread_scroll.set_value(None);
-    let target_md_mode = if will_render_inline {
-        slot.as_ref()
-            .and_then(|s| apply_markdown_view_for_thread(ctx, s, &thread))
+    let resolved = if will_render_inline {
+        slot.as_ref().map(|s| {
+            let res = apply_view_mode_for_thread(ctx, s, &thread);
+            ensure_slot_window_for_thread_jump(ctx, s, &thread, res.content_mode);
+            res
+        })
     } else {
         None
     };
+    let target_content_mode = resolved
+        .map(|r| r.content_mode)
+        .unwrap_or_else(|| ctx.content_mode.get_untracked());
+    let target_md_mode = resolved.and_then(|r| r.md_mode);
     schedule_scroll_to_thread(
         ctx,
         ThreadScrollRequest {
             generation,
             jump_seq,
             slot,
+            target_content_mode,
             target_md_mode,
             thread_dom,
             file_dom,
@@ -2930,7 +3281,9 @@ pub fn App() -> impl IntoView {
     // Toggle `diff-row--kbd-active` on the single focused row (or split gutter + code pair)
     // without creating per-row reactive effects across tens of thousands of diff lines.
     Effect::new(move |_| {
-        if ctx.active_cursor.with(Option::is_none) {
+        let has_diff_cursor = ctx.active_cursor.with(Option::is_some);
+        let has_full_cursor = ctx.full_cursor.with(Option::is_some);
+        if !has_diff_cursor && !has_full_cursor {
             marked_kbd_els.update_value(|els| {
                 for el in els.drain(..) {
                     let _ = el.class_list().remove_1("diff-row--kbd-active");
@@ -2939,6 +3292,7 @@ pub fn App() -> impl IntoView {
             return;
         }
         ctx.route.track();
+        ctx.content_mode.track();
         ctx.diff_mode.track();
         ctx.diff_data.track();
         ctx.ordered_file_slots.track();
@@ -2960,10 +3314,7 @@ pub fn App() -> impl IntoView {
                 }
             });
 
-            let Some(cur) = ctx.active_cursor.try_get_untracked().flatten() else {
-                return;
-            };
-            let Some(mode) = ctx.diff_mode.try_get_untracked() else {
+            let Some(cm) = ctx.content_mode.try_get_untracked() else {
                 return;
             };
             let Some(files) = ctx.ordered_file_slots.try_with_untracked(|slots| {
@@ -2974,10 +3325,33 @@ pub fn App() -> impl IntoView {
             }) else {
                 return;
             };
-            let Some(element_id) = keyboard::cursor_scroll_id(cur, &files, mode) else {
+            let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
                 return;
             };
-            let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+
+            if cm == ContentViewMode::Full {
+                let Some(fc) = ctx.full_cursor.try_get_untracked().flatten() else {
+                    return;
+                };
+                let Some(file) = files.get(fc.file_index) else {
+                    return;
+                };
+                let element_id = state::full_line_element_id(&file.path, fc.line_number);
+                let Some(el) = doc.get_element_by_id(&element_id) else {
+                    return;
+                };
+                let _ = el.class_list().add_1("diff-row--kbd-active");
+                let _ = marked_kbd_els.try_set_value(alloc::vec![el]);
+                return;
+            }
+
+            let Some(cur) = ctx.active_cursor.try_get_untracked().flatten() else {
+                return;
+            };
+            let Some(mode) = ctx.diff_mode.try_get_untracked() else {
+                return;
+            };
+            let Some(element_id) = keyboard::cursor_scroll_id(cur, &files, mode) else {
                 return;
             };
             let Some(el) = doc.get_element_by_id(&element_id) else {
@@ -4420,6 +4794,10 @@ fn handle_global_keydown(ctx: AppCtx, ev: &KeyboardEvent) {
         if ctx.active_cursor.get_untracked().is_some() {
             ctx.active_cursor.set(None);
         }
+        if ctx.full_cursor.get_untracked().is_some() {
+            ctx.full_cursor.set(None);
+        }
+        ctx.pending_full_hunk_step.set_value(None);
         return;
     }
 
@@ -4449,48 +4827,93 @@ fn handle_global_keydown(ctx: AppCtx, ev: &KeyboardEvent) {
     } else {
         &live_files
     };
+    let content_mode = ctx.content_mode.get_untracked();
     let mode = ctx.diff_mode.get_untracked();
 
     match key.as_str() {
         "j" | "ArrowDown" => {
             ev.prevent_default();
-            step_keyboard_cursor(
-                ctx,
-                NavigationDirection::Next,
-                NavigationTarget::Line,
-                files,
-                mode,
-            );
+            if content_mode == ContentViewMode::Full {
+                step_full_mode_cursor(
+                    ctx,
+                    NavigationDirection::Next,
+                    NavigationTarget::Line,
+                    files,
+                );
+            } else {
+                step_keyboard_cursor(
+                    ctx,
+                    NavigationDirection::Next,
+                    NavigationTarget::Line,
+                    files,
+                    mode,
+                );
+            }
         }
         "k" | "ArrowUp" => {
             ev.prevent_default();
-            step_keyboard_cursor(
-                ctx,
-                NavigationDirection::Prev,
-                NavigationTarget::Line,
-                files,
-                mode,
-            );
+            if content_mode == ContentViewMode::Full {
+                step_full_mode_cursor(
+                    ctx,
+                    NavigationDirection::Prev,
+                    NavigationTarget::Line,
+                    files,
+                );
+            } else {
+                step_keyboard_cursor(
+                    ctx,
+                    NavigationDirection::Prev,
+                    NavigationTarget::Line,
+                    files,
+                    mode,
+                );
+            }
         }
         "n" => {
             ev.prevent_default();
-            step_keyboard_cursor(
-                ctx,
-                NavigationDirection::Next,
-                NavigationTarget::Chunk,
-                files,
-                mode,
-            );
+            if content_mode == ContentViewMode::Full {
+                step_full_mode_cursor(
+                    ctx,
+                    NavigationDirection::Next,
+                    NavigationTarget::Chunk,
+                    files,
+                );
+            } else {
+                step_keyboard_cursor(
+                    ctx,
+                    NavigationDirection::Next,
+                    NavigationTarget::Chunk,
+                    files,
+                    mode,
+                );
+            }
         }
         "p" => {
             ev.prevent_default();
-            step_keyboard_cursor(
-                ctx,
-                NavigationDirection::Prev,
-                NavigationTarget::Chunk,
-                files,
-                mode,
-            );
+            if content_mode == ContentViewMode::Full {
+                step_full_mode_cursor(
+                    ctx,
+                    NavigationDirection::Prev,
+                    NavigationTarget::Chunk,
+                    files,
+                );
+            } else {
+                step_keyboard_cursor(
+                    ctx,
+                    NavigationDirection::Prev,
+                    NavigationTarget::Chunk,
+                    files,
+                    mode,
+                );
+            }
+        }
+        "f" => {
+            ev.prevent_default();
+            let next = match content_mode {
+                ContentViewMode::Diff => ContentViewMode::Full,
+                ContentViewMode::Full => ContentViewMode::Diff,
+            };
+            set_content_mode(ctx, next);
         }
         "]" | "[" if !files.is_empty() => {
             ev.prevent_default();
@@ -4516,7 +4939,9 @@ fn handle_global_keydown(ctx: AppCtx, ev: &KeyboardEvent) {
             ev.prevent_default();
             navigate_to_file(ctx, files[files.len() - 1].path.clone(), true);
         }
-        "h" | "ArrowLeft" if mode == DiffViewMode::Split => {
+        "h" | "ArrowLeft"
+            if content_mode == ContentViewMode::Diff && mode == DiffViewMode::Split =>
+        {
             if let Some(cur) = ctx.active_cursor.get_untracked() {
                 ev.prevent_default();
                 let next = keyboard::switch_split_side(cur, CommentSide::Old, files);
@@ -4524,7 +4949,9 @@ fn handle_global_keydown(ctx: AppCtx, ev: &KeyboardEvent) {
                 scroll_cursor(ctx, next, files, ScrollLogicalPosition::Center);
             }
         }
-        "l" | "ArrowRight" if mode == DiffViewMode::Split => {
+        "l" | "ArrowRight"
+            if content_mode == ContentViewMode::Diff && mode == DiffViewMode::Split =>
+        {
             if let Some(cur) = ctx.active_cursor.get_untracked() {
                 ev.prevent_default();
                 let next = keyboard::switch_split_side(cur, CommentSide::New, files);
@@ -4584,6 +5011,7 @@ fn handle_global_keydown(ctx: AppCtx, ev: &KeyboardEvent) {
                     .active_cursor
                     .get_untracked()
                     .map(|c| c.file_index)
+                    .or_else(|| ctx.full_cursor.get_untracked().map(|c| c.file_index))
                     .or_else(|| ctx.hovered_file_index.get_untracked());
                 if let Some(idx) = file_idx
                     && let Some(file) = files.get(idx)
@@ -4605,6 +5033,7 @@ fn handle_global_keydown(ctx: AppCtx, ev: &KeyboardEvent) {
                     .active_cursor
                     .get_untracked()
                     .map(|c| c.file_index)
+                    .or_else(|| ctx.full_cursor.get_untracked().map(|c| c.file_index))
                     .or_else(|| ctx.hovered_file_index.get_untracked());
                 if let Some(idx) = file_idx
                     && let Some(file) = files.get(idx)
@@ -4626,7 +5055,52 @@ fn handle_global_keydown(ctx: AppCtx, ev: &KeyboardEvent) {
             }
         }
         "c" => {
-            if let Some(cur) = ctx.active_cursor.get_untracked()
+            if content_mode == ContentViewMode::Full {
+                if let Some(fc) = ctx.full_cursor.get_untracked()
+                    && let Some(file) = files.get(fc.file_index)
+                    && let Some(slot) = ctx
+                        .file_slot_map
+                        .with_value(|map| map.get(&file.path).cloned())
+                {
+                    ev.prevent_default();
+                    if matches!(ctx.route.get_untracked(), AppRoute::ChangeOverview { .. }) {
+                        ctx.overview_expanded_files.update(|set| {
+                            set.insert(file.path.clone());
+                        });
+                    }
+                    if file.path != route::COMMIT_MESSAGE_PATH
+                        && state::is_markdown_file(&file.path)
+                    {
+                        let card_el = web_sys::window()
+                            .and_then(|w| w.document())
+                            .and_then(|d| d.get_element_by_id(&state::file_element_id(&file.path)));
+                        switch_markdown_mode_for_line(
+                            card_el.as_ref(),
+                            ContentViewMode::Full,
+                            slot.md_mode,
+                            slot.pending_view_scroll,
+                            MarkdownRenderMode::Code,
+                            fc.line_number,
+                        );
+                    }
+                    widen_slot_window_for_full_line(ctx, &slot, fc.line_number);
+                    let side = if file.status == FileStatus::Deleted {
+                        CommentSide::Old
+                    } else {
+                        CommentSide::New
+                    };
+                    let range = LineRangeSpec {
+                        start: fc.line_number,
+                        end: fc.line_number,
+                    };
+                    let snippet = extract_snippet_for_selection(ctx, file, side, range);
+                    slot.active_composer.set(Some(ActiveComposer {
+                        side,
+                        range,
+                        code_snippet: snippet,
+                    }));
+                }
+            } else if let Some(cur) = ctx.active_cursor.get_untracked()
                 && let Some(file) = files.get(cur.file_index)
                 && let Some(line) = file
                     .chunks
@@ -4648,22 +5122,23 @@ fn handle_global_keydown(ctx: AppCtx, ev: &KeyboardEvent) {
                             set.insert(file.path.clone());
                         });
                     }
-                    if file.path != "Commit Message" && state::is_markdown_file(&file.path) {
+                    if file.path != route::COMMIT_MESSAGE_PATH
+                        && state::is_markdown_file(&file.path)
+                    {
                         let card_el = web_sys::window()
                             .and_then(|w| w.document())
                             .and_then(|d| d.get_element_by_id(&state::file_element_id(&file.path)));
                         switch_markdown_mode_for_line(
                             card_el.as_ref(),
+                            ContentViewMode::Diff,
                             slot.md_mode,
-                            slot.pending_md_scroll,
+                            slot.pending_view_scroll,
                             MarkdownRenderMode::Code,
                             ln,
                         );
                     }
                     let range = LineRangeSpec { start: ln, end: ln };
-                    let snippet = ctx.expanded_lines.with_untracked(|map| {
-                        extract_snippet_for_file(file, map.get(&file.path), cur.side, range)
-                    });
+                    let snippet = extract_snippet_for_selection(ctx, file, cur.side, range);
                     slot.active_composer.set(Some(ActiveComposer {
                         side: cur.side,
                         range,
@@ -4696,6 +5171,172 @@ fn handle_global_keydown(ctx: AppCtx, ev: &KeyboardEvent) {
         }
         _ => {}
     }
+}
+
+fn active_full_code_file_index(ctx: AppCtx, files: &[Arc<DiffFile>]) -> Option<usize> {
+    let is_code_slot = |idx: usize| -> bool {
+        let Some(file) = files.get(idx) else {
+            return false;
+        };
+        if file.path != route::COMMIT_MESSAGE_PATH && state::is_image_file(&file.path) {
+            return false;
+        }
+        if file.path != route::COMMIT_MESSAGE_PATH && state::is_markdown_file(&file.path) {
+            return ctx
+                .file_slot_map
+                .try_with_value(|map| {
+                    map.get(&file.path)
+                        .and_then(|s| s.md_mode.try_get_untracked())
+                        == Some(MarkdownRenderMode::Code)
+                })
+                .unwrap_or(false);
+        }
+        true
+    };
+
+    if let Some(active_path) = ctx
+        .route
+        .with_untracked(|r| r.file_path().map(String::from))
+    {
+        return files
+            .iter()
+            .position(|f| f.path == active_path)
+            .filter(|&idx| is_code_slot(idx));
+    }
+
+    ctx.overview_expanded_files.with_untracked(|expanded| {
+        if let Some(cur) = ctx.full_cursor.get_untracked()
+            && files
+                .get(cur.file_index)
+                .is_some_and(|f| expanded.contains(&f.path))
+            && is_code_slot(cur.file_index)
+        {
+            return Some(cur.file_index);
+        }
+        if let Some(hov) = ctx.hovered_file_index.get_untracked()
+            && files.get(hov).is_some_and(|f| expanded.contains(&f.path))
+            && is_code_slot(hov)
+        {
+            return Some(hov);
+        }
+        files
+            .iter()
+            .enumerate()
+            .find(|(idx, f)| expanded.contains(&f.path) && is_code_slot(*idx))
+            .map(|(idx, _)| idx)
+    })
+}
+
+fn full_file_total_lines(ctx: AppCtx, file: &DiffFile) -> Option<u32> {
+    if file.path == route::COMMIT_MESSAGE_PATH {
+        let desc = active_commit_description_untracked(ctx);
+        return Some(
+            u32::try_from(build_commit_message_lines(file, desc.as_deref()).len())
+                .unwrap_or(u32::MAX),
+        );
+    }
+    let is_deleted = file.status == FileStatus::Deleted;
+    ctx.expanded_lines.with_untracked(|map| {
+        let exp = map.get(&file.path)?;
+        if is_deleted {
+            exp.old_lines.is_complete().then(|| {
+                exp.old_total_lines
+                    .unwrap_or_else(|| exp.old_lines.cached_line_count())
+            })
+        } else {
+            exp.new_lines.is_complete().then(|| {
+                exp.new_total_lines
+                    .unwrap_or_else(|| exp.new_lines.cached_line_count())
+            })
+        }
+    })
+}
+
+fn apply_full_mode_cursor_step(
+    ctx: AppCtx,
+    file_index: usize,
+    dir: NavigationDirection,
+    target: NavigationTarget,
+    files: &[Arc<DiffFile>],
+) {
+    let Some(file) = files.get(file_index) else {
+        return;
+    };
+    let Some(slot) = ctx
+        .file_slot_map
+        .try_with_value(|map| map.get(&file.path).cloned())
+        .flatten()
+    else {
+        return;
+    };
+    let Some(total_lines) = full_file_total_lines(ctx, file).filter(|&n| n > 0) else {
+        return;
+    };
+    let current_line = ctx
+        .full_cursor
+        .get_untracked()
+        .filter(|fc| fc.file_index == file_index)
+        .map(|fc| fc.line_number);
+
+    let next_line = match target {
+        NavigationTarget::Chunk => {
+            if !file.chunks_loaded {
+                ctx.pending_full_hunk_step
+                    .set_value(Some(PendingFullHunkStep {
+                        generation: ctx.diff_generation.get_value(),
+                        card_file_path: file.path.clone(),
+                        file_index,
+                        dir,
+                    }));
+                enqueue_file_diff_fetch_priority(ctx, file.path.clone());
+                return;
+            }
+            keyboard::step_full_mode_hunk_line(file, current_line, dir)
+                .map(|ln| ln.min(total_lines))
+        }
+        NavigationTarget::Line => keyboard::step_full_mode_line(total_lines, current_line, dir),
+        NavigationTarget::File => Some(1),
+    };
+    let Some(line_number) = next_line else {
+        return;
+    };
+
+    cancel_overview_scroll_restore(ctx);
+    ctx.full_cursor.set(Some(FullLineCursor {
+        file_index,
+        line_number,
+    }));
+
+    let widened = widen_slot_window_for_full_line(ctx, &slot, line_number);
+    let row_id = state::full_line_element_id(&file.path, line_number);
+    if widened || !keyboard::scroll_to_element_id(&row_id, ScrollLogicalPosition::Center) {
+        let generation = ctx.diff_generation.get_value();
+        let expected = FullLineCursor {
+            file_index,
+            line_number,
+        };
+        spawn_local(async move {
+            let _ = JsFuture::from(js_sys::Promise::resolve(&JsValue::UNDEFINED)).await;
+            if ctx.diff_generation.try_get_value() == Some(generation)
+                && ctx.full_cursor.try_get_untracked().flatten() == Some(expected)
+            {
+                let _ = keyboard::scroll_to_element_id(&row_id, ScrollLogicalPosition::Center);
+            }
+        });
+    }
+}
+
+fn step_full_mode_cursor(
+    ctx: AppCtx,
+    dir: NavigationDirection,
+    target: NavigationTarget,
+    files: &[Arc<DiffFile>],
+) {
+    ctx.pending_full_hunk_step.set_value(None);
+    let Some(file_index) = active_full_code_file_index(ctx, files) else {
+        return;
+    };
+    apply_full_mode_cursor_step(ctx, file_index, dir, target, files);
 }
 
 fn step_keyboard_cursor(
@@ -5193,6 +5834,194 @@ mod tests {
         assert_eq!(
             compute_refresh_button_state(true, pending, false),
             RefreshButtonState::Hidden
+        );
+    }
+
+    /// Verifies `resolve_jump_view_mode` switches `Full -> Diff` for non-deleted `Old` and evolog
+    /// threads while keeping `Full` for `New` (and deleted-file `Old`) threads across code and Markdown.
+    #[test]
+    fn resolve_jump_view_mode_routes_full_and_diff_threads_cleanly() {
+        const BASE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const TARGET: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        const OLDER: &str = "cccccccccccccccccccccccccccccccccccccccc";
+
+        let mk = |id: &str, commit: &str, side: CommentSide, lr: Option<LineRangeSpec>| {
+            JjCommentThread {
+                id: String::from(id),
+                change_id: String::from("chg-1"),
+                commit_id: String::from(commit),
+                originated_commit_id: None,
+                file_path: String::from("src/lib.rs"),
+                side,
+                line_range: lr,
+                resolved: false,
+                comments: alloc::vec![String::from("note")],
+            }
+        };
+
+        let new_line = mk(
+            "t-new",
+            TARGET,
+            CommentSide::New,
+            Some(LineRangeSpec { start: 40, end: 42 }),
+        );
+        let old_line = mk(
+            "t-old",
+            BASE,
+            CommentSide::Old,
+            Some(LineRangeSpec { start: 10, end: 12 }),
+        );
+        let evolog_line = mk(
+            "t-evo",
+            OLDER,
+            CommentSide::New,
+            Some(LineRangeSpec { start: 40, end: 40 }),
+        );
+        let head_whole = mk("t-head-file", TARGET, CommentSide::New, None);
+        let base_whole = mk("t-base-file", BASE, CommentSide::Old, None);
+
+        // Non-Markdown code file in Full: New line and target whole-file stay in Full.
+        assert_eq!(
+            resolve_jump_view_mode(
+                &new_line,
+                ContentViewMode::Full,
+                None,
+                FileStatus::Modified,
+                BASE,
+                TARGET,
+                false,
+            ),
+            JumpViewMode {
+                content_mode: ContentViewMode::Full,
+                md_mode: None,
+            }
+        );
+        assert_eq!(
+            resolve_jump_view_mode(
+                &head_whole,
+                ContentViewMode::Full,
+                None,
+                FileStatus::Modified,
+                BASE,
+                TARGET,
+                false,
+            ),
+            JumpViewMode {
+                content_mode: ContentViewMode::Full,
+                md_mode: None,
+            }
+        );
+
+        // Non-Markdown code file in Full: Old-side (non-deleted) and evolog switch to Diff.
+        assert_eq!(
+            resolve_jump_view_mode(
+                &old_line,
+                ContentViewMode::Full,
+                None,
+                FileStatus::Modified,
+                BASE,
+                TARGET,
+                false,
+            ),
+            JumpViewMode {
+                content_mode: ContentViewMode::Diff,
+                md_mode: None,
+            }
+        );
+        assert_eq!(
+            resolve_jump_view_mode(
+                &evolog_line,
+                ContentViewMode::Full,
+                None,
+                FileStatus::Modified,
+                BASE,
+                TARGET,
+                false,
+            ),
+            JumpViewMode {
+                content_mode: ContentViewMode::Diff,
+                md_mode: None,
+            }
+        );
+
+        // Deleted non-Markdown file in Full: base Old line and base/target whole-file stay in Full.
+        assert_eq!(
+            resolve_jump_view_mode(
+                &old_line,
+                ContentViewMode::Full,
+                None,
+                FileStatus::Deleted,
+                BASE,
+                TARGET,
+                false,
+            ),
+            JumpViewMode {
+                content_mode: ContentViewMode::Full,
+                md_mode: None,
+            }
+        );
+        assert_eq!(
+            resolve_jump_view_mode(
+                &base_whole,
+                ContentViewMode::Full,
+                None,
+                FileStatus::Deleted,
+                BASE,
+                TARGET,
+                false,
+            ),
+            JumpViewMode {
+                content_mode: ContentViewMode::Full,
+                md_mode: None,
+            }
+        );
+
+        // Markdown file in Full+Preview: Old-side in-hunk switches to Diff+Preview; out-of-hunk
+        // switches to Diff+Code; New-side stays in Full+Preview.
+        assert_eq!(
+            resolve_jump_view_mode(
+                &old_line,
+                ContentViewMode::Full,
+                Some(MarkdownRenderMode::Preview),
+                FileStatus::Modified,
+                BASE,
+                TARGET,
+                true,
+            ),
+            JumpViewMode {
+                content_mode: ContentViewMode::Diff,
+                md_mode: Some(MarkdownRenderMode::Preview),
+            }
+        );
+        assert_eq!(
+            resolve_jump_view_mode(
+                &old_line,
+                ContentViewMode::Full,
+                Some(MarkdownRenderMode::Preview),
+                FileStatus::Modified,
+                BASE,
+                TARGET,
+                false,
+            ),
+            JumpViewMode {
+                content_mode: ContentViewMode::Diff,
+                md_mode: Some(MarkdownRenderMode::Code),
+            }
+        );
+        assert_eq!(
+            resolve_jump_view_mode(
+                &new_line,
+                ContentViewMode::Full,
+                Some(MarkdownRenderMode::Preview),
+                FileStatus::Modified,
+                BASE,
+                TARGET,
+                false,
+            ),
+            JumpViewMode {
+                content_mode: ContentViewMode::Full,
+                md_mode: Some(MarkdownRenderMode::Preview),
+            }
         );
     }
 }

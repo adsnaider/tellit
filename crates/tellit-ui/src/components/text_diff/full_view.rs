@@ -509,6 +509,7 @@ pub fn FullCodeView(
     on_create_thread: Callback<CreateThreadEvent>,
     on_reply: Callback<CommentReplyEvent>,
     on_toggle_resolve: Callback<(String, bool)>,
+    #[prop(optional)] full_code_failed: Option<RwSignal<bool>>,
 ) -> impl IntoView {
     let is_commit_msg = path == COMMIT_MESSAGE_PATH;
     let fetch_state = RwSignal::new(FullViewFetchState::Idle);
@@ -592,6 +593,9 @@ pub fn FullCodeView(
             if fetch_state.get_untracked() != FullViewFetchState::Idle {
                 fetch_state.set(FullViewFetchState::Idle);
             }
+            if let Some(sig) = full_code_failed {
+                let _ = sig.try_set(false);
+            }
             return;
         }
 
@@ -607,6 +611,9 @@ pub fn FullCodeView(
             gen_id = *g;
         });
         fetch_state.set(FullViewFetchState::Loading);
+        if let Some(sig) = full_code_failed {
+            let _ = sig.try_set(false);
+        }
 
         let cache_key_path = path_for_fetch.clone();
         spawn_local(async move {
@@ -625,9 +632,15 @@ pub fn FullCodeView(
                         response: resp,
                     });
                     let _ = fetch_state.try_set(FullViewFetchState::Idle);
+                    if let Some(sig) = full_code_failed {
+                        let _ = sig.try_set(false);
+                    }
                 }
                 Err(err) => {
                     let _ = fetch_state.try_set(classify_full_view_api_error(&err));
+                    if let Some(sig) = full_code_failed {
+                        let _ = sig.try_set(true);
+                    }
                 }
             }
         });

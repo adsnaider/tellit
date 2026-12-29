@@ -3,10 +3,11 @@
 extern crate alloc;
 
 use alloc::string::String;
+use alloc::vec::Vec;
 use core::borrow::Borrow;
 use std::collections::HashSet;
 
-use tellit_types::{CommentSide, DiffFile, DiffLineKind};
+use tellit_types::{CommentSide, DiffFile, DiffLineKind, FileStatus};
 use wasm_bindgen::JsCast;
 use web_sys::{HtmlElement, KeyboardEvent, ScrollIntoViewOptions, ScrollLogicalPosition};
 
@@ -23,6 +24,15 @@ pub struct CursorPosition {
     pub line_index: usize,
     /// Active diff pane side (`Old` on left split pane, `New` on right or unified).
     pub side: CommentSide,
+}
+
+/// Focused 1-based source line inside a file card when navigating in `ContentViewMode::Full`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FullLineCursor {
+    /// Index into the ordered diff file list.
+    pub file_index: usize,
+    /// 1-based line number within the rendered revision (`1..=total_lines`).
+    pub line_number: u32,
 }
 
 /// Relative traversal direction for keyboard shortcuts.
@@ -610,6 +620,73 @@ pub fn cursor_scroll_id<F: Borrow<DiffFile>>(
     ))
 }
 
+/// Steps to the next or previous diff hunk start line inside `file` when viewing in `Full` mode.
+///
+/// Uses `chunk.old_start` for [`FileStatus::Deleted`] files and `chunk.new_start` otherwise
+/// (clamping pure-deletion `0` anchors to `1`), wrapping cleanly around the file's hunks.
+#[must_use]
+pub fn step_full_mode_hunk_line(
+    file: &DiffFile,
+    current_line: Option<u32>,
+    dir: NavigationDirection,
+) -> Option<u32> {
+    if file.chunks.is_empty() {
+        return None;
+    }
+    let is_deleted = file.status == FileStatus::Deleted;
+    let mut starts: Vec<u32> = file
+        .chunks
+        .iter()
+        .map(|chunk| {
+            let raw = if is_deleted {
+                chunk.old_start
+            } else {
+                chunk.new_start
+            };
+            raw.max(1)
+        })
+        .collect();
+    starts.sort_unstable();
+    starts.dedup();
+    if starts.is_empty() {
+        return None;
+    }
+
+    match (dir, current_line) {
+        (NavigationDirection::Next, None) => starts.first().copied(),
+        (NavigationDirection::Prev, None) => starts.last().copied(),
+        (NavigationDirection::Next, Some(cur)) => starts
+            .iter()
+            .copied()
+            .find(|&line| line > cur)
+            .or_else(|| starts.first().copied()),
+        (NavigationDirection::Prev, Some(cur)) => starts
+            .iter()
+            .rev()
+            .copied()
+            .find(|&line| line < cur)
+            .or_else(|| starts.last().copied()),
+    }
+}
+
+/// Steps line-by-line within `1..=total_lines` when navigating a full-file code view with `j`/`k`.
+#[must_use]
+pub fn step_full_mode_line(
+    total_lines: u32,
+    current_line: Option<u32>,
+    dir: NavigationDirection,
+) -> Option<u32> {
+    if total_lines == 0 {
+        return None;
+    }
+    match (dir, current_line) {
+        (NavigationDirection::Next, None) => Some(1),
+        (NavigationDirection::Prev, None) => Some(total_lines),
+        (NavigationDirection::Next, Some(cur)) => Some(cur.saturating_add(1).min(total_lines)),
+        (NavigationDirection::Prev, Some(cur)) => Some(cur.saturating_sub(1).max(1)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -912,5 +989,168 @@ mod tests {
         reviewed.insert(String::from("src/b.rs"));
         // All viewed -> returns None so Shift+V returns cleanly to Change Overview.
         assert_eq!(next_unviewed_file_index(2, &files, &reviewed), None);
+    }
+
+    /// Verifies `step_full_mode_hunk_line` steps across hunk starts on modified and deleted files
+    /// and wraps cleanly at file boundaries.
+    #[test]
+    fn step_full_mode_hunk_line_navigates_modified_and_deleted_hunks() {
+        let modified = DiffFile {
+            path: String::from("src/lib.rs"),
+            old_path: None,
+            status: FileStatus::Modified,
+            additions: 3,
+            deletions: 1,
+            is_generated: false,
+            chunks: alloc::vec![
+                DiffChunk {
+                    old_start: 10,
+                    old_lines: 2,
+                    new_start: 12,
+                    new_lines: 3,
+                    header: String::from("@@ -10,2 +12,3 @@"),
+                    lines: Vec::new(),
+                },
+                DiffChunk {
+                    old_start: 80,
+                    old_lines: 1,
+                    new_start: 85,
+                    new_lines: 2,
+                    header: String::from("@@ -80,1 +85,2 @@"),
+                    lines: Vec::new(),
+                },
+                DiffChunk {
+                    old_start: 200,
+                    old_lines: 2,
+                    new_start: 210,
+                    new_lines: 3,
+                    header: String::from("@@ -200,2 +210,3 @@"),
+                    lines: Vec::new(),
+                },
+            ],
+            chunks_loaded: true,
+        };
+
+        // Initial next/prev land on first and last hunk starts respectively.
+        assert_eq!(
+            step_full_mode_hunk_line(&modified, None, NavigationDirection::Next),
+            Some(12)
+        );
+        assert_eq!(
+            step_full_mode_hunk_line(&modified, None, NavigationDirection::Prev),
+            Some(210)
+        );
+        // Forward stepping advances and wraps back to 12.
+        assert_eq!(
+            step_full_mode_hunk_line(&modified, Some(12), NavigationDirection::Next),
+            Some(85)
+        );
+        assert_eq!(
+            step_full_mode_hunk_line(&modified, Some(90), NavigationDirection::Next),
+            Some(210)
+        );
+        assert_eq!(
+            step_full_mode_hunk_line(&modified, Some(210), NavigationDirection::Next),
+            Some(12)
+        );
+        // Backward stepping retreats and wraps back to 210.
+        assert_eq!(
+            step_full_mode_hunk_line(&modified, Some(85), NavigationDirection::Prev),
+            Some(12)
+        );
+        assert_eq!(
+            step_full_mode_hunk_line(&modified, Some(12), NavigationDirection::Prev),
+            Some(210)
+        );
+
+        // Deleted files step using `old_start` (ignoring `new_start = 0`).
+        let deleted = DiffFile {
+            path: String::from("src/old.rs"),
+            old_path: None,
+            status: FileStatus::Deleted,
+            additions: 0,
+            deletions: 40,
+            is_generated: false,
+            chunks: alloc::vec![
+                DiffChunk {
+                    old_start: 5,
+                    old_lines: 20,
+                    new_start: 0,
+                    new_lines: 0,
+                    header: String::from("@@ -5,20 +0,0 @@"),
+                    lines: Vec::new(),
+                },
+                DiffChunk {
+                    old_start: 50,
+                    old_lines: 20,
+                    new_start: 0,
+                    new_lines: 0,
+                    header: String::from("@@ -50,20 +0,0 @@"),
+                    lines: Vec::new(),
+                },
+            ],
+            chunks_loaded: true,
+        };
+        assert_eq!(
+            step_full_mode_hunk_line(&deleted, None, NavigationDirection::Next),
+            Some(5)
+        );
+        assert_eq!(
+            step_full_mode_hunk_line(&deleted, Some(5), NavigationDirection::Next),
+            Some(50)
+        );
+        assert_eq!(
+            step_full_mode_hunk_line(&deleted, Some(5), NavigationDirection::Prev),
+            Some(50)
+        );
+
+        // Empty chunk list returns None.
+        let empty = DiffFile {
+            path: String::from("src/empty.rs"),
+            old_path: None,
+            status: FileStatus::Modified,
+            additions: 0,
+            deletions: 0,
+            is_generated: false,
+            chunks: Vec::new(),
+            chunks_loaded: true,
+        };
+        assert_eq!(
+            step_full_mode_hunk_line(&empty, None, NavigationDirection::Next),
+            None
+        );
+    }
+
+    /// Verifies `step_full_mode_line` clamps line-by-line stepping within `1..=total_lines`.
+    #[test]
+    fn step_full_mode_line_clamps_within_file_bounds() {
+        assert_eq!(
+            step_full_mode_line(0, None, NavigationDirection::Next),
+            None
+        );
+        assert_eq!(
+            step_full_mode_line(10, None, NavigationDirection::Next),
+            Some(1)
+        );
+        assert_eq!(
+            step_full_mode_line(10, None, NavigationDirection::Prev),
+            Some(10)
+        );
+        assert_eq!(
+            step_full_mode_line(10, Some(1), NavigationDirection::Prev),
+            Some(1)
+        );
+        assert_eq!(
+            step_full_mode_line(10, Some(1), NavigationDirection::Next),
+            Some(2)
+        );
+        assert_eq!(
+            step_full_mode_line(10, Some(10), NavigationDirection::Next),
+            Some(10)
+        );
+        assert_eq!(
+            step_full_mode_line(10, Some(10), NavigationDirection::Prev),
+            Some(9)
+        );
     }
 }

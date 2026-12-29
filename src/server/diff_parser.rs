@@ -15,8 +15,15 @@ use syntect::highlighting::{
     Color, HighlightIterator, HighlightState, Highlighter, Theme, ThemeSet,
 };
 use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
+use tellit_types::conflict::{
+    ConflictSectionKind, ConflictStart, RawConflictSection, classify_and_order_sections,
+    classify_conflict_outcome, find_plain_snapshot_conflict_ranges, is_diff_style_section_marker,
+    parse_any_conflict_end, parse_conflict_end, parse_conflict_start,
+    parse_plain_snapshot_conflicts, parse_section_header,
+};
 use tellit_types::{
-    DiffChunk, DiffLine, DiffLineKind, FileStatus, HighlightedLine, HighlightedLinesResponse,
+    ConflictBlock, ConflictOutcome, ConflictResolvedLine, ConflictSideKind, DiffChunk, DiffLine,
+    DiffLineKind, FileConflictState, FileStatus, HighlightedLine, HighlightedLinesResponse,
     MAX_HIGHLIGHT_LINE_BYTES, SyntaxSpan, WordDiffSegment,
 };
 
@@ -323,7 +330,7 @@ fn parse_hunk_header(line: &str) -> Option<HunkHeader> {
     })
 }
 
-fn parse_chunks(lines: &[&str]) -> Vec<DiffChunk> {
+fn parse_chunks(lines: &[&str], parse_conflicts: bool) -> Vec<DiffChunk> {
     let mut chunks = Vec::new();
     let mut current: Option<DiffChunk> = None;
     let mut old_line = 0u32;
@@ -331,7 +338,10 @@ fn parse_chunks(lines: &[&str]) -> Vec<DiffChunk> {
 
     for &line in lines {
         if line.starts_with("@@ ") {
-            if let Some(finished) = current.take() {
+            if let Some(mut finished) = current.take() {
+                if parse_conflicts {
+                    finished.conflicts = parse_chunk_conflicts(&finished.lines);
+                }
                 chunks.push(finished);
             }
             if let Some(hdr) = parse_hunk_header(line) {
@@ -344,6 +354,7 @@ fn parse_chunks(lines: &[&str]) -> Vec<DiffChunk> {
                     new_start: hdr.new_start,
                     new_lines: hdr.new_lines,
                     lines: Vec::new(),
+                    conflicts: Vec::new(),
                 });
             }
             continue;
@@ -387,11 +398,467 @@ fn parse_chunks(lines: &[&str]) -> Vec<DiffChunk> {
         }
     }
 
-    if let Some(finished) = current {
+    if let Some(mut finished) = current {
+        if parse_conflicts {
+            finished.conflicts = parse_chunk_conflicts(&finished.lines);
+        }
         chunks.push(finished);
     }
 
     chunks
+}
+
+fn advance_marker_slot(slot: &mut Option<ConflictStart>, content: &str) -> bool {
+    if let Some(open) = *slot {
+        if let Some(end) = parse_conflict_end(content, open.marker_len) {
+            if end.matches_start(open) {
+                *slot = None;
+                return false;
+            }
+            return true;
+        }
+        if let Some(nested) = parse_conflict_start(content)
+            && nested.marker_len == open.marker_len
+        {
+            return true;
+        }
+        false
+    } else if let Some(start) = parse_conflict_start(content) {
+        *slot = Some(start);
+        false
+    } else {
+        parse_any_conflict_end(content).is_some()
+    }
+}
+
+fn advance_diff_conflict_slot(
+    slot: &mut Option<ConflictStart>,
+    saw_opener: &mut bool,
+    content: &str,
+) -> bool {
+    let was_none = slot.is_none();
+    let failed = advance_marker_slot(slot, content);
+    if !failed && was_none && slot.is_some() {
+        *saw_opener = true;
+    }
+    failed
+}
+
+fn parse_resolved_conflict_span(
+    lines: &[DiffLine],
+    start_idx: usize,
+    close_idx: usize,
+    start: ConflictStart,
+) -> Option<ConflictBlock> {
+    if lines[close_idx].kind != DiffLineKind::Delete {
+        return None;
+    }
+
+    let mut raw_sections: Vec<RawConflictSection> = Vec::new();
+    let mut current: Option<RawConflictSection> = None;
+    let mut resolved: Vec<ConflictResolvedLine> = Vec::new();
+
+    for (j, line) in lines.iter().enumerate().take(close_idx).skip(start_idx + 1) {
+        match line.kind {
+            DiffLineKind::Delete => {
+                if is_diff_style_section_marker(&line.content, start.marker_len) {
+                    return None;
+                }
+                if let Some(hdr) = parse_section_header(&line.content, start.marker_len) {
+                    if let Some(finished) = current.take() {
+                        raw_sections.push(finished);
+                    }
+                    current = Some(RawConflictSection {
+                        kind: hdr.kind,
+                        label: hdr.label,
+                        lines: Vec::new(),
+                    });
+                } else {
+                    current.as_mut()?.lines.push(HighlightedLine {
+                        content: line.content.clone(),
+                        syntax_spans: Vec::new(),
+                    });
+                }
+            }
+            DiffLineKind::Context => {
+                if parse_section_header(&line.content, start.marker_len).is_some()
+                    || is_diff_style_section_marker(&line.content, start.marker_len)
+                {
+                    return None;
+                }
+                current.as_mut()?.lines.push(HighlightedLine {
+                    content: line.content.clone(),
+                    syntax_spans: Vec::new(),
+                });
+                resolved.push(ConflictResolvedLine {
+                    new_line_number: line.new_line_number?,
+                    orig_line_idx: j,
+                    content: line.content.clone(),
+                    syntax_spans: Vec::new(),
+                });
+            }
+            DiffLineKind::Add => {
+                resolved.push(ConflictResolvedLine {
+                    new_line_number: line.new_line_number?,
+                    orig_line_idx: j,
+                    content: line.content.clone(),
+                    syntax_spans: Vec::new(),
+                });
+            }
+        }
+    }
+
+    if let Some(finished) = current.take() {
+        raw_sections.push(finished);
+    }
+    if !raw_sections
+        .iter()
+        .any(|sec| sec.kind == ConflictSectionKind::Added)
+    {
+        return None;
+    }
+
+    let mut end_idx = close_idx + 1;
+    while end_idx < lines.len() {
+        let line = &lines[end_idx];
+        if line.kind != DiffLineKind::Add || parse_conflict_start(&line.content).is_some() {
+            break;
+        }
+        let Some(new_line_number) = line.new_line_number else {
+            break;
+        };
+        resolved.push(ConflictResolvedLine {
+            new_line_number,
+            orig_line_idx: end_idx,
+            content: line.content.clone(),
+            syntax_spans: Vec::new(),
+        });
+        end_idx += 1;
+    }
+
+    let sections = classify_and_order_sections(raw_sections);
+    let outcome = classify_conflict_outcome(&sections, &resolved);
+    Some(ConflictBlock {
+        line_start: start_idx,
+        line_end: end_idx,
+        conflict_index: start.conflict_index,
+        conflict_total: start.conflict_total,
+        outcome,
+        sections,
+        resolved: Some(resolved),
+    })
+}
+
+fn parse_unresolved_add_conflict_span(
+    lines: &[DiffLine],
+    start_idx: usize,
+    close_idx: usize,
+    start: ConflictStart,
+) -> Option<ConflictBlock> {
+    if lines[close_idx].kind != DiffLineKind::Add {
+        return None;
+    }
+
+    let mut raw_sections: Vec<RawConflictSection> = Vec::new();
+    let mut current: Option<RawConflictSection> = None;
+
+    for line in &lines[start_idx + 1..close_idx] {
+        match line.kind {
+            DiffLineKind::Delete => {}
+            DiffLineKind::Add => {
+                if is_diff_style_section_marker(&line.content, start.marker_len) {
+                    return None;
+                }
+                if let Some(hdr) = parse_section_header(&line.content, start.marker_len) {
+                    if let Some(finished) = current.take() {
+                        raw_sections.push(finished);
+                    }
+                    current = Some(RawConflictSection {
+                        kind: hdr.kind,
+                        label: hdr.label,
+                        lines: Vec::new(),
+                    });
+                } else {
+                    current.as_mut()?.lines.push(HighlightedLine {
+                        content: line.content.clone(),
+                        syntax_spans: Vec::new(),
+                    });
+                }
+            }
+            DiffLineKind::Context => {
+                if parse_section_header(&line.content, start.marker_len).is_some()
+                    || is_diff_style_section_marker(&line.content, start.marker_len)
+                {
+                    return None;
+                }
+                current.as_mut()?.lines.push(HighlightedLine {
+                    content: line.content.clone(),
+                    syntax_spans: Vec::new(),
+                });
+            }
+        }
+    }
+
+    if let Some(finished) = current.take() {
+        raw_sections.push(finished);
+    }
+    if !raw_sections
+        .iter()
+        .any(|sec| sec.kind == ConflictSectionKind::Added)
+    {
+        return None;
+    }
+
+    let sections = classify_and_order_sections(raw_sections);
+    Some(ConflictBlock {
+        line_start: start_idx,
+        line_end: close_idx + 1,
+        conflict_index: start.conflict_index,
+        conflict_total: start.conflict_total,
+        outcome: ConflictOutcome::Unresolved,
+        sections,
+        resolved: None,
+    })
+}
+
+fn parse_both_conflicted_span(
+    lines: &[DiffLine],
+    start_idx: usize,
+    end_idx: usize,
+) -> Option<ConflictBlock> {
+    let new_lines: Vec<HighlightedLine> = lines[start_idx..end_idx]
+        .iter()
+        .filter(|line| matches!(line.kind, DiffLineKind::Add | DiffLineKind::Context))
+        .map(|line| HighlightedLine {
+            content: line.content.clone(),
+            syntax_spans: Vec::new(),
+        })
+        .collect();
+    let mut spans = parse_plain_snapshot_conflicts(&new_lines);
+    if spans.len() != 1 || spans[0].start_idx != 0 || spans[0].end_idx != new_lines.len() {
+        return None;
+    }
+    let mut block = spans.remove(0).block;
+    block.line_start = start_idx;
+    block.line_end = end_idx;
+    Some(block)
+}
+
+/// Parses Jujutsu snapshot conflict blocks within a single unified diff hunk without removing
+/// the shadowed [`DiffLine`] entries.
+#[must_use]
+pub fn parse_chunk_conflicts(lines: &[DiffLine]) -> Vec<ConflictBlock> {
+    let mut blocks = Vec::new();
+    let mut i = 0usize;
+
+    while i < lines.len() {
+        let Some(start) = parse_conflict_start(&lines[i].content) else {
+            i += 1;
+            continue;
+        };
+
+        let mut old_open: Option<ConflictStart> = None;
+        let mut new_open: Option<ConflictStart> = None;
+        let mut saw_old_opener = false;
+        let mut saw_new_opener = false;
+
+        match lines[i].kind {
+            DiffLineKind::Delete => {
+                old_open = Some(start);
+                saw_old_opener = true;
+            }
+            DiffLineKind::Add => {
+                new_open = Some(start);
+                saw_new_opener = true;
+            }
+            DiffLineKind::Context => {
+                old_open = Some(start);
+                new_open = Some(start);
+                saw_old_opener = true;
+                saw_new_opener = true;
+            }
+        }
+
+        let mut close_idx = None;
+        let mut aborted = false;
+
+        for (j, line) in lines.iter().enumerate().skip(i + 1) {
+            match line.kind {
+                DiffLineKind::Delete => {
+                    if advance_diff_conflict_slot(&mut old_open, &mut saw_old_opener, &line.content)
+                    {
+                        aborted = true;
+                        break;
+                    }
+                }
+                DiffLineKind::Add => {
+                    if advance_diff_conflict_slot(&mut new_open, &mut saw_new_opener, &line.content)
+                    {
+                        aborted = true;
+                        break;
+                    }
+                }
+                DiffLineKind::Context => {
+                    // Only check context lines against already-open sides so literal shorter
+                    // markers inside a custom-length conflict do not open the opposite side.
+                    if old_open.is_some()
+                        && advance_diff_conflict_slot(
+                            &mut old_open,
+                            &mut saw_old_opener,
+                            &line.content,
+                        )
+                    {
+                        aborted = true;
+                        break;
+                    }
+                    if new_open.is_some()
+                        && advance_diff_conflict_slot(
+                            &mut new_open,
+                            &mut saw_new_opener,
+                            &line.content,
+                        )
+                    {
+                        aborted = true;
+                        break;
+                    }
+                }
+            }
+
+            if old_open.is_none() && new_open.is_none() {
+                close_idx = Some(j);
+                break;
+            }
+        }
+
+        let Some(close_idx) = close_idx.filter(|_| !aborted) else {
+            i += 1;
+            continue;
+        };
+
+        // In-place replaced `CC` conflict: a pure `-<<<<<<< ... ->>>>>>>` deletion block
+        // immediately followed by `+<<<<<<< ... +>>>>>>>` represents one replaced unresolved
+        // conflict rather than an empty resolution plus a new conflict.
+        if saw_old_opener
+            && !saw_new_opener
+            && lines[i..=close_idx]
+                .iter()
+                .all(|l| l.kind == DiffLineKind::Delete)
+            && let Some(next_line) = lines.get(close_idx + 1)
+            && next_line.kind == DiffLineKind::Add
+            && let Some(add_start) = parse_conflict_start(&next_line.content)
+        {
+            let mut add_open = Some(add_start);
+            let mut rep_close_idx = None;
+            let mut rep_aborted = false;
+
+            for (j, line) in lines.iter().enumerate().skip(close_idx + 2) {
+                match line.kind {
+                    DiffLineKind::Add | DiffLineKind::Context => {
+                        if advance_marker_slot(&mut add_open, &line.content) {
+                            rep_aborted = true;
+                            break;
+                        }
+                    }
+                    DiffLineKind::Delete => {
+                        if parse_conflict_start(&line.content).is_some()
+                            || parse_any_conflict_end(&line.content).is_some()
+                        {
+                            rep_aborted = true;
+                            break;
+                        }
+                    }
+                }
+                if add_open.is_none() {
+                    rep_close_idx = Some(j);
+                    break;
+                }
+            }
+
+            if !rep_aborted
+                && let Some(rep_close) = rep_close_idx
+                && let Some(block) = parse_both_conflicted_span(lines, i, rep_close + 1)
+            {
+                i = block.line_end;
+                blocks.push(block);
+            } else {
+                // Fall back to raw lines without emitting a bogus empty resolution.
+                i = close_idx + 1;
+            }
+            continue;
+        }
+
+        let parsed = match (saw_old_opener, saw_new_opener) {
+            (true, false) => parse_resolved_conflict_span(lines, i, close_idx, start),
+            (false, true) => parse_unresolved_add_conflict_span(lines, i, close_idx, start),
+            (true, true) => parse_both_conflicted_span(lines, i, close_idx + 1),
+            (false, false) => None,
+        };
+
+        if let Some(block) = parsed {
+            i = block.line_end;
+            blocks.push(block);
+        } else {
+            i += 1;
+        }
+    }
+
+    blocks
+}
+
+/// Returns `true` when any hunk in a raw unified diff `file_block` contains an unclosed or
+/// unmatched snapshot conflict marker, indicating that default diff context split a conflict block.
+#[must_use]
+pub fn has_unclosed_conflict_markers(file_block: &str) -> bool {
+    let mut in_hunk = false;
+    let mut old_open: Option<ConflictStart> = None;
+    let mut new_open: Option<ConflictStart> = None;
+
+    for raw_line in file_block.lines() {
+        if raw_line.starts_with("@@ ") {
+            if old_open.is_some() || new_open.is_some() {
+                return true;
+            }
+            in_hunk = parse_hunk_header(raw_line).is_some();
+            old_open = None;
+            new_open = None;
+            continue;
+        }
+        if !in_hunk {
+            continue;
+        }
+
+        if let Some(content) = raw_line.strip_prefix('-') {
+            if advance_marker_slot(&mut old_open, content) {
+                return true;
+            }
+        } else if let Some(content) = raw_line.strip_prefix('+') {
+            if advance_marker_slot(&mut new_open, content) {
+                return true;
+            }
+        } else if let Some(content) = raw_line.strip_prefix(' ') {
+            match (old_open.is_some(), new_open.is_some()) {
+                (true, true) | (false, false) => {
+                    if advance_marker_slot(&mut old_open, content)
+                        || advance_marker_slot(&mut new_open, content)
+                    {
+                        return true;
+                    }
+                }
+                (true, false) => {
+                    if advance_marker_slot(&mut old_open, content) {
+                        return true;
+                    }
+                }
+                (false, true) => {
+                    if advance_marker_slot(&mut new_open, content) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    old_open.is_some() || new_open.is_some()
 }
 
 /// Base16 Ocean Dark non-default foreground RGB values matching CSS classes `.syn-1`..`.syn-19`.
@@ -447,9 +914,21 @@ fn color_to_palette_index(color: Color, default_fg: Option<Color>) -> u8 {
 }
 
 struct LineHighlighter<'a> {
+    theme: &'a Theme,
     highlighter: Highlighter<'a>,
     parse_state: ParseState,
     highlight_state: HighlightState,
+}
+
+impl Clone for LineHighlighter<'_> {
+    fn clone(&self) -> Self {
+        Self {
+            theme: self.theme,
+            highlighter: Highlighter::new(self.theme),
+            parse_state: self.parse_state.clone(),
+            highlight_state: self.highlight_state.clone(),
+        }
+    }
 }
 
 impl<'a> LineHighlighter<'a> {
@@ -457,6 +936,7 @@ impl<'a> LineHighlighter<'a> {
         let highlighter = Highlighter::new(theme);
         let highlight_state = HighlightState::new(&highlighter, ScopeStack::new());
         Self {
+            theme,
             highlighter,
             parse_state: ParseState::new(syntax),
             highlight_state,
@@ -647,22 +1127,36 @@ fn compute_pair_word_diff(old_text: &str, new_text: &str) -> Option<WordDiffPair
     })
 }
 
+fn is_line_in_conflict(idx: usize, conflicts: &[ConflictBlock]) -> bool {
+    conflicts
+        .iter()
+        .any(|block| idx >= block.line_start && idx < block.line_end)
+}
+
 fn annotate_word_diffs(chunks: &mut [DiffChunk]) {
     for chunk in chunks {
         let len = chunk.lines.len();
         let mut idx = 0usize;
         while idx < len {
-            if chunk.lines[idx].kind != DiffLineKind::Delete {
+            if is_line_in_conflict(idx, &chunk.conflicts)
+                || chunk.lines[idx].kind != DiffLineKind::Delete
+            {
                 idx += 1;
                 continue;
             }
             let del_start = idx;
-            while idx < len && chunk.lines[idx].kind == DiffLineKind::Delete {
+            while idx < len
+                && !is_line_in_conflict(idx, &chunk.conflicts)
+                && chunk.lines[idx].kind == DiffLineKind::Delete
+            {
                 idx += 1;
             }
             let del_end = idx;
             let add_start = idx;
-            while idx < len && chunk.lines[idx].kind == DiffLineKind::Add {
+            while idx < len
+                && !is_line_in_conflict(idx, &chunk.conflicts)
+                && chunk.lines[idx].kind == DiffLineKind::Add
+            {
                 idx += 1;
             }
             let add_end = idx;
@@ -689,16 +1183,94 @@ fn enrich_file_chunks(path: &str, chunks: &mut [DiffChunk]) {
     annotate_word_diffs(chunks);
 
     let engine = highlight_engine();
-    let Some(syntax) = find_syntax(&engine.syntax_set, path) else {
-        return;
-    };
+    let syntax = find_syntax(&engine.syntax_set, path);
     let default_fg = engine.theme.settings.foreground;
     let mut line_buf = String::with_capacity(256);
 
     for chunk in chunks {
+        let Some(syntax) = syntax else {
+            for block in &chunk.conflicts {
+                let end = block.line_end.min(chunk.lines.len());
+                for line in &mut chunk.lines[block.line_start..end] {
+                    line.syntax_spans.clear();
+                    line.word_diff.clear();
+                }
+            }
+            continue;
+        };
+
         let mut old_hl = LineHighlighter::new(syntax, &engine.theme);
         let mut new_hl = LineHighlighter::new(syntax, &engine.theme);
-        for line in &mut chunk.lines {
+        let mut idx = 0usize;
+        let mut conflict_idx = 0usize;
+
+        while idx < chunk.lines.len() {
+            if conflict_idx < chunk.conflicts.len()
+                && chunk.conflicts[conflict_idx].line_start == idx
+            {
+                let block = &mut chunk.conflicts[conflict_idx];
+                let block_end = block.line_end.min(chunk.lines.len());
+                let pre_hl = if block.resolved.is_some() {
+                    old_hl.clone()
+                } else {
+                    new_hl.clone()
+                };
+
+                let mut first_added_post_hl: Option<LineHighlighter<'_>> = None;
+                for section in &mut block.sections {
+                    let mut sec_hl = pre_hl.clone();
+                    for sec_line in &mut section.lines {
+                        sec_line.syntax_spans = sec_hl.highlight_line(
+                            &engine.syntax_set,
+                            default_fg,
+                            &sec_line.content,
+                            &mut line_buf,
+                        );
+                    }
+                    if first_added_post_hl.is_none() && section.kind != ConflictSideKind::Base {
+                        first_added_post_hl = Some(sec_hl);
+                    }
+                }
+
+                if let Some(resolved) = &mut block.resolved {
+                    for res_line in resolved {
+                        res_line.syntax_spans = new_hl.highlight_line(
+                            &engine.syntax_set,
+                            default_fg,
+                            &res_line.content,
+                            &mut line_buf,
+                        );
+                    }
+                    old_hl = new_hl.clone();
+                } else {
+                    let resume_hl = first_added_post_hl.unwrap_or_else(|| pre_hl.clone());
+                    if chunk.lines[idx].kind == DiffLineKind::Add {
+                        for raw_line in &chunk.lines[idx..block_end] {
+                            if raw_line.kind != DiffLineKind::Add {
+                                old_hl.advance_without_spans(
+                                    &engine.syntax_set,
+                                    &raw_line.content,
+                                    &mut line_buf,
+                                );
+                            }
+                        }
+                    } else {
+                        old_hl = resume_hl.clone();
+                    }
+                    new_hl = resume_hl;
+                }
+
+                for line in &mut chunk.lines[idx..block_end] {
+                    line.syntax_spans.clear();
+                    line.word_diff.clear();
+                }
+
+                idx = block_end;
+                conflict_idx += 1;
+                continue;
+            }
+
+            let line = &mut chunk.lines[idx];
             line.syntax_spans = match line.kind {
                 DiffLineKind::Delete => old_hl.highlight_line(
                     &engine.syntax_set,
@@ -737,6 +1309,7 @@ fn enrich_file_chunks(path: &str, chunks: &mut [DiffChunk]) {
                     }
                 }
             };
+            idx += 1;
         }
     }
 }
@@ -826,11 +1399,15 @@ fn parse_block_header(lines: &[&str]) -> Option<BlockHeader> {
     })
 }
 
-fn parse_file_block(block: &str) -> Option<tellit_types::DiffFile> {
+fn parse_file_block_raw(
+    block: &str,
+    conflict_state: Option<FileConflictState>,
+    parse_conflicts: bool,
+) -> Option<tellit_types::DiffFile> {
     let lines: Vec<&str> = block.lines().collect();
     let header = parse_block_header(&lines)?;
 
-    let mut chunks = parse_chunks(&lines[header.header_end..]);
+    let chunks = parse_chunks(&lines[header.header_end..], parse_conflicts);
     let mut additions = 0u32;
     let mut deletions = 0u32;
     let mut header_sample: Vec<&str> = Vec::new();
@@ -857,9 +1434,6 @@ fn parse_file_block(block: &str) -> Option<tellit_types::DiffFile> {
     }
 
     let is_generated = is_generated_file(&header.path, &header_sample);
-    if !is_generated {
-        enrich_file_chunks(&header.path, &mut chunks);
-    }
 
     Some(tellit_types::DiffFile {
         path: header.path,
@@ -870,8 +1444,162 @@ fn parse_file_block(block: &str) -> Option<tellit_types::DiffFile> {
         is_generated,
         chunks,
         chunks_loaded: true,
-        conflict_state: None,
+        conflict_state,
     })
+}
+
+fn parse_file_block_with_conflicts(
+    block: &str,
+    file_conflicts: &HashMap<String, FileConflictState>,
+) -> Option<tellit_types::DiffFile> {
+    let lines: Vec<&str> = block.lines().collect();
+    let header = parse_block_header(&lines)?;
+    let conflict_state = file_conflicts.get(&header.path).copied();
+    let mut file = parse_file_block_raw(block, conflict_state, conflict_state.is_some())?;
+    if !file.is_generated {
+        enrich_file_chunks(&file.path, &mut file.chunks);
+    }
+    Some(file)
+}
+
+/// Re-chunks a `--context=1000000` single-file diff block back into `context_lines`-padded hunks
+/// while keeping every active or adjacent snapshot conflict block indivisible.
+#[must_use]
+pub fn rechunk_full_context_diff_block(
+    full_context_block: &str,
+    context_lines: usize,
+) -> Option<tellit_types::DiffFile> {
+    let mut file = parse_file_block_raw(full_context_block, None, true)?;
+    let mut rechunked: Vec<DiffChunk> = Vec::new();
+
+    for chunk in file.chunks {
+        let len = chunk.lines.len();
+        if len == 0 {
+            continue;
+        }
+
+        let mut active = alloc::vec![false; len];
+        for (idx, line) in chunk.lines.iter().enumerate() {
+            if line.kind != DiffLineKind::Context {
+                active[idx] = true;
+            }
+        }
+        if !chunk.conflicts.is_empty() {
+            // Pull in any conflict block touched by an edit or within `context_lines` of an
+            // already-active line, repeating to a fixpoint so no conflict span is sliced in half
+            // while distant untouched conflicts do not create phantom zero-edit hunks.
+            loop {
+                let mut changed = false;
+                for block in &chunk.conflicts {
+                    let end = block.line_end.min(len);
+                    if block.line_start >= end {
+                        continue;
+                    }
+                    let probe_start = block.line_start.saturating_sub(context_lines);
+                    let probe_end = end.saturating_add(context_lines).min(len);
+                    if active[probe_start..probe_end].iter().any(|&flag| flag)
+                        && !active[block.line_start..end].iter().all(|&flag| flag)
+                    {
+                        for slot in &mut active[block.line_start..end] {
+                            *slot = true;
+                        }
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
+
+        let mut windows: Vec<Range<usize>> = Vec::new();
+        for (idx, &is_active) in active.iter().enumerate() {
+            if !is_active {
+                continue;
+            }
+            let win_start = idx.saturating_sub(context_lines);
+            let win_end = idx.saturating_add(context_lines + 1).min(len);
+            if let Some(last) = windows.last_mut()
+                && win_start <= last.end
+            {
+                last.end = last.end.max(win_end);
+            } else {
+                windows.push(win_start..win_end);
+            }
+        }
+
+        for range in windows {
+            let sub_lines: Vec<DiffLine> = chunk.lines[range.clone()].to_vec();
+            let old_lines = u32::try_from(
+                sub_lines
+                    .iter()
+                    .filter(|l| l.old_line_number.is_some())
+                    .count(),
+            )
+            .unwrap_or(u32::MAX);
+            let new_lines = u32::try_from(
+                sub_lines
+                    .iter()
+                    .filter(|l| l.new_line_number.is_some())
+                    .count(),
+            )
+            .unwrap_or(u32::MAX);
+
+            let old_start = if old_lines > 0 {
+                sub_lines
+                    .iter()
+                    .find_map(|l| l.old_line_number)
+                    .unwrap_or(1)
+            } else {
+                chunk.lines[..range.start]
+                    .iter()
+                    .rev()
+                    .find_map(|l| l.old_line_number)
+                    .unwrap_or_else(|| {
+                        if chunk.old_lines == 0 {
+                            chunk.old_start
+                        } else {
+                            chunk.old_start.saturating_sub(1)
+                        }
+                    })
+            };
+            let new_start = if new_lines > 0 {
+                sub_lines
+                    .iter()
+                    .find_map(|l| l.new_line_number)
+                    .unwrap_or(1)
+            } else {
+                chunk.lines[..range.start]
+                    .iter()
+                    .rev()
+                    .find_map(|l| l.new_line_number)
+                    .unwrap_or_else(|| {
+                        if chunk.new_lines == 0 {
+                            chunk.new_start
+                        } else {
+                            chunk.new_start.saturating_sub(1)
+                        }
+                    })
+            };
+
+            let conflicts = parse_chunk_conflicts(&sub_lines);
+            rechunked.push(DiffChunk {
+                header: alloc::format!("@@ -{old_start},{old_lines} +{new_start},{new_lines} @@"),
+                old_start,
+                old_lines,
+                new_start,
+                new_lines,
+                lines: sub_lines,
+                conflicts,
+            });
+        }
+    }
+
+    file.chunks = rechunked;
+    if !file.is_generated {
+        enrich_file_chunks(&file.path, &mut file.chunks);
+    }
+    Some(file)
 }
 
 /// Splits file text into lines matching `count_blob_lines` without a trailing empty line.
@@ -952,18 +1680,94 @@ pub fn highlight_file_lines(
     let mut highlighter = LineHighlighter::new(syntax, &engine.theme);
     let mut line_buf = String::with_capacity(256);
 
-    for &prefix_line in &raw_lines[..start_idx] {
-        highlighter.advance_without_spans(&engine.syntax_set, prefix_line, &mut line_buf);
-    }
+    let conflict_ranges = if raw_lines.iter().any(|l| l.starts_with("<<<<<<<")) {
+        find_plain_snapshot_conflict_ranges(&raw_lines)
+    } else {
+        Vec::new()
+    };
 
     let mut lines = Vec::with_capacity(end_idx.saturating_sub(start_idx));
-    for &content in &raw_lines[start_idx..end_idx] {
-        let syntax_spans =
-            highlighter.highlight_line(&engine.syntax_set, default_fg, content, &mut line_buf);
-        lines.push(HighlightedLine {
-            content: String::from(content),
-            syntax_spans,
-        });
+    let mut idx = 0usize;
+    let mut range_idx = 0usize;
+
+    while idx < end_idx {
+        if range_idx < conflict_ranges.len() && conflict_ranges[range_idx].start_idx == idx {
+            let range = conflict_ranges[range_idx];
+            let pre_hl = highlighter.clone();
+            let mut sec_hl = pre_hl.clone();
+            let mut current_sec_idx: Option<usize> = None;
+            let mut resume_hl: Option<LineHighlighter<'_>> = None;
+
+            for (j, &content) in raw_lines
+                .iter()
+                .enumerate()
+                .take(range.end_idx)
+                .skip(range.start_idx)
+            {
+                if j >= end_idx {
+                    break;
+                }
+                let is_boundary = j == range.start_idx || j + 1 == range.end_idx;
+                if is_boundary {
+                    if j >= start_idx {
+                        lines.push(HighlightedLine {
+                            content: String::from(content),
+                            syntax_spans: Vec::new(),
+                        });
+                    }
+                } else if parse_section_header(content, range.marker_len).is_some() {
+                    if current_sec_idx.is_some() && current_sec_idx == range.upstream_section_idx {
+                        resume_hl = Some(sec_hl.clone());
+                    }
+                    sec_hl = pre_hl.clone();
+                    current_sec_idx = Some(current_sec_idx.map_or(0, |n| n + 1));
+                    if j >= start_idx {
+                        lines.push(HighlightedLine {
+                            content: String::from(content),
+                            syntax_spans: Vec::new(),
+                        });
+                    }
+                } else if j >= start_idx {
+                    let syntax_spans = sec_hl.highlight_line(
+                        &engine.syntax_set,
+                        default_fg,
+                        content,
+                        &mut line_buf,
+                    );
+                    lines.push(HighlightedLine {
+                        content: String::from(content),
+                        syntax_spans,
+                    });
+                } else if range.end_idx > start_idx
+                    || (current_sec_idx.is_some() && current_sec_idx == range.upstream_section_idx)
+                {
+                    sec_hl.advance_without_spans(&engine.syntax_set, content, &mut line_buf);
+                }
+            }
+
+            if range.end_idx <= end_idx {
+                if current_sec_idx.is_some() && current_sec_idx == range.upstream_section_idx {
+                    resume_hl = Some(sec_hl);
+                }
+                highlighter = resume_hl.unwrap_or(pre_hl);
+            }
+            idx = range.end_idx;
+            range_idx += 1;
+            continue;
+        }
+
+        let content = raw_lines[idx];
+        if idx < start_idx {
+            highlighter.advance_without_spans(&engine.syntax_set, content, &mut line_buf);
+        } else {
+            let syntax_spans =
+                highlighter.highlight_line(&engine.syntax_set, default_fg, content, &mut line_buf);
+            lines.push(HighlightedLine {
+                content: String::from(content),
+                syntax_spans,
+            });
+        }
+        idx += 1;
     }
 
     HighlightedLinesResponse {
@@ -973,10 +1777,18 @@ pub fn highlight_file_lines(
     }
 }
 
-/// Parses and highlights a single `diff --git ...` file block into a [`tellit_types::DiffFile`].
+/// Parses and highlights a single `diff --git ...` file block into a [`tellit_types::DiffFile`],
+/// running snapshot conflict parsing only when `conflict_state` is `Some(_)`.
 #[must_use]
-pub fn parse_single_file_block(block: &str) -> Option<tellit_types::DiffFile> {
-    parse_file_block(block)
+pub fn parse_single_file_block(
+    block: &str,
+    conflict_state: Option<FileConflictState>,
+) -> Option<tellit_types::DiffFile> {
+    let mut file = parse_file_block_raw(block, conflict_state, conflict_state.is_some())?;
+    if !file.is_generated {
+        enrich_file_chunks(&file.path, &mut file.chunks);
+    }
+    Some(file)
 }
 
 /// Fast header + line-count summary of a raw `git diff` / `jj diff --git` output without
@@ -1125,12 +1937,16 @@ pub fn extract_file_block_by_path<'a>(diff_text: &'a str, target_path: &str) -> 
     None
 }
 
-/// Parses `git diff` / `jj diff --git` output into structured [`tellit_types::DiffFile`] entries.
+/// Parses `git diff` / `jj diff --git` output into structured [`tellit_types::DiffFile`] entries,
+/// running snapshot conflict parsing only for files present in `file_conflicts`.
 ///
 /// Large multi-file diffs are parsed and highlighted in parallel across available CPU cores while
 /// preserving the original file order from `diff_text`.
 #[must_use]
-pub fn parse_unified_git_diff(diff_text: &str) -> Vec<tellit_types::DiffFile> {
+pub fn parse_unified_git_diff(
+    diff_text: &str,
+    file_conflicts: &HashMap<String, FileConflictState>,
+) -> Vec<tellit_types::DiffFile> {
     let blocks = split_diff_blocks(diff_text);
     if blocks.is_empty() {
         return Vec::new();
@@ -1140,7 +1956,10 @@ pub fn parse_unified_git_diff(diff_text: &str) -> Vec<tellit_types::DiffFile> {
         .map_or(1, usize::from)
         .min(blocks.len());
     if worker_count <= 1 || diff_text.len() < PARALLEL_DIFF_MIN_BYTES {
-        return blocks.into_iter().filter_map(parse_file_block).collect();
+        return blocks
+            .into_iter()
+            .filter_map(|block| parse_file_block_with_conflicts(block, file_conflicts))
+            .collect();
     }
 
     // Initialize the syntax/theme `OnceLock` once before fanning out to workers.
@@ -1161,7 +1980,10 @@ pub fn parse_unified_git_diff(diff_text: &str) -> Vec<tellit_types::DiffFile> {
                             if idx >= block_count {
                                 break;
                             }
-                            local.push((idx, parse_file_block(blocks_ref[idx])));
+                            local.push((
+                                idx,
+                                parse_file_block_with_conflicts(blocks_ref[idx], file_conflicts),
+                            ));
                         }
                         local
                     })
@@ -1216,6 +2038,7 @@ pub fn build_commit_message_file(
                         syntax_spans: Vec::new(),
                         word_diff: Vec::new(),
                     }],
+                    conflicts: Vec::new(),
                 }],
                 chunks_loaded: true,
                 conflict_state: None,
@@ -1251,6 +2074,7 @@ pub fn build_commit_message_file(
                 new_start: 1,
                 new_lines: count,
                 lines,
+                conflicts: Vec::new(),
             }],
             chunks_loaded: true,
             conflict_state: None,
@@ -1295,6 +2119,7 @@ pub fn build_commit_message_file(
                 new_start: 1,
                 new_lines: count,
                 lines,
+                conflicts: Vec::new(),
             }],
             chunks_loaded: true,
             conflict_state: None,
@@ -1399,6 +2224,7 @@ pub fn build_commit_message_file(
             new_start,
             new_lines,
             lines,
+            conflicts: Vec::new(),
         });
     }
 
@@ -1448,7 +2274,7 @@ index 1111111..2222222 100644
 +    \"hello new world\"
  }
 ";
-        let files = parse_unified_git_diff(raw);
+        let files = parse_unified_git_diff(raw, &HashMap::new());
         assert_eq!(files.len(), 1);
         let file = &files[0];
         assert_eq!(file.path, "src/lib.rs");
@@ -1505,7 +2331,7 @@ similarity index 100%
 rename from a/foo.txt
 rename to b/bar.txt
 ";
-        let files = parse_unified_git_diff(raw);
+        let files = parse_unified_git_diff(raw, &HashMap::new());
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].status, FileStatus::Renamed);
         assert_eq!(files[0].old_path.as_deref(), Some("a/foo.txt"));
@@ -1523,7 +2349,7 @@ index 1111111..2222222 100644
 +// a comment
 +pub fn after_comment() {}
 ";
-        let files = parse_unified_git_diff(raw);
+        let files = parse_unified_git_diff(raw, &HashMap::new());
         let comment_spans = &files[0].chunks[0].lines[0].syntax_spans;
         let fn_spans = &files[0].chunks[0].lines[1].syntax_spans;
         assert!(fn_spans.len() > 1);
@@ -1562,7 +2388,7 @@ index 1111111..2222222 100644
         let raw = alloc::format!(
             "diff --git a/src/min.js b/src/min.js\n--- a/src/min.js\n+++ b/src/min.js\n@@ -1,2 +1,2 @@\n-{long_old}\n+{long_new}\n const ok = 42;\n"
         );
-        let files = parse_unified_git_diff(&raw);
+        let files = parse_unified_git_diff(&raw, &HashMap::new());
         let lines = &files[0].chunks[0].lines;
         assert!(lines[0].syntax_spans.is_empty());
         assert!(lines[0].word_diff.is_empty());
@@ -1590,7 +2416,7 @@ index 1111111..2222222 100644
         }
         assert!(raw.len() >= PARALLEL_DIFF_MIN_BYTES);
 
-        let files = parse_unified_git_diff(&raw);
+        let files = parse_unified_git_diff(&raw, &HashMap::new());
         assert_eq!(files.len(), count);
         for (idx, file) in files.iter().enumerate() {
             assert_eq!(file.path, alloc::format!("src/file_{idx:02}.rs"));
@@ -1635,7 +2461,7 @@ deleted file mode 100644
 -goodbye
 ";
         let summary = summarize_unified_git_diff(raw);
-        let full = parse_unified_git_diff(raw);
+        let full = parse_unified_git_diff(raw, &HashMap::new());
 
         assert_eq!(summary.files.len(), full.len());
         assert_eq!(summary.total_diff_lines, 4 + 2 + 1);
@@ -1652,7 +2478,7 @@ deleted file mode 100644
             assert!(full_file.chunks_loaded);
 
             let range = summary.block_ranges.get(&sum_file.path).unwrap();
-            let parsed_single = parse_single_file_block(&raw[range.clone()]).unwrap();
+            let parsed_single = parse_single_file_block(&raw[range.clone()], None).unwrap();
             assert_eq!(parsed_single, *full_file);
         }
 
@@ -1714,5 +2540,993 @@ pub fn real_fn() -> u32 { 42 }
         let empty = highlight_file_lines("src/empty.rs", "", None, None);
         assert_eq!(empty.total_lines, 0);
         assert!(empty.lines.is_empty());
+    }
+
+    fn section_texts(block: &ConflictBlock, kind: ConflictSideKind) -> Vec<&str> {
+        block
+            .sections
+            .iter()
+            .find(|s| s.kind == kind)
+            .map(|s| s.lines.iter().map(|l| l.content.as_str()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Verifies resolved conflict parsing for `KeptUpstream`, `KeptPrevious`, `ManualMerge`
+    /// (with interleaved context and trailing additions), empty/modify-delete, and add/add blocks.
+    #[test]
+    fn parses_resolved_conflict_outcomes_and_shapes() {
+        // 1. KeptUpstream with matched context lines inside the conflict block.
+        let kept_upstream_raw = "\
+diff --git a/src/a.txt b/src/a.txt
+--- a/src/a.txt
++++ b/src/a.txt
+@@ -1,10 +1,4 @@
+ before
+-<<<<<<< conflict 1 of 1
+-+++++++ abc \"main\" (new parents)
+ upstream 1
+ upstream 2
+-------- def \"base\" (original parents)
+-base 1
+-+++++++ ghi \"feat\" (original revision)
+-prev 1
+->>>>>>> conflict 1 of 1 ends
+ after
+";
+        let file =
+            parse_single_file_block(kept_upstream_raw, Some(FileConflictState::Resolved)).unwrap();
+        let chunk = &file.chunks[0];
+        assert_eq!(chunk.conflicts.len(), 1);
+        let block = &chunk.conflicts[0];
+        assert_eq!(block.line_start, 1);
+        assert_eq!(block.line_end, 10);
+        assert_eq!(block.outcome, ConflictOutcome::KeptUpstream);
+        assert_eq!(
+            section_texts(block, ConflictSideKind::Upstream),
+            vec!["upstream 1", "upstream 2"]
+        );
+        assert_eq!(
+            section_texts(block, ConflictSideKind::Previous),
+            vec!["prev 1"]
+        );
+        assert_eq!(section_texts(block, ConflictSideKind::Base), vec!["base 1"]);
+        let resolved = block.resolved.as_ref().unwrap();
+        assert_eq!(resolved.len(), 2);
+        assert_eq!(resolved[0].content, "upstream 1");
+        assert_eq!(resolved[0].new_line_number, 2);
+        assert_eq!(resolved[0].orig_line_idx, 3);
+        assert_eq!(resolved[1].content, "upstream 2");
+        assert_eq!(resolved[1].new_line_number, 3);
+        assert_eq!(resolved[1].orig_line_idx, 4);
+        // Raw lines are kept untouched for gap math.
+        assert_eq!(chunk.lines.len(), 11);
+
+        // 2. KeptPrevious.
+        let kept_prev_raw = "\
+diff --git a/src/b.txt b/src/b.txt
+--- a/src/b.txt
++++ b/src/b.txt
+@@ -1,8 +1,1 @@
+-<<<<<<< conflict 1 of 1
+-+++++++ up (new parents)
+-upstream line
+-------- base
+-base line
+-+++++++ prev (original revision)
+ prev line
+->>>>>>> conflict 1 of 1 ends
+";
+        let prev_block = &parse_single_file_block(kept_prev_raw, Some(FileConflictState::Resolved))
+            .unwrap()
+            .chunks[0]
+            .conflicts[0];
+        assert_eq!(prev_block.outcome, ConflictOutcome::KeptPrevious);
+        assert_eq!(
+            prev_block
+                .resolved
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|l| l.content.as_str())
+                .collect::<Vec<_>>(),
+            vec!["prev line"]
+        );
+
+        // 3. ManualMerge with interleaved Context inside and contiguous Add after closer.
+        let manual_raw = "\
+diff --git a/src/c.txt b/src/c.txt
+--- a/src/c.txt
++++ b/src/c.txt
+@@ -1,10 +1,4 @@
+-<<<<<<< conflict 1 of 1
+-+++++++ up (new parents)
+ shared header
+-up only
++interleaved fix
+-------- base
+-base only
+-+++++++ prev (original revision)
+-prev only
+->>>>>>> conflict 1 of 1 ends
++trailing merge line
+ next context
+";
+        let manual_chunk = &parse_single_file_block(manual_raw, Some(FileConflictState::Resolved))
+            .unwrap()
+            .chunks[0];
+        assert_eq!(manual_chunk.conflicts.len(), 1);
+        let manual_block = &manual_chunk.conflicts[0];
+        assert_eq!(manual_block.outcome, ConflictOutcome::ManualMerge);
+        assert_eq!(manual_block.line_start, 0);
+        assert_eq!(manual_block.line_end, 11);
+        let manual_resolved: Vec<(&str, u32, usize)> = manual_block
+            .resolved
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|l| (l.content.as_str(), l.new_line_number, l.orig_line_idx))
+            .collect();
+        assert_eq!(
+            manual_resolved,
+            vec![
+                ("shared header", 1, 2),
+                ("interleaved fix", 2, 4),
+                ("trailing merge line", 3, 10),
+            ]
+        );
+
+        // 4. Empty resolution (modify/delete where Upstream deleted the lines -> KeptUpstream).
+        let modify_delete_raw = "\
+diff --git a/src/d.txt b/src/d.txt
+--- a/src/d.txt
++++ b/src/d.txt
+@@ -1,7 +1,1 @@
+-<<<<<<< conflict 1 of 1
+-+++++++ up (new parents)
+-------- base
+-old line
+-+++++++ prev (original revision)
+-edited line
+->>>>>>> conflict 1 of 1 ends
+ keep
+";
+        let md_block =
+            &parse_single_file_block(modify_delete_raw, Some(FileConflictState::Resolved))
+                .unwrap()
+                .chunks[0]
+                .conflicts[0];
+        assert_eq!(md_block.outcome, ConflictOutcome::KeptUpstream);
+        assert!(md_block.resolved.as_ref().unwrap().is_empty());
+
+        // 5. Add/add conflict (no base section) with custom replacement.
+        let add_add_raw = "\
+diff --git a/src/e.txt b/src/e.txt
+--- a/src/e.txt
++++ b/src/e.txt
+@@ -1,6 +1,1 @@
+-<<<<<<< conflict 1 of 1
+-+++++++ up (new parents)
+-from a
+-+++++++ prev (original revision)
+-from b
+->>>>>>> conflict 1 of 1 ends
++both a and b
+";
+        let aa_block = &parse_single_file_block(add_add_raw, Some(FileConflictState::Resolved))
+            .unwrap()
+            .chunks[0]
+            .conflicts[0];
+        assert_eq!(aa_block.outcome, ConflictOutcome::ManualMerge);
+        assert_eq!(aa_block.sections.len(), 2);
+        assert_eq!(aa_block.sections[0].kind, ConflictSideKind::Upstream);
+        assert_eq!(aa_block.sections[1].kind, ConflictSideKind::Previous);
+    }
+
+    /// Verifies custom marker lengths, merge-rebase reversed side order, 3-way octo-merge
+    /// deduplication, unresolved `+<<<<<<<` blocks, and `CC` both-conflicted blocks.
+    #[test]
+    fn parses_custom_markers_reversed_sides_octo_merge_unresolved_and_both_conflicted() {
+        // 1. Custom marker length `<<<<<<<<<<<` with literal 7-char markers inside kept side.
+        let custom_raw = "\
+diff --git a/src/custom.txt b/src/custom.txt
+--- a/src/custom.txt
++++ b/src/custom.txt
+@@ -1,10 +1,2 @@
+-<<<<<<<<<<< conflict 1 of 1
+-+++++++++++ up (new parents)
+ <<<<<<< conflict 1 of 1
+ >>>>>>> conflict 1 of 1 ends
+------------ base
+-old
+-+++++++++++ prev (original revision)
+-mine
+->>>>>>>>>>> conflict 1 of 1 ends
+";
+        assert!(!has_unclosed_conflict_markers(custom_raw));
+        let custom_block = &parse_single_file_block(custom_raw, Some(FileConflictState::Resolved))
+            .unwrap()
+            .chunks[0]
+            .conflicts[0];
+        assert_eq!(custom_block.outcome, ConflictOutcome::KeptUpstream);
+        assert_eq!(
+            section_texts(custom_block, ConflictSideKind::Upstream),
+            vec!["<<<<<<< conflict 1 of 1", ">>>>>>> conflict 1 of 1 ends"]
+        );
+
+        // 2. Reversed merge-rebase order + 3-way octo-merge with duplicate base.
+        let octo_raw = "\
+diff --git a/src/octo.txt b/src/octo.txt
+--- a/src/octo.txt
++++ b/src/octo.txt
+@@ -1,12 +1,1 @@
+-<<<<<<< conflict 1 of 1
+-+++++++ feat (original revision)
+-from feat
+-------- base 1
+-shared base
+-+++++++ main (new parents)
+-from main
+-------- base 2
+-shared base
+-+++++++ branch c
+-from c
+->>>>>>> conflict 1 of 1 ends
++merged all
+";
+        let octo_block = &parse_single_file_block(octo_raw, Some(FileConflictState::Resolved))
+            .unwrap()
+            .chunks[0]
+            .conflicts[0];
+        assert_eq!(octo_block.sections.len(), 4);
+        assert_eq!(octo_block.sections[0].kind, ConflictSideKind::Upstream);
+        assert_eq!(octo_block.sections[0].lines[0].content, "from main");
+        assert_eq!(octo_block.sections[1].kind, ConflictSideKind::Previous);
+        assert_eq!(octo_block.sections[1].lines[0].content, "from feat");
+        assert_eq!(octo_block.sections[2].kind, ConflictSideKind::ExtraSide);
+        assert_eq!(octo_block.sections[2].lines[0].content, "from c");
+        assert_eq!(octo_block.sections[3].kind, ConflictSideKind::Base);
+        assert_eq!(octo_block.sections[3].lines[0].content, "shared base");
+
+        // 3. Unresolved `+<<<<<<<` conflict with Context lines from base.
+        let unresolved_raw = "\
+diff --git a/src/unres.txt b/src/unres.txt
+--- a/src/unres.txt
++++ b/src/unres.txt
+@@ -1,3 +1,9 @@
+ top
++<<<<<<< conflict 1 of 1
+++++++++ side #1 (new parents)
++upstream edit
++------- base
+ base line
+++++++++ side #2 (original revision)
++feature edit
++>>>>>>> conflict 1 of 1 ends
+ bottom
+";
+        let unres_chunk =
+            &parse_single_file_block(unresolved_raw, Some(FileConflictState::Unresolved))
+                .unwrap()
+                .chunks[0];
+        assert_eq!(unres_chunk.conflicts.len(), 1);
+        let unres_block = &unres_chunk.conflicts[0];
+        assert_eq!(unres_block.outcome, ConflictOutcome::Unresolved);
+        assert_eq!(unres_block.resolved, None);
+        assert_eq!(unres_block.line_start, 1);
+        assert_eq!(unres_block.line_end, 9);
+        assert_eq!(
+            section_texts(unres_block, ConflictSideKind::Base),
+            vec!["base line"]
+        );
+
+        // 4. `CC` both-conflicted: conflict 1 resolved + conflict 2 re-numbered to 1 of 1.
+        let cc_raw = "\
+diff --git a/src/cc.txt b/src/cc.txt
+--- a/src/cc.txt
++++ b/src/cc.txt
+@@ -1,18 +1,11 @@
+-<<<<<<< conflict 1 of 2
+-+++++++ up (new parents)
+ resolved 1
+-------- base
+-old 1
+-+++++++ prev (original revision)
+-mine 1
+->>>>>>> conflict 1 of 2 ends
+ middle
+-<<<<<<< conflict 2 of 2
++<<<<<<< conflict 1 of 1
+ +++++++ up (new parents)
+ up 2
+ ------- base
+ base 2
+ +++++++ prev (original revision)
+ mine 2
+->>>>>>> conflict 2 of 2 ends
++>>>>>>> conflict 1 of 1 ends
+";
+        assert!(!has_unclosed_conflict_markers(cc_raw));
+        let cc_chunk = &parse_single_file_block(cc_raw, Some(FileConflictState::BothConflicted))
+            .unwrap()
+            .chunks[0];
+        assert_eq!(cc_chunk.conflicts.len(), 2);
+        assert_eq!(cc_chunk.conflicts[0].outcome, ConflictOutcome::KeptUpstream);
+        assert_eq!(cc_chunk.conflicts[0].conflict_index, 1);
+        assert_eq!(cc_chunk.conflicts[0].conflict_total, 2);
+        assert_eq!(cc_chunk.conflicts[1].outcome, ConflictOutcome::Unresolved);
+        assert_eq!(cc_chunk.conflicts[1].conflict_index, 1);
+        assert_eq!(cc_chunk.conflicts[1].conflict_total, 1);
+        assert_eq!(cc_chunk.conflicts[1].resolved, None);
+        assert_eq!(
+            section_texts(&cc_chunk.conflicts[1], ConflictSideKind::Upstream),
+            vec!["up 2"]
+        );
+        assert_eq!(
+            section_texts(&cc_chunk.conflicts[1], ConflictSideKind::Previous),
+            vec!["mine 2"]
+        );
+
+        // 5. `CC` same-numbered Context-bounded conflict where one side changed.
+        let cc_same_raw = "\
+diff --git a/src/cc_same.txt b/src/cc_same.txt
+--- a/src/cc_same.txt
++++ b/src/cc_same.txt
+@@ -1,8 +1,8 @@
+ <<<<<<< conflict 1 of 1
+ +++++++ up (new parents)
+-upstream 1
++upstream 2
+ ------- base
+ base
+ +++++++ prev (original revision)
+ feature
+ >>>>>>> conflict 1 of 1 ends
+";
+        assert!(!has_unclosed_conflict_markers(cc_same_raw));
+        let cc_same_block =
+            &parse_single_file_block(cc_same_raw, Some(FileConflictState::BothConflicted))
+                .unwrap()
+                .chunks[0]
+                .conflicts[0];
+        assert_eq!(cc_same_block.outcome, ConflictOutcome::Unresolved);
+        assert_eq!(
+            section_texts(cc_same_block, ConflictSideKind::Upstream),
+            vec!["upstream 2"]
+        );
+    }
+
+    /// Verifies `has_unclosed_conflict_markers` detects split hunks and
+    /// `rechunk_full_context_diff_block` recovers a 15-line kept-upstream conflict into one
+    /// indivisible hunk with exact line numbers while separating distant edits.
+    #[test]
+    fn split_hunk_detection_and_full_context_rechunking_recover_15_line_conflict() {
+        let split_default = "\
+diff --git a/src/big.rs b/src/big.rs
+--- a/src/big.rs
++++ b/src/big.rs
+@@ -10,5 +10,3 @@
+-<<<<<<< conflict 1 of 1
+-+++++++ up (new parents)
+ let l1 = 1;
+ let l2 = 2;
+ let l3 = 3;
+@@ -24,10 +22,3 @@
+ let l13 = 13;
+ let l14 = 14;
+ let l15 = 15;
+-------- base
+-let base = 0;
+-+++++++ prev (original revision)
+-let prev = 99;
+->>>>>>> conflict 1 of 1 ends
+";
+        assert!(has_unclosed_conflict_markers(split_default));
+
+        // Build a full-context diff: 10 leading lines, a 15-line kept-upstream conflict,
+        // 12 unchanged middle lines, and a separate 1-line edit at the bottom.
+        let mut full = String::from(
+            "diff --git a/src/big.rs b/src/big.rs\n\
+             --- a/src/big.rs\n\
+             +++ b/src/big.rs\n",
+        );
+        // Old lines: 10 prefix + 2 open + 15 upstream + 5 tail markers/sections + 12 mid + 1 edit = 45
+        // New lines: 10 prefix + 15 upstream + 12 mid + 1 edit = 38
+        full.push_str("@@ -1,45 +1,38 @@\n");
+        for i in 1..=10 {
+            full.push_str(&alloc::format!(" let pre_{i} = {i};\n"));
+        }
+        full.push_str("-<<<<<<< conflict 1 of 1\n");
+        full.push_str("-+++++++ up (new parents)\n");
+        for i in 1..=15 {
+            full.push_str(&alloc::format!(" let kept_{i} = {i};\n"));
+        }
+        full.push_str("-------- base\n");
+        full.push_str("-let base = 0;\n");
+        full.push_str("-+++++++ prev (original revision)\n");
+        full.push_str("-let prev = 99;\n");
+        full.push_str("->>>>>>> conflict 1 of 1 ends\n");
+        for i in 1..=12 {
+            full.push_str(&alloc::format!(" let mid_{i} = {i};\n"));
+        }
+        full.push_str("-let old_tail = 1;\n");
+        full.push_str("+let new_tail = 2;\n");
+
+        assert!(!has_unclosed_conflict_markers(&full));
+        let recovered = rechunk_full_context_diff_block(&full, 3).unwrap();
+        assert_eq!(recovered.chunks.len(), 2);
+
+        // Chunk 0: 3 leading context + 22 conflict lines + 3 trailing context = 28 lines.
+        let c0 = &recovered.chunks[0];
+        assert_eq!(c0.old_start, 8);
+        assert_eq!(c0.old_lines, 28);
+        assert_eq!(c0.new_start, 8);
+        assert_eq!(c0.new_lines, 21);
+        assert_eq!(c0.header, "@@ -8,28 +8,21 @@");
+        assert_eq!(c0.conflicts.len(), 1);
+        let block = &c0.conflicts[0];
+        assert_eq!(block.outcome, ConflictOutcome::KeptUpstream);
+        assert_eq!(block.line_start, 3);
+        assert_eq!(block.line_end, 25);
+        assert_eq!(section_texts(block, ConflictSideKind::Upstream).len(), 15);
+        assert_eq!(block.resolved.as_ref().unwrap().len(), 15);
+        assert_eq!(block.resolved.as_ref().unwrap()[0].new_line_number, 11);
+        assert_eq!(block.resolved.as_ref().unwrap()[14].new_line_number, 25);
+
+        // Chunk 1: distant bottom edit gets its own hunk with word diff intact.
+        let c1 = &recovered.chunks[1];
+        assert_eq!(c1.conflicts.len(), 0);
+        assert_eq!(c1.old_start, 42);
+        assert_eq!(c1.new_start, 35);
+        assert!(
+            c1.lines.iter().any(|l| !l.word_diff.is_empty()),
+            "ordinary edit outside conflict must still receive word diffs"
+        );
+    }
+
+    /// Verifies multiline block comments inside one conflict section do not bleed syntax state
+    /// into sibling sections, resolved lines, or following lines in both diff chunks and
+    /// `highlight_file_lines`, and that shadowed raw lines have cleared spans and word diffs.
+    #[test]
+    fn isolates_multiline_comment_highlighting_and_clears_shadowed_raw_lines() {
+        let diff_raw = "\
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,12 +1,5 @@
+-let before_old = 1;
++let before_new = 2;
+-<<<<<<< conflict 1 of 1
+-+++++++ up (new parents)
+-/* unclosed comment in upstream
+-let in_upstream_comment = 1;
+-------- base
+-let base_code = 0;
+-+++++++ prev (original revision)
+-let prev_code = 2;
+->>>>>>> conflict 1 of 1 ends
++let resolved_code = 3;
+ pub fn after_conflict() -> u32 { 42 }
+";
+        let file = parse_single_file_block(diff_raw, Some(FileConflictState::Resolved)).unwrap();
+        let chunk = &file.chunks[0];
+        assert_eq!(chunk.conflicts.len(), 1);
+        let block = &chunk.conflicts[0];
+
+        // Ordinary edit before the conflict still receives word diffs and syntax spans.
+        assert!(!chunk.lines[0].word_diff.is_empty());
+        assert!(!chunk.lines[1].word_diff.is_empty());
+
+        // Shadowed raw lines inside `block.line_start..block.line_end` have cleared spans/word_diff.
+        for raw_line in &chunk.lines[block.line_start..block.line_end] {
+            assert!(raw_line.syntax_spans.is_empty());
+            assert!(raw_line.word_diff.is_empty());
+        }
+
+        // Upstream's second line is inside its unclosed `/*` block comment (style 4).
+        let up_sec = block
+            .sections
+            .iter()
+            .find(|s| s.kind == ConflictSideKind::Upstream)
+            .unwrap();
+        assert_eq!(
+            up_sec.lines[1].syntax_spans,
+            alloc::vec![SyntaxSpan {
+                len: u32::try_from(up_sec.lines[1].content.len()).unwrap(),
+                style: 4,
+            }]
+        );
+
+        // Previous, Base, Resolved, and trailing context must NOT be poisoned by Upstream's `/*`.
+        for label_spans in [
+            &block
+                .sections
+                .iter()
+                .find(|s| s.kind == ConflictSideKind::Previous)
+                .unwrap()
+                .lines[0]
+                .syntax_spans,
+            &block
+                .sections
+                .iter()
+                .find(|s| s.kind == ConflictSideKind::Base)
+                .unwrap()
+                .lines[0]
+                .syntax_spans,
+            &block.resolved.as_ref().unwrap()[0].syntax_spans,
+            &chunk.lines.last().unwrap().syntax_spans,
+        ] {
+            assert!(label_spans.len() > 1);
+            assert!(label_spans.iter().any(|s| s.style != 4));
+        }
+
+        // Also verify `highlight_file_lines` isolates sections and keeps marker lines unhighlighted.
+        let plain_source = "\
+pub fn top() {}
+<<<<<<< conflict 1 of 1
++++++++ up (new parents)
+let ok_upstream = 1;
+------- base
+/* unclosed in base
+let inside_base_comment = 0;
++++++++ prev (original revision)
+/* unclosed in prev
+let inside_prev_comment = 2;
+>>>>>>> conflict 1 of 1 ends
+pub fn bottom() -> u32 { 7 }
+";
+        let resp = highlight_file_lines("src/lib.rs", plain_source, None, None);
+        assert_eq!(resp.total_lines, 12);
+        // Marker lines (1, 2, 4, 7, 10) have empty spans.
+        for marker_idx in [1usize, 2, 4, 7, 10] {
+            assert!(
+                resp.lines[marker_idx].syntax_spans.is_empty(),
+                "marker line {marker_idx} must stay unhighlighted"
+            );
+        }
+        // `let inside_base_comment = 0;` (idx 6) is comment style 4, and `let inside_prev_comment`
+        // (idx 9) is comment style 4, while `pub fn bottom()` (idx 11) resumes from `up` cleanly.
+        assert!(resp.lines[6].syntax_spans.iter().all(|s| s.style == 4));
+        assert!(resp.lines[9].syntax_spans.iter().all(|s| s.style == 4));
+        assert!(resp.lines[11].syntax_spans.len() > 1);
+        assert!(resp.lines[11].syntax_spans.iter().any(|s| s.style != 4));
+
+        // Partial window starting after the conflict must match full-file highlighting on line 12.
+        let tail_resp = highlight_file_lines("src/lib.rs", plain_source, Some(12), Some(12));
+        assert_eq!(tail_resp.lines[0].syntax_spans, resp.lines[11].syntax_spans);
+    }
+
+    /// Verifies malformed, unclosed, or `diff`-style conflict blocks fall back to raw diff lines.
+    #[test]
+    fn malformed_and_diff_style_conflicts_fall_back_to_raw_lines() {
+        let diff_style_raw = "\
+diff --git a/src/diff_style.txt b/src/diff_style.txt
+--- a/src/diff_style.txt
++++ b/src/diff_style.txt
+@@ -1,7 +1,1 @@
+-<<<<<<< conflict 1 of 1
+-%%%%%%% diff from base
+--base
+-+upstream
+-+++++++ side #2
+-previous
+->>>>>>> conflict 1 of 1 ends
++resolved
+";
+        let diff_style_chunk =
+            &parse_single_file_block(diff_style_raw, Some(FileConflictState::Resolved))
+                .unwrap()
+                .chunks[0];
+        assert!(diff_style_chunk.conflicts.is_empty());
+        assert_eq!(diff_style_chunk.lines.len(), 8);
+
+        let unclosed_raw = "\
+diff --git a/src/unclosed.txt b/src/unclosed.txt
+--- a/src/unclosed.txt
++++ b/src/unclosed.txt
+@@ -1,3 +1,1 @@
+-<<<<<<< conflict 1 of 1
+-+++++++ side #1
+-only partial
++still raw
+";
+        let unclosed_chunk =
+            &parse_single_file_block(unclosed_raw, Some(FileConflictState::Resolved))
+                .unwrap()
+                .chunks[0];
+        assert!(unclosed_chunk.conflicts.is_empty());
+        assert_eq!(unclosed_chunk.lines.len(), 4);
+    }
+
+    /// Verifies unconflicted files with literal column-0 snapshot markers are never parsed as
+    /// conflicts and retain their syntax highlighting spans.
+    #[test]
+    fn unconflicted_files_with_literal_markers_keep_raw_lines_and_highlighting() {
+        let raw = "\
+diff --git a/src/test_fixture.rs b/src/test_fixture.rs
+--- a/src/test_fixture.rs
++++ b/src/test_fixture.rs
+@@ -1,9 +1,2 @@
+-<<<<<<< conflict 1 of 1
+-+++++++ up (new parents)
+-let x = 1;
+-------- base
+-let x = 0;
+-+++++++ prev (original revision)
+-let x = 2;
+->>>>>>> conflict 1 of 1 ends
++let done = true;
+ pub fn keep() {}
+";
+        let unconflicted = parse_unified_git_diff(raw, &HashMap::new());
+        assert_eq!(unconflicted.len(), 1);
+        assert_eq!(unconflicted[0].conflict_state, None);
+        assert!(unconflicted[0].chunks[0].conflicts.is_empty());
+        assert!(
+            !unconflicted[0].chunks[0].lines[2].syntax_spans.is_empty(),
+            "raw code lines in unconflicted files must keep syntax highlighting"
+        );
+
+        let single_unconflicted = parse_single_file_block(raw, None).unwrap();
+        assert!(single_unconflicted.chunks[0].conflicts.is_empty());
+        assert!(
+            !single_unconflicted.chunks[0].lines[2]
+                .syntax_spans
+                .is_empty()
+        );
+    }
+
+    /// Verifies botched resolutions leaving a closing or section marker as `Context` fall back
+    /// to raw lines rather than emitting a corrupted `ConflictBlock`.
+    #[test]
+    fn stray_context_closing_or_section_markers_fall_back_to_raw_lines() {
+        // Resolved attempt that accidentally left `>>>>>>>` behind as Context.
+        let stray_resolved_closer = "\
+diff --git a/src/botched.txt b/src/botched.txt
+--- a/src/botched.txt
++++ b/src/botched.txt
+@@ -1,8 +1,2 @@
+-<<<<<<< conflict 1 of 1
+-+++++++ up (new parents)
+ up line
+-------- base
+-base line
+-+++++++ prev (original revision)
+-prev line
+ >>>>>>> conflict 1 of 1 ends
+";
+        let chunk1 =
+            &parse_single_file_block(stray_resolved_closer, Some(FileConflictState::Resolved))
+                .unwrap()
+                .chunks[0];
+        assert!(chunk1.conflicts.is_empty());
+
+        // Resolved attempt that accidentally left `------- base` behind as Context.
+        let stray_resolved_section = "\
+diff --git a/src/botched2.txt b/src/botched2.txt
+--- a/src/botched2.txt
++++ b/src/botched2.txt
+@@ -1,8 +1,2 @@
+-<<<<<<< conflict 1 of 1
+-+++++++ up (new parents)
+ up line
+ ------- base
+-base line
+-+++++++ prev (original revision)
+-prev line
+->>>>>>> conflict 1 of 1 ends
+";
+        let chunk2 =
+            &parse_single_file_block(stray_resolved_section, Some(FileConflictState::Resolved))
+                .unwrap()
+                .chunks[0];
+        assert!(chunk2.conflicts.is_empty());
+
+        // Unresolved `+<<<<<<<` where closer or section header came from Context.
+        let stray_unresolved_closer = "\
+diff --git a/src/botched3.txt b/src/botched3.txt
+--- a/src/botched3.txt
++++ b/src/botched3.txt
+@@ -1,2 +1,8 @@
++<<<<<<< conflict 1 of 1
+++++++++ up (new parents)
++up line
++------- base
+ base line
+++++++++ prev (original revision)
++prev line
+ >>>>>>> conflict 1 of 1 ends
+";
+        let chunk3 =
+            &parse_single_file_block(stray_unresolved_closer, Some(FileConflictState::Unresolved))
+                .unwrap()
+                .chunks[0];
+        assert!(chunk3.conflicts.is_empty());
+
+        let stray_unresolved_section = "\
+diff --git a/src/botched4.txt b/src/botched4.txt
+--- a/src/botched4.txt
++++ b/src/botched4.txt
+@@ -1,2 +1,8 @@
++<<<<<<< conflict 1 of 1
+++++++++ up (new parents)
++up line
+ ------- base
++base line
+++++++++ prev (original revision)
++prev line
++>>>>>>> conflict 1 of 1 ends
+";
+        let chunk4 = &parse_single_file_block(
+            stray_unresolved_section,
+            Some(FileConflictState::Unresolved),
+        )
+        .unwrap()
+        .chunks[0];
+        assert!(chunk4.conflicts.is_empty());
+    }
+
+    /// Verifies an in-place replaced `CC` conflict (`-<<<<<<< ... ->>>>>>>` directly followed by
+    /// `+<<<<<<< ... +>>>>>>>`) parses as one `Unresolved` block rather than an empty resolution
+    /// plus a separate conflict.
+    #[test]
+    fn parses_in_place_replaced_cc_conflict_as_single_unresolved_block() {
+        let raw = "\
+diff --git a/src/replaced.txt b/src/replaced.txt
+--- a/src/replaced.txt
++++ b/src/replaced.txt
+@@ -1,8 +1,8 @@
+-<<<<<<< conflict 1 of 1
+-+++++++ old_up (new parents)
+-old upstream
+-------- old_base
+-old base
+-+++++++ old_prev (original revision)
+-old prev
+->>>>>>> conflict 1 of 1 ends
++<<<<<<< conflict 1 of 1
+++++++++ new_up (new parents)
++new upstream
++------- new_base
++new base
+++++++++ new_prev (original revision)
++new prev
++>>>>>>> conflict 1 of 1 ends
+";
+        let chunk = &parse_single_file_block(raw, Some(FileConflictState::BothConflicted))
+            .unwrap()
+            .chunks[0];
+        assert_eq!(chunk.conflicts.len(), 1);
+        let block = &chunk.conflicts[0];
+        assert_eq!(block.line_start, 0);
+        assert_eq!(block.line_end, 16);
+        assert_eq!(block.outcome, ConflictOutcome::Unresolved);
+        assert_eq!(block.resolved, None);
+        assert_eq!(
+            section_texts(block, ConflictSideKind::Upstream),
+            vec!["new upstream"]
+        );
+        assert_eq!(
+            section_texts(block, ConflictSideKind::Previous),
+            vec!["new prev"]
+        );
+        assert_eq!(
+            section_texts(block, ConflictSideKind::Base),
+            vec!["new base"]
+        );
+    }
+
+    /// Verifies discarded `Upstream` multiline comments in a `KeptPrevious` conflict do not bleed
+    /// into later `Delete` lines or a subsequent resolved conflict in the same hunk, and that
+    /// word-diff pairing never pairs a `Delete` immediately preceding an unresolved `+<<<<<<<`.
+    #[test]
+    fn discarded_upstream_comment_does_not_poison_old_hl_and_delete_before_unresolved_has_no_word_diff()
+     {
+        let two_conflicts_raw = "\
+diff --git a/src/two.rs b/src/two.rs
+--- a/src/two.rs
++++ b/src/two.rs
+@@ -1,19 +1,4 @@
+-<<<<<<< conflict 1 of 2
+-+++++++ up (new parents)
+-/* unclosed comment in discarded upstream
+-let discarded = 1;
+-------- base
+-let base_1 = 0;
+-+++++++ prev (original revision)
+ let kept_prev = 2;
+->>>>>>> conflict 1 of 2 ends
+-let deleted_between = 10;
++let added_between = 20;
+-<<<<<<< conflict 2 of 2
+-+++++++ up (new parents)
+-let second_up = 3;
+-------- base
+-let second_base = 0;
+-+++++++ prev (original revision)
+ let second_prev = 4;
+->>>>>>> conflict 2 of 2 ends
+";
+        let chunk = &parse_single_file_block(two_conflicts_raw, Some(FileConflictState::Resolved))
+            .unwrap()
+            .chunks[0];
+        assert_eq!(chunk.conflicts.len(), 2);
+        assert_eq!(chunk.conflicts[0].outcome, ConflictOutcome::KeptPrevious);
+
+        // The deleted line between conflicts (index 9) must NOT be highlighted as a comment (4).
+        let deleted_between = &chunk.lines[9];
+        assert_eq!(deleted_between.content, "let deleted_between = 10;");
+        assert!(deleted_between.syntax_spans.len() > 1);
+        assert!(deleted_between.syntax_spans.iter().any(|s| s.style != 4));
+
+        // The second conflict's sections must also start in clean non-comment state.
+        let second_up = chunk.conflicts[1]
+            .sections
+            .iter()
+            .find(|s| s.kind == ConflictSideKind::Upstream)
+            .unwrap();
+        assert!(second_up.lines[0].syntax_spans.len() > 1);
+        assert!(second_up.lines[0].syntax_spans.iter().any(|s| s.style != 4));
+
+        // An ordinary `Delete` right before an unresolved `+<<<<<<<` must not pair for word diffs.
+        let del_before_unres = "\
+diff --git a/src/pair.rs b/src/pair.rs
+--- a/src/pair.rs
++++ b/src/pair.rs
+@@ -1,2 +1,8 @@
+-let conflict_1_of_1 = true;
++<<<<<<< conflict 1 of 1
+++++++++ up (new parents)
++let up = 1;
++------- base
++let base = 0;
+++++++++ prev (original revision)
++let prev = 2;
++>>>>>>> conflict 1 of 1 ends
+";
+        let pair_chunk =
+            &parse_single_file_block(del_before_unres, Some(FileConflictState::Unresolved))
+                .unwrap()
+                .chunks[0];
+        assert_eq!(pair_chunk.conflicts.len(), 1);
+        assert!(pair_chunk.lines[0].word_diff.is_empty());
+        assert!(pair_chunk.lines[1].word_diff.is_empty());
+    }
+
+    /// Verifies `rechunk_full_context_diff_block` omits distant untouched `Context`-only
+    /// conflicts while keeping untouched conflicts within `context_lines` of an edit whole.
+    #[test]
+    fn rechunk_omits_distant_untouched_conflicts_and_keeps_adjacent_ones_whole() {
+        let mut full = String::from(
+            "diff --git a/src/multi_cc.rs b/src/multi_cc.rs\n\
+             --- a/src/multi_cc.rs\n\
+             +++ b/src/multi_cc.rs\n",
+        );
+        // Lines:
+        // 1: edit (`-`/`+`)
+        // 2..=3: 2 unchanged lines (distance <= 3 to conflict 1!)
+        // 4..=11: untouched Context-only conflict 1 (8 lines) -> MUST be pulled in whole!
+        // 12..=21: 10 unchanged lines (gap > 3 to conflict 2!)
+        // 22..=29: untouched Context-only conflict 2 (8 lines) -> MUST be omitted (no zero-edit hunk)!
+        full.push_str("@@ -1,29 +1,29 @@\n");
+        full.push_str("-let old_top = 1;\n");
+        full.push_str("+let new_top = 2;\n");
+        full.push_str(" let gap_1 = 1;\n");
+        full.push_str(" let gap_2 = 2;\n");
+        full.push_str(" <<<<<<< conflict 1 of 2\n");
+        full.push_str(" +++++++ up (new parents)\n");
+        full.push_str(" let adj_up = 1;\n");
+        full.push_str(" ------- base\n");
+        full.push_str(" let adj_base = 0;\n");
+        full.push_str(" +++++++ prev (original revision)\n");
+        full.push_str(" let adj_prev = 2;\n");
+        full.push_str(" >>>>>>> conflict 1 of 2 ends\n");
+        for i in 1..=10 {
+            full.push_str(&alloc::format!(" let far_{i} = {i};\n"));
+        }
+        full.push_str(" <<<<<<< conflict 2 of 2\n");
+        full.push_str(" +++++++ up (new parents)\n");
+        full.push_str(" let dist_up = 1;\n");
+        full.push_str(" ------- base\n");
+        full.push_str(" let dist_base = 0;\n");
+        full.push_str(" +++++++ prev (original revision)\n");
+        full.push_str(" let dist_prev = 2;\n");
+        full.push_str(" >>>>>>> conflict 2 of 2 ends\n");
+
+        let rechunked = rechunk_full_context_diff_block(&full, 3).unwrap();
+        assert_eq!(
+            rechunked.chunks.len(),
+            1,
+            "distant untouched conflict must not emit a phantom zero-edit hunk"
+        );
+        let c0 = &rechunked.chunks[0];
+        assert_eq!(c0.conflicts.len(), 1);
+        assert_eq!(c0.conflicts[0].conflict_index, 1);
+        assert_eq!(
+            section_texts(&c0.conflicts[0], ConflictSideKind::Upstream),
+            vec!["let adj_up = 1;"]
+        );
+    }
+
+    /// Verifies `highlight_file_lines` preserves syntax state for partial windows starting or
+    /// ending mid-conflict and resumes after the conflict using the `Upstream` section's state
+    /// even when `(original revision)` precedes `(new parents)`.
+    #[test]
+    fn highlight_file_lines_handles_mid_conflict_windows_and_reversed_upstream_resume() {
+        let source = "\
+pub fn top() {}
+<<<<<<< conflict 1 of 1
++++++++ rev (original revision)
+/* unclosed comment in previous
+let inside_prev_comment = 1;
+------- base
+let base_val = 0;
++++++++ up (new parents)
+let ok_upstream = 2;
+>>>>>>> conflict 1 of 1 ends
+pub fn bottom() -> u32 { 9 }
+";
+        let full = highlight_file_lines("src/lib.rs", source, None, None);
+        assert_eq!(full.total_lines, 11);
+
+        // Window starting on line 5 (`let inside_prev_comment = 1;`) and ending on line 9
+        // (`let ok_upstream = 2;`) must match the full-file spans exactly (line 5 stays comment
+        // style 4, line 9 is clean Rust code).
+        let mid = highlight_file_lines("src/lib.rs", source, Some(5), Some(9));
+        assert_eq!(mid.start_line, 5);
+        assert_eq!(mid.lines.len(), 5);
+        assert_eq!(mid.lines[0].content, "let inside_prev_comment = 1;");
+        assert!(mid.lines[0].syntax_spans.iter().all(|s| s.style == 4));
+        assert_eq!(mid.lines[4].content, "let ok_upstream = 2;");
+        assert!(mid.lines[4].syntax_spans.len() > 1);
+        assert!(mid.lines[4].syntax_spans.iter().any(|s| s.style != 4));
+        assert_eq!(mid.lines, full.lines[4..9]);
+
+        // Line 11 (`pub fn bottom()`) resumes from `Upstream` (not `Previous` which opened `/*`).
+        let after = highlight_file_lines("src/lib.rs", source, Some(11), Some(11));
+        assert_eq!(after.lines[0].syntax_spans, full.lines[10].syntax_spans);
+        assert!(after.lines[0].syntax_spans.len() > 1);
+        assert!(after.lines[0].syntax_spans.iter().any(|s| s.style != 4));
+    }
+
+    /// Verifies `rechunk_full_context_diff_block` preserves `FileStatus::Renamed` and `old_path`
+    /// while recovering a split 15-line conflict block.
+    #[test]
+    fn rechunk_preserves_renamed_file_metadata_on_split_conflict() {
+        let mut full = String::from(
+            "diff --git a/src/old_mod.rs b/src/new_mod.rs\n\
+             similarity index 75%\n\
+             rename from src/old_mod.rs\n\
+             rename to src/new_mod.rs\n\
+             --- a/src/old_mod.rs\n\
+             +++ b/src/new_mod.rs\n\
+             @@ -1,28 +1,21 @@\n",
+        );
+        for i in 1..=3 {
+            full.push_str(&alloc::format!(" fn pre_{i}() {{}}\n"));
+        }
+        full.push_str("-<<<<<<< conflict 1 of 1\n");
+        full.push_str("-+++++++ up (new parents)\n");
+        for i in 1..=15 {
+            full.push_str(&alloc::format!(" let up_{i} = {i};\n"));
+        }
+        full.push_str("-------- base\n");
+        full.push_str("-let base = 0;\n");
+        full.push_str("-+++++++ prev (original revision)\n");
+        full.push_str("-let prev = 1;\n");
+        full.push_str("->>>>>>> conflict 1 of 1 ends\n");
+        for i in 1..=3 {
+            full.push_str(&alloc::format!(" fn post_{i}() {{}}\n"));
+        }
+
+        let recovered = rechunk_full_context_diff_block(&full, 3).unwrap();
+        assert_eq!(recovered.status, FileStatus::Renamed);
+        assert_eq!(recovered.path, "src/new_mod.rs");
+        assert_eq!(recovered.old_path.as_deref(), Some("src/old_mod.rs"));
+        assert_eq!(recovered.chunks.len(), 1);
+        assert_eq!(recovered.chunks[0].conflicts.len(), 1);
+        assert_eq!(
+            recovered.chunks[0].conflicts[0].outcome,
+            ConflictOutcome::KeptUpstream
+        );
     }
 }

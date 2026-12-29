@@ -620,6 +620,7 @@ mod tests {
                     mk_line(DiffLineKind::Context, "tail context", Some(8)),
                     mk_line(DiffLineKind::Add, "updated footer", Some(9)),
                 ],
+                conflicts: Vec::new(),
             }],
             chunks_loaded: true,
             conflict_state: None,
@@ -646,6 +647,7 @@ mod tests {
                     mk_line(DiffLineKind::Add, "title line", Some(1)),
                     mk_line(DiffLineKind::Add, "second line", Some(2)),
                 ],
+                conflicts: Vec::new(),
             }],
             ..partial_cm
         };

@@ -820,6 +820,7 @@ mod tests {
                         word_diff: Vec::new(),
                     },
                 ],
+                conflicts: Vec::new(),
             }],
             chunks_loaded: true,
             conflict_state: None,

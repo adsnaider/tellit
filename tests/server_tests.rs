@@ -14,11 +14,11 @@ use flate2::read::GzDecoder;
 use reqwest::StatusCode;
 use tellit_cli::server::{BackgroundServerInfo, ServerConfig, start_server};
 use tellit_types::{
-    ApproveCommitRequest, ApproveCommitResponse, CommentSide, CreateCommentRequest,
-    CreateCommentResponse, DiffFile, FileConflictState, HeartbeatEvent, JjChangesResponse,
-    JjCommentsResponse, JjCommitsResponse, JjDiffResponse, JjStatusResponse, LineRangeSpec,
-    ReplyCommentRequest, ReplyCommentResponse, ResolveCommentRequest, ResolveCommentResponse,
-    WatchEvent, WatchSource,
+    ApproveCommitRequest, ApproveCommitResponse, CommentSide, ConflictOutcome, ConflictSideKind,
+    CreateCommentRequest, CreateCommentResponse, DiffFile, FileConflictState, FileStatus,
+    HeartbeatEvent, HighlightedLinesResponse, JjChangesResponse, JjCommentsResponse,
+    JjCommitsResponse, JjDiffResponse, JjStatusResponse, LineRangeSpec, ReplyCommentRequest,
+    ReplyCommentResponse, ResolveCommentRequest, ResolveCommentResponse, WatchEvent, WatchSource,
 };
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -3466,4 +3466,526 @@ async fn jj_multi_parent_merge_commit_rebase_isolation_and_clean_approval() {
 
     server.shutdown();
     server.wait().await.unwrap();
+}
+
+/// Verifies snapshot conflict parsing and split-hunk `--context=1000000` recovery across full
+/// diffs, summary-to-file hydration, eager upgrades, cold single-file fetches, and parent-diff
+/// unresolved conflicts (including description-changed interdiffs that emit
+/// `JJ-COMMIT-DESCRIPTION`).
+#[tokio::test]
+async fn jj_diff_parses_conflict_blocks_and_recovers_split_hunks_across_all_paths() {
+    let repo = setup_jj_test_repo();
+    let root = repo.path();
+
+    fs::create_dir_all(root.join("src")).unwrap();
+    let mut base_lines = Vec::new();
+    for i in 1..=5 {
+        base_lines.push(format!("fn pre_{i}() {{}}"));
+    }
+    for i in 1..=15 {
+        base_lines.push(format!("let base_{i} = {i};"));
+    }
+    for i in 1..=5 {
+        base_lines.push(format!("fn post_{i}() {{}}"));
+    }
+    fs::write(root.join("src/split.rs"), base_lines.join("\n") + "\n").unwrap();
+    run_jj_test(root, &["describe", "-m", "base"]);
+    let base_commit = run_jj_test(root, &["log", "-r", "@", "--no-graph", "-T", "commit_id"]);
+
+    // Feature V1 edits all 15 middle lines.
+    run_jj_test(root, &["new", "-m", "feat: v1"]);
+    let mut feat_lines = Vec::new();
+    for i in 1..=5 {
+        feat_lines.push(format!("fn pre_{i}() {{}}"));
+    }
+    for i in 1..=15 {
+        feat_lines.push(format!("let feat_{i} = {i};"));
+    }
+    for i in 1..=5 {
+        feat_lines.push(format!("fn post_{i}() {{}}"));
+    }
+    fs::write(root.join("src/split.rs"), feat_lines.join("\n") + "\n").unwrap();
+    let change_id = run_jj_test(root, &["log", "-r", "@", "--no-graph", "-T", "change_id"]);
+    let v1_commit = run_jj_test(root, &["log", "-r", "@", "--no-graph", "-T", "commit_id"]);
+
+    // Upstream also edits all 15 middle lines, producing a 15-line conflict when rebased.
+    run_jj_test(
+        root,
+        &["new", &base_commit, "-m", "upstream: rewrite 15 lines"],
+    );
+    let mut up_lines = Vec::new();
+    for i in 1..=5 {
+        up_lines.push(format!("fn pre_{i}() {{}}"));
+    }
+    for i in 1..=15 {
+        up_lines.push(format!("let upstream_{i} = {i};"));
+    }
+    for i in 1..=5 {
+        up_lines.push(format!("fn post_{i}() {{}}"));
+    }
+    fs::write(root.join("src/split.rs"), up_lines.join("\n") + "\n").unwrap();
+    let upstream_commit = run_jj_test(root, &["log", "-r", "@", "--no-graph", "-T", "commit_id"]);
+
+    // Rebase feature onto upstream -> V2 is unresolved and conflicted.
+    run_jj_test(root, &["rebase", "-r", &change_id, "-d", &upstream_commit]);
+    let v2_conflicted = run_jj_test(
+        root,
+        &["log", "-r", &change_id, "--no-graph", "-T", "commit_id"],
+    );
+
+    // Resolve V2 -> V3 by keeping upstream verbatim, AND change the commit description so
+    // `jj interdiff --git --context=1000000` emits a synthetic `JJ-COMMIT-DESCRIPTION` header.
+    run_jj_test(root, &["edit", &change_id]);
+    fs::write(root.join("src/split.rs"), up_lines.join("\n") + "\n").unwrap();
+    run_jj_test(root, &["describe", "-m", "feat: v2 kept upstream"]);
+    let v3_resolved = run_jj_test(
+        root,
+        &["log", "-r", &change_id, "--no-graph", "-T", "commit_id"],
+    );
+
+    let assert_recovered_kept_upstream = |file: &DiffFile| {
+        assert!(file.chunks_loaded);
+        assert_eq!(file.conflict_state, Some(FileConflictState::Resolved));
+        assert_eq!(file.chunks.len(), 1);
+        let chunk = &file.chunks[0];
+        assert_eq!(chunk.conflicts.len(), 1);
+        let block = &chunk.conflicts[0];
+        assert_eq!(block.outcome, ConflictOutcome::KeptUpstream);
+        assert_eq!(block.conflict_index, 1);
+        assert_eq!(block.conflict_total, 1);
+        let up_sec = block
+            .sections
+            .iter()
+            .find(|s| s.kind == ConflictSideKind::Upstream)
+            .expect("Upstream section must exist");
+        assert_eq!(up_sec.lines.len(), 15);
+        assert_eq!(up_sec.lines[0].content, "let upstream_1 = 1;");
+        assert_eq!(up_sec.lines[14].content, "let upstream_15 = 15;");
+        assert!(
+            !up_sec.lines[0].syntax_spans.is_empty(),
+            "conflict section lines must receive Rust syntax highlighting"
+        );
+        let resolved = block.resolved.as_ref().expect("resolved lines must exist");
+        assert_eq!(resolved.len(), 15);
+        assert_eq!(resolved[0].content, "let upstream_1 = 1;");
+        assert_eq!(resolved[0].new_line_number, 6);
+        assert_eq!(resolved[14].content, "let upstream_15 = 15;");
+        assert_eq!(resolved[14].new_line_number, 20);
+        assert!(!resolved[0].syntax_spans.is_empty());
+        for raw_line in &chunk.lines[block.line_start..block.line_end] {
+            assert!(raw_line.syntax_spans.is_empty());
+            assert!(raw_line.word_diff.is_empty());
+        }
+    };
+
+    let client = reqwest::Client::new();
+
+    // 1. Direct full `GET /api/jj/diff` recovers the split 15-line conflict and strips
+    //    `JJ-COMMIT-DESCRIPTION`.
+    let full_server = start_server(
+        ServerConfig::new(root.to_path_buf())
+            .with_port(Some(0))
+            .with_keep_alive(true)
+            .with_quiet(true),
+    )
+    .await
+    .unwrap();
+    let full_diff: JjDiffResponse = client
+        .get(format!(
+            "{}/api/jj/diff?target={v3_resolved}&base={v1_commit}&ignoreRebase=true",
+            full_server.url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(full_diff.rebase_ignored);
+    assert!(full_diff.rebase_conflict);
+    assert!(
+        !full_diff
+            .files
+            .iter()
+            .any(|f| f.path == "JJ-COMMIT-DESCRIPTION")
+    );
+    let full_split = full_diff
+        .files
+        .iter()
+        .find(|f| f.path == "src/split.rs")
+        .expect("src/split.rs must appear in full diff");
+    assert_recovered_kept_upstream(full_split);
+
+    // 2. Unresolved parent-diff conflict on V2 returns an `Unresolved` `ConflictBlock`, and
+    //    `GET /api/lines/src/split.rs` returns highlighted lines with empty spans on markers.
+    let parent_diff: JjDiffResponse = client
+        .get(format!(
+            "{}/api/jj/diff?target={v2_conflicted}",
+            full_server.url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let unres_file = parent_diff
+        .files
+        .iter()
+        .find(|f| f.path == "src/split.rs")
+        .expect("src/split.rs must appear in V2 parent diff");
+    assert_eq!(
+        unres_file.conflict_state,
+        Some(FileConflictState::Unresolved)
+    );
+    assert_eq!(unres_file.chunks.len(), 1);
+    assert_eq!(unres_file.chunks[0].conflicts.len(), 1);
+    let unres_block = &unres_file.chunks[0].conflicts[0];
+    assert_eq!(unres_block.outcome, ConflictOutcome::Unresolved);
+    assert_eq!(unres_block.resolved, None);
+    assert!(
+        unres_block
+            .sections
+            .iter()
+            .any(|s| s.kind == ConflictSideKind::Upstream && s.lines.len() == 15)
+    );
+
+    let lines_resp: HighlightedLinesResponse = client
+        .get(format!(
+            "{}/api/lines/src/split.rs?ref={v2_conflicted}",
+            full_server.url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let marker_line = lines_resp
+        .lines
+        .iter()
+        .find(|l| l.content.starts_with("<<<<<<<"))
+        .expect("conflicted file lines must contain opener marker");
+    assert!(marker_line.syntax_spans.is_empty());
+    let code_line = lines_resp
+        .lines
+        .iter()
+        .find(|l| l.content == "let upstream_1 = 1;")
+        .expect("conflicted file lines must contain upstream code");
+    assert!(!code_line.syntax_spans.is_empty());
+
+    full_server.shutdown();
+    full_server.wait().await.unwrap();
+
+    // Override user repo config to non-default conflict/prefix settings to verify `--context=1000000`
+    // recovery also forces snapshot markers and git path prefixes.
+    run_jj_test(
+        root,
+        &[
+            "config",
+            "set",
+            "--repo",
+            "ui.conflict-marker-style",
+            "diff",
+        ],
+    );
+    run_jj_test(
+        root,
+        &[
+            "config",
+            "set",
+            "--repo",
+            "diff.git.show-path-prefix",
+            "false",
+        ],
+    );
+
+    // 3. Summary mode -> `GET /api/jj/diff/file` hydration AND `eager=true` upgrade both recover
+    //    the split 15-line conflict cleanly.
+    let summary_server = start_server(
+        ServerConfig::new(root.to_path_buf())
+            .with_port(Some(0))
+            .with_keep_alive(true)
+            .with_quiet(true),
+    )
+    .await
+    .unwrap();
+    let summary_diff: JjDiffResponse = client
+        .get(format!(
+            "{}/api/jj/diff?target={v3_resolved}&base={v1_commit}&ignoreRebase=true&summaryThreshold=1",
+            summary_server.url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let summary_split = summary_diff
+        .files
+        .iter()
+        .find(|f| f.path == "src/split.rs")
+        .unwrap();
+    assert!(!summary_split.chunks_loaded);
+
+    let hydrated_file: DiffFile = client
+        .get(format!(
+            "{}/api/jj/diff/file?target={v3_resolved}&base={v1_commit}&ignoreRebase=true&path=src/split.rs",
+            summary_server.url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_recovered_kept_upstream(&hydrated_file);
+
+    let eager_diff: JjDiffResponse = client
+        .get(format!(
+            "{}/api/jj/diff?target={v3_resolved}&base={v1_commit}&ignoreRebase=true&eager=true",
+            summary_server.url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !eager_diff
+            .files
+            .iter()
+            .any(|f| f.path == "JJ-COMMIT-DESCRIPTION")
+    );
+    let eager_split = eager_diff
+        .files
+        .iter()
+        .find(|f| f.path == "src/split.rs")
+        .unwrap();
+    assert_recovered_kept_upstream(eager_split);
+
+    summary_server.shutdown();
+    summary_server.wait().await.unwrap();
+
+    // 4. Cold `GET /api/jj/diff/file` on a fresh server also recovers the split 15-line conflict.
+    let cold_server = start_server(
+        ServerConfig::new(root.to_path_buf())
+            .with_port(Some(0))
+            .with_keep_alive(true)
+            .with_quiet(true),
+    )
+    .await
+    .unwrap();
+    let cold_file: DiffFile = client
+        .get(format!(
+            "{}/api/jj/diff/file?target={v3_resolved}&base={v1_commit}&ignoreRebase=true&path=src/split.rs",
+            cold_server.url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_recovered_kept_upstream(&cold_file);
+
+    cold_server.shutdown();
+    cold_server.wait().await.unwrap();
+}
+
+/// Verifies deleted conflicted files (both 2-sided delete resolution and modify/delete) and
+/// coexisting renamed files parse cleanly across full diffs and summary hydration.
+#[tokio::test]
+async fn jj_diff_handles_renamed_and_deleted_conflicted_files_during_split_hunk_recovery() {
+    let repo = setup_jj_test_repo();
+    let root = repo.path();
+
+    fs::create_dir_all(root.join("src")).unwrap();
+    let make_body = |prefix: &str| {
+        let mut lines = Vec::new();
+        for i in 1..=10 {
+            lines.push(format!("fn header_{i}() {{}}"));
+        }
+        for i in 1..=15 {
+            lines.push(format!("let {prefix}_{i} = {i};"));
+        }
+        for i in 1..=10 {
+            lines.push(format!("fn footer_{i}() {{}}"));
+        }
+        lines.join("\n") + "\n"
+    };
+
+    fs::write(root.join("src/split.rs"), make_body("base")).unwrap();
+    fs::write(root.join("src/doomed.rs"), "let base = 0;\n").unwrap();
+    fs::write(root.join("src/old_name.rs"), make_body("stable")).unwrap();
+    run_jj_test(root, &["describe", "-m", "base"]);
+    let base_commit = run_jj_test(root, &["log", "-r", "@", "--no-graph", "-T", "commit_id"]);
+
+    // Feature V1 edits both conflicted files.
+    run_jj_test(root, &["new", "-m", "feat: v1"]);
+    fs::write(root.join("src/split.rs"), make_body("feat")).unwrap();
+    fs::write(root.join("src/doomed.rs"), "let feat = 1;\n").unwrap();
+    let change_id = run_jj_test(root, &["log", "-r", "@", "--no-graph", "-T", "change_id"]);
+    let v1_commit = run_jj_test(root, &["log", "-r", "@", "--no-graph", "-T", "commit_id"]);
+
+    // Upstream edits both files to trigger conflicts on rebase.
+    run_jj_test(root, &["new", &base_commit, "-m", "upstream"]);
+    fs::write(root.join("src/split.rs"), make_body("upstream")).unwrap();
+    fs::write(root.join("src/doomed.rs"), "let upstream = 2;\n").unwrap();
+    let upstream_commit = run_jj_test(root, &["log", "-r", "@", "--no-graph", "-T", "commit_id"]);
+
+    run_jj_test(root, &["rebase", "-r", &change_id, "-d", &upstream_commit]);
+    let v2_conflicted = run_jj_test(
+        root,
+        &["log", "-r", &change_id, "--no-graph", "-T", "commit_id"],
+    );
+    run_jj_test(root, &["edit", &change_id]);
+
+    // Resolve `src/split.rs` by keeping upstream (triggers split-hunk recovery), resolve
+    // `src/doomed.rs` by deleting it (`C-`), and rename unconflicted `src/old_name.rs`.
+    fs::write(root.join("src/split.rs"), make_body("upstream")).unwrap();
+    fs::remove_file(root.join("src/doomed.rs")).unwrap();
+    fs::remove_file(root.join("src/old_name.rs")).unwrap();
+    fs::write(root.join("src/new_name.rs"), make_body("stable")).unwrap();
+    run_jj_test(root, &["status"]);
+    let v3_resolved = run_jj_test(
+        root,
+        &["log", "-r", &change_id, "--no-graph", "-T", "commit_id"],
+    );
+
+    let server = start_server(
+        ServerConfig::new(root.to_path_buf())
+            .with_port(Some(0))
+            .with_keep_alive(true)
+            .with_quiet(true),
+    )
+    .await
+    .unwrap();
+    let client = reqwest::Client::new();
+
+    // 1. Direct `jj diff --from=v2_conflicted --to=v3_resolved` (`DiffRange` mode) recovers
+    //    `src/split.rs`, parses deleted conflicted `src/doomed.rs`, and preserves
+    //    `FileStatus::Renamed` + `old_path` on `src/new_name.rs`.
+    let full_diff: JjDiffResponse = client
+        .get(format!(
+            "{}/api/jj/diff?target={v3_resolved}&base={v2_conflicted}&ignoreRebase=true",
+            server.url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let split = full_diff
+        .files
+        .iter()
+        .find(|f| f.path == "src/split.rs")
+        .expect("src/split.rs must appear in full diff");
+    assert_eq!(split.conflict_state, Some(FileConflictState::Resolved));
+    assert_eq!(split.chunks.len(), 1);
+    assert_eq!(split.chunks[0].conflicts.len(), 1);
+    assert_eq!(
+        split.chunks[0].conflicts[0].outcome,
+        ConflictOutcome::KeptUpstream
+    );
+    assert_eq!(
+        split.chunks[0].conflicts[0]
+            .resolved
+            .as_ref()
+            .unwrap()
+            .len(),
+        15
+    );
+
+    let deleted = full_diff
+        .files
+        .iter()
+        .find(|f| f.path == "src/doomed.rs")
+        .expect("deleted conflicted file must appear in full diff");
+    assert_eq!(deleted.status, FileStatus::Deleted);
+    assert_eq!(deleted.conflict_state, Some(FileConflictState::Resolved));
+    assert_eq!(deleted.chunks.len(), 1);
+    assert_eq!(deleted.chunks[0].conflicts.len(), 1);
+    assert_eq!(
+        deleted.chunks[0].conflicts[0].outcome,
+        ConflictOutcome::ManualMerge
+    );
+    assert!(
+        deleted.chunks[0].conflicts[0]
+            .resolved
+            .as_ref()
+            .unwrap()
+            .is_empty()
+    );
+
+    let renamed = full_diff
+        .files
+        .iter()
+        .find(|f| f.path == "src/new_name.rs")
+        .expect("renamed file must appear in full diff");
+    assert_eq!(renamed.status, FileStatus::Renamed);
+    assert_eq!(renamed.old_path.as_deref(), Some("src/old_name.rs"));
+    assert_eq!(renamed.conflict_state, None);
+
+    server.shutdown();
+    server.wait().await.unwrap();
+
+    // 2. Summary -> single-file hydration handles deleted conflicted files cleanly under interdiff.
+    let summary_server = start_server(
+        ServerConfig::new(root.to_path_buf())
+            .with_port(Some(0))
+            .with_keep_alive(true)
+            .with_quiet(true),
+    )
+    .await
+    .unwrap();
+    let summary_diff: JjDiffResponse = client
+        .get(format!(
+            "{}/api/jj/diff?target={v3_resolved}&base={v1_commit}&ignoreRebase=true&summaryThreshold=1",
+            summary_server.url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let summary_deleted = summary_diff
+        .files
+        .iter()
+        .find(|f| f.path == "src/doomed.rs")
+        .unwrap();
+    assert!(!summary_deleted.chunks_loaded);
+
+    let hydrated_deleted: DiffFile = client
+        .get(format!(
+            "{}/api/jj/diff/file?target={v3_resolved}&base={v1_commit}&ignoreRebase=true&path=src/doomed.rs",
+            summary_server.url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hydrated_deleted.status, FileStatus::Deleted);
+    assert_eq!(
+        hydrated_deleted.conflict_state,
+        Some(FileConflictState::Resolved)
+    );
+    assert_eq!(hydrated_deleted.chunks.len(), 1);
+    assert_eq!(hydrated_deleted.chunks[0].conflicts.len(), 1);
+    assert!(
+        hydrated_deleted.chunks[0].conflicts[0]
+            .resolved
+            .as_ref()
+            .unwrap()
+            .is_empty()
+    );
+
+    summary_server.shutdown();
+    summary_server.wait().await.unwrap();
 }

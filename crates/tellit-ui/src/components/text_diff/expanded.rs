@@ -1239,6 +1239,7 @@ mod tests {
                         Some(2),
                         "line 2"
                     )],
+                    conflicts: Vec::new(),
                 },
                 DiffChunk {
                     old_start: 6,
@@ -1247,6 +1248,7 @@ mod tests {
                     new_lines: 1,
                     header: String::from("@@ -6,1 +6,1 @@"),
                     lines: alloc::vec![sample_line(DiffLineKind::Add, None, Some(6), "line 6")],
+                    conflicts: Vec::new(),
                 },
             ],
             chunks_loaded: true,
@@ -1303,6 +1305,7 @@ mod tests {
                         Some(2),
                         "line 2"
                     )],
+                    conflicts: Vec::new(),
                 },
                 DiffChunk {
                     old_start: 28,
@@ -1311,6 +1314,7 @@ mod tests {
                     new_lines: 1,
                     header: String::from("@@ -28,1 +28,1 @@"),
                     lines: alloc::vec![sample_line(DiffLineKind::Add, None, Some(28), "line 28")],
+                    conflicts: Vec::new(),
                 },
             ],
             chunks_loaded: true,
@@ -1371,6 +1375,7 @@ mod tests {
                     new_lines: 12,
                     header: String::from("@@ -10,2 +10,12 @@"),
                     lines: hunk0_lines,
+                    conflicts: Vec::new(),
                 },
                 DiffChunk {
                     old_start: 100,
@@ -1382,6 +1387,7 @@ mod tests {
                         sample_line(DiffLineKind::Context, Some(100), Some(110), "line 110"),
                         sample_line(DiffLineKind::Context, Some(101), Some(111), "line 111"),
                     ],
+                    conflicts: Vec::new(),
                 },
             ],
             chunks_loaded: true,
@@ -1462,6 +1468,7 @@ mod tests {
                     sample_line(DiffLineKind::Context, Some(10), Some(10), "line 10"),
                     sample_line(DiffLineKind::Context, Some(11), Some(11), "line 11"),
                 ],
+                conflicts: Vec::new(),
             }],
             chunks_loaded: true,
             conflict_state: None,
@@ -1503,6 +1510,7 @@ mod tests {
                     Some(10),
                     "line 10"
                 )],
+                conflicts: Vec::new(),
             }],
             chunks_loaded: true,
             conflict_state: None,
@@ -1627,6 +1635,7 @@ mod tests {
                         Some(61),
                         "line 61"
                     )],
+                    conflicts: Vec::new(),
                 },
                 DiffChunk {
                     old_start: 132,
@@ -1635,6 +1644,7 @@ mod tests {
                     new_lines: 1,
                     header: String::from("@@ -132,1 +132,1 @@"),
                     lines: alloc::vec![sample_line(DiffLineKind::Add, None, Some(132), "line 132")],
+                    conflicts: Vec::new(),
                 },
             ],
             chunks_loaded: true,

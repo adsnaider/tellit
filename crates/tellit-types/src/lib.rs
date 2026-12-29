@@ -36,6 +36,13 @@ use core::str::FromStr;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod conflict;
+
+pub use conflict::{
+    ConflictBlock, ConflictOutcome, ConflictResolvedLine, ConflictSection, ConflictSideKind,
+    PlainConflictSpan,
+};
+
 /// Response payload returned by `GET /api/jj/status`.
 ///
 /// # Examples
@@ -660,6 +667,9 @@ pub struct DiffChunk {
     pub new_lines: u32,
     /// Diff lines belonging to this hunk.
     pub lines: Vec<DiffLine>,
+    /// Parsed snapshot conflict blocks shadowing slices of [`Self::lines`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<ConflictBlock>,
 }
 
 const fn default_true() -> bool {

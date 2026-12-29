@@ -15,9 +15,10 @@ use std::process::Output;
 use std::sync::Mutex;
 
 use tellit_types::{
-    ApproveCommitResponse, CommentSide, DiffChunk, DiffFile, DiffLine, FileConflictState, JjChange,
-    JjChangesResponse, JjCommentThread, JjCommit, JjDiffResponse, JjGraphRow, JjStatusResponse,
-    LineCountResponse, LineRangeSpec, SyntaxSpan, WordDiffSegment,
+    ApproveCommitResponse, CommentSide, ConflictBlock, ConflictResolvedLine, ConflictSection,
+    DiffChunk, DiffFile, DiffLine, FileConflictState, HighlightedLine, JjChange, JjChangesResponse,
+    JjCommentThread, JjCommit, JjDiffResponse, JjGraphRow, JjStatusResponse, LineCountResponse,
+    LineRangeSpec, SyntaxSpan, WordDiffSegment,
 };
 use thiserror::Error;
 use tokio::process::Command;
@@ -44,6 +45,8 @@ pub const DEFAULT_DIFF_SUMMARY_THRESHOLD: usize = 2_000;
 
 const JJ_SNAPSHOT_CONFLICT_CONFIG: &str = "ui.conflict-marker-style=snapshot";
 const JJ_GIT_PATH_PREFIX_CONFIG: &str = "diff.git.show-path-prefix=true";
+const JJ_FULL_CONTEXT_ARG: &str = "--context=1000000";
+const RECHUNK_CONTEXT_LINES: usize = 3;
 
 const JJ_CHANGE_FIELDS_EXPR: &str = r#"change_id ++ "\t" ++ change_id.shortest() ++ "\t" ++ commit_id ++ "\t" ++ if(current_working_copy, "1", "0") ++ "\t" ++ if(empty, "1", "0") ++ "\t" ++ if(immutable, "1", "0") ++ "\t" ++ if(conflict, "1", "0") ++ "\t" ++ if(root, "1", "0") ++ "\t" ++ bookmarks.map(|b| b.name()).join(",") ++ "\t" ++ parents.map(|p| p.commit_id()).join(",") ++ "\t" ++ if(author.name(), author.name(), author.email()) ++ "\t" ++ committer.timestamp().format("%Y-%m-%d %H:%M:%S") ++ "\t" ++ description.first_line()"#;
 
@@ -158,11 +161,26 @@ struct CachedDiffFile {
     base_commit: String,
 }
 
+#[derive(Debug, Clone)]
+enum DiffFetchMode {
+    Interdiff { from: String, to: String },
+    DiffRange { from: String, to: String },
+    DiffRevision { target: String },
+}
+
+struct SplitConflictTarget {
+    file_idx: usize,
+    path: String,
+    old_path: Option<String>,
+    conflict_state: FileConflictState,
+}
+
 #[derive(Debug)]
 struct CachedRawDiff {
     raw_diff: Arc<String>,
-    block_ranges: HashMap<String, Range<usize>>,
+    block_ranges: Arc<HashMap<String, Range<usize>>>,
     file_conflicts: Arc<HashMap<String, FileConflictState>>,
+    fetch_mode: DiffFetchMode,
     summary: Arc<JjDiffResponse>,
     total_diff_lines: usize,
 }
@@ -242,6 +260,28 @@ fn estimate_diff_file_bytes(file: &DiffFile) -> usize {
                 .saturating_add(line.content.len())
                 .saturating_add(line.syntax_spans.len() * size_of::<SyntaxSpan>())
                 .saturating_add(line.word_diff.len() * size_of::<WordDiffSegment>());
+        }
+        for block in &chunk.conflicts {
+            total = total.saturating_add(size_of::<ConflictBlock>());
+            for section in &block.sections {
+                total = total
+                    .saturating_add(size_of::<ConflictSection>())
+                    .saturating_add(section.label.len());
+                for line in &section.lines {
+                    total = total
+                        .saturating_add(size_of::<HighlightedLine>())
+                        .saturating_add(line.content.len())
+                        .saturating_add(line.syntax_spans.len() * size_of::<SyntaxSpan>());
+                }
+            }
+            if let Some(resolved) = &block.resolved {
+                for line in resolved {
+                    total = total
+                        .saturating_add(size_of::<ConflictResolvedLine>())
+                        .saturating_add(line.content.len())
+                        .saturating_add(line.syntax_spans.len() * size_of::<SyntaxSpan>());
+                }
+            }
         }
     }
     total
@@ -765,18 +805,29 @@ impl JujutsuService {
 
                 // Caller requested eager/full mode for a diff whose raw text is already cached.
                 let raw_arc = Arc::clone(&cached_raw.raw_diff);
+                let ranges_arc = Arc::clone(&cached_raw.block_ranges);
                 let conflicts_arc = Arc::clone(&cached_raw.file_conflicts);
                 let commit_msg = cached_raw.summary.files.first().cloned();
-                let files = tokio::task::spawn_blocking(move || {
-                    let mut parsed = diff_parser::parse_unified_git_diff(&raw_arc);
-                    apply_file_conflicts(&mut parsed, &conflicts_arc);
+                let (mut files, split_targets) = tokio::task::spawn_blocking(move || {
+                    let mut parsed = diff_parser::parse_unified_git_diff(&raw_arc, &conflicts_arc);
                     if let Some(msg) = commit_msg {
                         parsed.insert(0, msg);
                     }
-                    parsed
+                    let split_targets =
+                        collect_split_conflict_targets(&parsed, &raw_arc, &ranges_arc);
+                    (parsed, split_targets)
                 })
                 .await
                 .map_err(|err| JujutsuError::Io(io::Error::other(err)))?;
+
+                if !split_targets.is_empty() {
+                    self.recover_split_conflict_files(
+                        &mut files,
+                        &split_targets,
+                        &cached_raw.fetch_mode,
+                    )
+                    .await;
+                }
 
                 let response = Arc::new(JjDiffResponse {
                     commit: cached_raw.summary.commit.clone(),
@@ -802,7 +853,8 @@ impl JujutsuService {
         let mut is_rebase_diff = false;
         let mut rebase_ignored = false;
         let mut rebase_conflict = false;
-        let mut isolated_pair: Option<(String, HashMap<String, FileConflictState>)> = None;
+        let mut isolated_diff: Option<(String, HashMap<String, FileConflictState>, DiffFetchMode)> =
+            None;
 
         if let (Some(_), Some(b_meta), Some(t_meta)) = (
             resolved.normalized_base.as_deref(),
@@ -821,7 +873,14 @@ impl JujutsuService {
                 {
                     rebase_ignored = true;
                     rebase_conflict = !conflicts.is_empty() || t_meta.is_conflict;
-                    isolated_pair = Some((isolated, conflicts));
+                    isolated_diff = Some((
+                        isolated,
+                        conflicts,
+                        DiffFetchMode::Interdiff {
+                            from: b_meta.commit_id.clone(),
+                            to: t_meta.commit_id.clone(),
+                        },
+                    ));
                 } else {
                     rebase_conflict = true;
                 }
@@ -829,8 +888,8 @@ impl JujutsuService {
         }
         let interdiff_failed = is_rebase_diff && ignore_rebase && !rebase_ignored;
 
-        let (raw_diff, file_conflicts) = match isolated_pair {
-            Some(pair) => pair,
+        let (raw_diff, file_conflicts, fetch_mode) = match isolated_diff {
+            Some(triple) => triple,
             None => {
                 let from_commit = resolved.normalized_base.as_deref().map(|base_ref| {
                     resolved
@@ -838,8 +897,19 @@ impl JujutsuService {
                         .as_ref()
                         .map_or(base_ref, |m| m.commit_id.as_str())
                 });
-                self.run_jj_diff_with_types(from_commit, &resolved.resolved_target, None)
-                    .await?
+                let mode = match from_commit {
+                    Some(from) => DiffFetchMode::DiffRange {
+                        from: String::from(from),
+                        to: resolved.resolved_target.clone(),
+                    },
+                    None => DiffFetchMode::DiffRevision {
+                        target: resolved.resolved_target.clone(),
+                    },
+                };
+                let (raw, conflicts) = self
+                    .run_jj_diff_with_types(from_commit, &resolved.resolved_target, None)
+                    .await?;
+                (raw, conflicts, mode)
             }
         };
 
@@ -847,7 +917,10 @@ impl JujutsuService {
         let is_inter_diff = resolved.is_inter_diff;
 
         enum ParsedDiffKind {
-            Full(Vec<DiffFile>),
+            Full {
+                files: Vec<DiffFile>,
+                split_targets: Vec<SplitConflictTarget>,
+            },
             Summary {
                 files: Vec<DiffFile>,
                 raw_diff: String,
@@ -862,10 +935,14 @@ impl JujutsuService {
                 diff_parser::build_commit_message_file(&base_desc, &target_desc, is_inter_diff);
             let mut summary = diff_parser::summarize_unified_git_diff(&raw_diff);
             if summary.total_diff_lines <= threshold {
-                let mut files = diff_parser::parse_unified_git_diff(&raw_diff);
-                apply_file_conflicts(&mut files, &file_conflicts);
+                let mut files = diff_parser::parse_unified_git_diff(&raw_diff, &file_conflicts);
                 files.insert(0, commit_msg_file);
-                ParsedDiffKind::Full(files)
+                let split_targets =
+                    collect_split_conflict_targets(&files, &raw_diff, &summary.block_ranges);
+                ParsedDiffKind::Full {
+                    files,
+                    split_targets,
+                }
             } else {
                 apply_file_conflicts(&mut summary.files, &file_conflicts);
                 summary.files.insert(0, commit_msg_file);
@@ -882,7 +959,14 @@ impl JujutsuService {
         .map_err(|err| JujutsuError::Io(io::Error::other(err)))?;
 
         match parsed {
-            ParsedDiffKind::Full(files) => {
+            ParsedDiffKind::Full {
+                mut files,
+                split_targets,
+            } => {
+                if !split_targets.is_empty() {
+                    self.recover_split_conflict_files(&mut files, &split_targets, &fetch_mode)
+                        .await;
+                }
                 let is_empty = files
                     .iter()
                     .all(|f| f.path == COMMIT_MESSAGE_PATH && f.additions == 0 && f.deletions == 0);
@@ -935,8 +1019,9 @@ impl JujutsuService {
                 {
                     let cached = Arc::new(CachedRawDiff {
                         raw_diff: Arc::new(raw_diff),
-                        block_ranges,
+                        block_ranges: Arc::new(block_ranges),
                         file_conflicts: Arc::new(file_conflicts),
+                        fetch_mode,
                         summary: Arc::clone(&response),
                         total_diff_lines,
                     });
@@ -1026,18 +1111,33 @@ impl JujutsuService {
                 };
                 let raw_arc = Arc::clone(&cached_raw.raw_diff);
                 let conflict_state = cached_raw.file_conflicts.get(clean_path).copied();
-                let parsed = tokio::task::spawn_blocking(move || {
-                    let mut file = diff_parser::parse_single_file_block(&raw_arc[range])?;
-                    file.conflict_state = conflict_state;
-                    Some(file)
+                let (parsed, needs_recovery) = tokio::task::spawn_blocking(move || {
+                    let block = &raw_arc[range];
+                    let needs_recovery = conflict_state.is_some()
+                        && diff_parser::has_unclosed_conflict_markers(block);
+                    let parsed = diff_parser::parse_single_file_block(block, conflict_state);
+                    (parsed, needs_recovery)
                 })
                 .await
                 .map_err(|err| JujutsuError::Io(io::Error::other(err)))?;
-                let Some(file) = parsed else {
+                let Some(mut file) = parsed else {
                     return Err(JujutsuError::NotFound(alloc::format!(
                         "file '{clean_path}' not found in diff"
                     )));
                 };
+                if needs_recovery
+                    && let Some(state) = conflict_state
+                    && let Some(recovered) = self
+                        .refetch_and_rechunk_conflict_file(
+                            &cached_raw.fetch_mode,
+                            clean_path,
+                            file.old_path.as_deref(),
+                            state,
+                        )
+                        .await
+                {
+                    file = recovered;
+                }
                 let file_arc = Arc::new(file);
                 let commit = cached_raw.summary.commit.clone();
                 let base_commit = cached_raw.summary.base_commit.clone();
@@ -1173,7 +1273,8 @@ impl JujutsuService {
         }
 
         let fileset = jj_exact_file_fileset(&clean_path);
-        let mut isolated_pair: Option<(String, HashMap<String, FileConflictState>)> = None;
+        let mut isolated_diff: Option<(String, HashMap<String, FileConflictState>, DiffFetchMode)> =
+            None;
         let mut interdiff_failed = false;
         if let (Some(_), Some(b_meta), Some(t_meta)) = (
             resolved.normalized_base.as_deref(),
@@ -1185,14 +1286,24 @@ impl JujutsuService {
             && b_meta.parents != t_meta.parents
             && ignore_rebase
         {
-            isolated_pair = self
+            isolated_diff = self
                 .run_jj_interdiff_with_types(&b_meta.commit_id, &t_meta.commit_id, Some(&fileset))
-                .await;
-            interdiff_failed = isolated_pair.is_none();
+                .await
+                .map(|(raw, conflicts)| {
+                    (
+                        raw,
+                        conflicts,
+                        DiffFetchMode::Interdiff {
+                            from: b_meta.commit_id.clone(),
+                            to: t_meta.commit_id.clone(),
+                        },
+                    )
+                });
+            interdiff_failed = isolated_diff.is_none();
         }
 
-        let (raw_single, file_conflicts) = match isolated_pair {
-            Some(pair) => pair,
+        let (raw_single, file_conflicts, fetch_mode) = match isolated_diff {
+            Some(triple) => triple,
             None => {
                 let from_commit = resolved.normalized_base.as_deref().map(|base_ref| {
                     resolved
@@ -1200,28 +1311,56 @@ impl JujutsuService {
                         .as_ref()
                         .map_or(base_ref, |m| m.commit_id.as_str())
                 });
-                self.run_jj_diff_with_types(from_commit, &resolved.resolved_target, Some(&fileset))
-                    .await?
+                let mode = match from_commit {
+                    Some(from) => DiffFetchMode::DiffRange {
+                        from: String::from(from),
+                        to: resolved.resolved_target.clone(),
+                    },
+                    None => DiffFetchMode::DiffRevision {
+                        target: resolved.resolved_target.clone(),
+                    },
+                };
+                let (raw, conflicts) = self
+                    .run_jj_diff_with_types(from_commit, &resolved.resolved_target, Some(&fileset))
+                    .await?;
+                (raw, conflicts, mode)
             }
         };
 
         let conflict_state = file_conflicts.get(&clean_path).copied();
         let target_path_for_parse = clean_path.clone();
-        let parsed = tokio::task::spawn_blocking(move || {
-            let block =
-                diff_parser::extract_file_block_by_path(&raw_single, &target_path_for_parse)?;
-            let mut file = diff_parser::parse_single_file_block(block)?;
-            file.conflict_state = conflict_state;
-            Some(file)
+        let (parsed, needs_recovery) = tokio::task::spawn_blocking(move || {
+            let Some(block) =
+                diff_parser::extract_file_block_by_path(&raw_single, &target_path_for_parse)
+            else {
+                return (None, false);
+            };
+            let needs_recovery =
+                conflict_state.is_some() && diff_parser::has_unclosed_conflict_markers(block);
+            let parsed = diff_parser::parse_single_file_block(block, conflict_state);
+            (parsed, needs_recovery)
         })
         .await
         .map_err(|err| JujutsuError::Io(io::Error::other(err)))?;
 
-        let Some(file) = parsed else {
+        let Some(mut file) = parsed else {
             return Err(JujutsuError::NotFound(alloc::format!(
                 "file '{clean_path}' not found in diff"
             )));
         };
+        if needs_recovery
+            && let Some(state) = conflict_state
+            && let Some(recovered) = self
+                .refetch_and_rechunk_conflict_file(
+                    &fetch_mode,
+                    &clean_path,
+                    file.old_path.as_deref(),
+                    state,
+                )
+                .await
+        {
+            file = recovered;
+        }
         let file_arc = Arc::new(file);
         let cacheable = resolved.cache_key.is_some() && !interdiff_failed;
         if cacheable
@@ -2149,6 +2288,107 @@ impl JujutsuService {
         Ok((raw_diff, parse_jj_diff_types(&raw_types)))
     }
 
+    async fn fetch_full_context_file_diff(
+        &self,
+        fetch_mode: &DiffFetchMode,
+        path: &str,
+        old_path: Option<&str>,
+    ) -> Option<String> {
+        let new_fs = jj_exact_file_fileset(path);
+        let old_fs = old_path.filter(|&o| o != path).map(jj_exact_file_fileset);
+        let from_arg;
+        let to_arg;
+        let rev_arg;
+
+        let mut args = alloc::vec![
+            "--config",
+            JJ_SNAPSHOT_CONFLICT_CONFIG,
+            "--config",
+            JJ_GIT_PATH_PREFIX_CONFIG,
+        ];
+        match fetch_mode {
+            DiffFetchMode::Interdiff { from, to } => {
+                from_arg = alloc::format!("--from={from}");
+                to_arg = alloc::format!("--to={to}");
+                args.push("interdiff");
+                args.push(from_arg.as_str());
+                args.push(to_arg.as_str());
+            }
+            DiffFetchMode::DiffRange { from, to } => {
+                from_arg = alloc::format!("--from={from}");
+                to_arg = alloc::format!("--to={to}");
+                args.push("diff");
+                args.push(from_arg.as_str());
+                args.push(to_arg.as_str());
+            }
+            DiffFetchMode::DiffRevision { target } => {
+                rev_arg = alloc::format!("--revision={target}");
+                args.push("diff");
+                args.push(rev_arg.as_str());
+            }
+        }
+        args.push("--git");
+        args.push(JJ_FULL_CONTEXT_ARG);
+        args.push("--");
+        if let Some(ref old_fs) = old_fs {
+            args.push(old_fs.as_str());
+        }
+        args.push(new_fs.as_str());
+
+        let raw = self.run_jj_raw(&args).await.ok()?;
+        if matches!(fetch_mode, DiffFetchMode::Interdiff { .. }) {
+            Some(strip_jj_interdiff_description_block(&raw).to_owned())
+        } else {
+            Some(raw)
+        }
+    }
+
+    async fn refetch_and_rechunk_conflict_file(
+        &self,
+        fetch_mode: &DiffFetchMode,
+        path: &str,
+        old_path: Option<&str>,
+        conflict_state: FileConflictState,
+    ) -> Option<DiffFile> {
+        let raw_full = self
+            .fetch_full_context_file_diff(fetch_mode, path, old_path)
+            .await?;
+        let target_path = String::from(path);
+        tokio::task::spawn_blocking(move || {
+            let block = diff_parser::extract_file_block_by_path(&raw_full, &target_path)?;
+            if diff_parser::has_unclosed_conflict_markers(block) {
+                return None;
+            }
+            let mut file =
+                diff_parser::rechunk_full_context_diff_block(block, RECHUNK_CONTEXT_LINES)?;
+            file.conflict_state = Some(conflict_state);
+            Some(file)
+        })
+        .await
+        .ok()?
+    }
+
+    async fn recover_split_conflict_files(
+        &self,
+        files: &mut [DiffFile],
+        targets: &[SplitConflictTarget],
+        fetch_mode: &DiffFetchMode,
+    ) {
+        for target in targets {
+            if let Some(recovered) = self
+                .refetch_and_rechunk_conflict_file(
+                    fetch_mode,
+                    &target.path,
+                    target.old_path.as_deref(),
+                    target.conflict_state,
+                )
+                .await
+            {
+                files[target.file_idx] = recovered;
+            }
+        }
+    }
+
     async fn is_clean_rebase_between_commits(
         &self,
         earlier: &CommitMeta,
@@ -2667,6 +2907,31 @@ fn apply_file_conflicts(
             file.conflict_state = Some(state);
         }
     }
+}
+
+fn collect_split_conflict_targets(
+    files: &[DiffFile],
+    raw_diff: &str,
+    block_ranges: &HashMap<String, Range<usize>>,
+) -> Vec<SplitConflictTarget> {
+    let mut targets = Vec::new();
+    for (file_idx, file) in files.iter().enumerate() {
+        let Some(conflict_state) = file.conflict_state else {
+            continue;
+        };
+        let Some(range) = block_ranges.get(&file.path) else {
+            continue;
+        };
+        if diff_parser::has_unclosed_conflict_markers(&raw_diff[range.clone()]) {
+            targets.push(SplitConflictTarget {
+                file_idx,
+                path: file.path.clone(),
+                old_path: file.old_path.clone(),
+                conflict_state,
+            });
+        }
+    }
+    targets
 }
 
 fn parse_evolog_line(line: &str) -> Option<RawEvologEntry> {
@@ -3554,6 +3819,7 @@ mod tests {
                         syntax_spans: Vec::new(),
                         word_diff: Vec::new(),
                     }],
+                    conflicts: Vec::new(),
                 }],
                 chunks_loaded: true,
                 conflict_state: None,
@@ -3723,8 +3989,11 @@ mod tests {
         file_conflicts.insert(String::from("src/a.rs"), FileConflictState::Resolved);
         let cached_raw = Arc::new(CachedRawDiff {
             raw_diff: Arc::new(String::from(raw)),
-            block_ranges: summary.block_ranges,
+            block_ranges: Arc::new(summary.block_ranges),
             file_conflicts: Arc::new(file_conflicts),
+            fetch_mode: DiffFetchMode::DiffRevision {
+                target: String::from(oid),
+            },
             summary: summary_resp,
             total_diff_lines: summary.total_diff_lines,
         });

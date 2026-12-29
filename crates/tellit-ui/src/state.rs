@@ -942,6 +942,7 @@ mod tests {
                 is_generated: is_gen,
                 chunks: Vec::new(),
                 chunks_loaded: false,
+                conflict_state: None,
             };
 
         assert_eq!(

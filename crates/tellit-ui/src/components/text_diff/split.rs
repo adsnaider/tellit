@@ -124,6 +124,7 @@ mod tests {
                 ],
             }],
             chunks_loaded: true,
+            conflict_state: None,
         });
         let chunk = MergedChunk {
             file,
@@ -187,6 +188,7 @@ mod tests {
                 lines,
             }],
             chunks_loaded: true,
+            conflict_state: None,
         });
         let chunk = MergedChunk {
             file,

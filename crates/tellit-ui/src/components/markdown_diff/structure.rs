@@ -1832,6 +1832,7 @@ mod tests {
                 lines,
             }],
             chunks_loaded: true,
+            conflict_state: None,
         });
         let chunks = merge_chunks_for_file(&file, None);
         let raw = build_preview_blocks(&chunks);
@@ -2721,6 +2722,7 @@ mod tests {
                         lines,
                     }],
                     chunks_loaded: true,
+                    conflict_state: None,
                 });
                 let chunks = merge_chunks_for_file(&file, None);
                 let raw = build_preview_blocks(&chunks);

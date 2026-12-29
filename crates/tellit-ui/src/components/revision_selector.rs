@@ -700,25 +700,29 @@ pub fn JjCommitComparisonSelector(
                             </span>
                         }.into_any()
                     } else if is_rebase_diff.get() {
-                        let (btn_class, label, title_text) = if rebase_conflict.get() {
-                            (
-                                "btn btn--rebase-conflict",
-                                "Rebase conflict",
-                                "Rebase conflict detected: showing full diff including upstream changes.",
-                            )
-                        } else if rebase_ignored.get() {
-                            (
-                                "btn btn--rebase-hidden",
-                                "Rebase hidden",
-                                "Upstream rebase changes are hidden. Click to show full diff.",
-                            )
-                        } else {
-                            (
-                                "btn btn--rebase-shown",
-                                "Show rebase",
-                                "Showing full diff including upstream changes. Click to hide rebase changes.",
-                            )
-                        };
+                        let (btn_class, label, title_text) =
+                            match (rebase_ignored.get(), rebase_conflict.get()) {
+                                (true, true) => (
+                                    "btn btn--rebase-conflict",
+                                    "Rebase conflicts",
+                                    "Upstream rebase changes are hidden via jj interdiff; showing conflicted changes and resolutions. Click to show full diff.",
+                                ),
+                                (false, true) => (
+                                    "btn btn--rebase-conflict",
+                                    "Rebase fallback",
+                                    "Rebase isolation failed: showing full diff including upstream changes.",
+                                ),
+                                (true, false) => (
+                                    "btn btn--rebase-hidden",
+                                    "Rebase hidden",
+                                    "Upstream rebase changes are hidden. Click to show full diff.",
+                                ),
+                                (false, false) => (
+                                    "btn btn--rebase-shown",
+                                    "Show rebase",
+                                    "Showing full diff including upstream changes. Click to hide rebase changes.",
+                                ),
+                            };
                         view! {
                             <button
                                 type="button"

@@ -953,6 +953,7 @@ fn sync_file_slots(
                             && old.additions == file_arc.additions
                             && old.deletions == file_arc.deletions
                             && old.is_generated == file_arc.is_generated
+                            && old.conflict_state == file_arc.conflict_state
                     });
                 let file_changed = !keep_existing_hydrated
                     && slot
@@ -4226,10 +4227,21 @@ pub fn App() -> impl IntoView {
                 </div>
             })}
 
-            {move || rebase_conflict.get().then(|| view! {
-                <div class="banner banner--warning">
-                    "Rebase conflict detected between patchsets: displaying full diff including upstream changes."
-                </div>
+            {move || rebase_conflict.get().then(|| {
+                let msg = if rebase_ignored.get() {
+                    if is_empty_diff.get() {
+                        "This revision is a conflicted rebase with no manual edits yet. Switch the diff base to Parent or show the full diff to view unresolved conflicts."
+                    } else {
+                        "Rebase conflicts isolated: upstream-only changes are hidden; conflicted hunks show the conflict sides and any resolution."
+                    }
+                } else {
+                    "Rebase isolation failed: displaying full diff including upstream changes."
+                };
+                view! {
+                    <div class="banner banner--warning">
+                        {msg}
+                    </div>
+                }
             })}
 
             {move || active_commit.get().and_then(|(idx, c)| {
@@ -5582,6 +5594,7 @@ mod tests {
                 is_generated: false,
                 chunks: Vec::new(),
                 chunks_loaded: true,
+                conflict_state: None,
             })
         };
         let files = alloc::vec![

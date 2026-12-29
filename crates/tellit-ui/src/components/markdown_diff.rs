@@ -1639,6 +1639,7 @@ mod tests {
                 ],
             }],
             chunks_loaded: true,
+            conflict_state: None,
         });
         let chunks = crate::components::text_diff::expanded::merge_chunks_for_file(&file, None);
 
@@ -1712,6 +1713,7 @@ mod tests {
                 ],
             }],
             chunks_loaded: true,
+            conflict_state: None,
         });
         let chunks = crate::components::text_diff::expanded::merge_chunks_for_file(&file, None);
         let rendered = build_render_blocks_with_context(build_preview_blocks(&chunks), None, None);
@@ -1771,6 +1773,7 @@ mod tests {
                 },
             ],
             chunks_loaded: true,
+            conflict_state: None,
         });
         let chunks = crate::components::text_diff::expanded::merge_chunks_for_file(&file, None);
         let blocks = build_preview_blocks(&chunks);

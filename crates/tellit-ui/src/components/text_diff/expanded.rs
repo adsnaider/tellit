@@ -1250,6 +1250,7 @@ mod tests {
                 },
             ],
             chunks_loaded: true,
+            conflict_state: None,
         });
 
         let mut map = ExpandedLinesMap::new();
@@ -1313,6 +1314,7 @@ mod tests {
                 },
             ],
             chunks_loaded: true,
+            conflict_state: None,
         });
 
         let mut map = ExpandedLinesMap::new();
@@ -1383,6 +1385,7 @@ mod tests {
                 },
             ],
             chunks_loaded: true,
+            conflict_state: None,
         });
 
         let mut map = ExpandedLinesMap::new();
@@ -1461,6 +1464,7 @@ mod tests {
                 ],
             }],
             chunks_loaded: true,
+            conflict_state: None,
         });
         let state = full_state(100);
         let merged = merge_chunks_for_file(&file, Some(&state));
@@ -1501,6 +1505,7 @@ mod tests {
                 )],
             }],
             chunks_loaded: true,
+            conflict_state: None,
         });
 
         let mut map = ExpandedLinesMap::new();
@@ -1633,6 +1638,7 @@ mod tests {
                 },
             ],
             chunks_loaded: true,
+            conflict_state: None,
         });
         let mut map = ExpandedLinesMap::new();
         map.insert(String::from("src/scroll.rs"), full_state(200));

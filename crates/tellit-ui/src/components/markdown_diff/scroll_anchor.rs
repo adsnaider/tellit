@@ -1267,6 +1267,7 @@ mod tests {
                 lines,
             }],
             chunks_loaded: true,
+            conflict_state: None,
         });
         let chunks = crate::components::text_diff::expanded::merge_chunks_for_file(&file, None);
 
@@ -1496,6 +1497,7 @@ mod tests {
                 lines: hunk_lines,
             }],
             chunks_loaded: true,
+            conflict_state: None,
         });
         let chunks = crate::components::text_diff::expanded::merge_chunks_for_file(&file, None);
 

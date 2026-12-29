@@ -870,6 +870,7 @@ fn parse_file_block(block: &str) -> Option<tellit_types::DiffFile> {
         is_generated,
         chunks,
         chunks_loaded: true,
+        conflict_state: None,
     })
 }
 
@@ -1044,6 +1045,7 @@ fn summarize_file_block(block: &str) -> Option<(tellit_types::DiffFile, usize)> 
             is_generated,
             chunks: Vec::new(),
             chunks_loaded: false,
+            conflict_state: None,
         },
         hunk_lines,
     ))
@@ -1216,6 +1218,7 @@ pub fn build_commit_message_file(
                     }],
                 }],
                 chunks_loaded: true,
+                conflict_state: None,
             };
         }
 
@@ -1250,6 +1253,7 @@ pub fn build_commit_message_file(
                 lines,
             }],
             chunks_loaded: true,
+            conflict_state: None,
         };
     }
 
@@ -1293,6 +1297,7 @@ pub fn build_commit_message_file(
                 lines,
             }],
             chunks_loaded: true,
+            conflict_state: None,
         };
     }
 
@@ -1408,6 +1413,7 @@ pub fn build_commit_message_file(
         is_generated: false,
         chunks,
         chunks_loaded: true,
+        conflict_state: None,
     }
 }
 

@@ -1,4 +1,4 @@
-//! Jujutsu and Git repository inspection, graph parsing, rebase-isolated diffing, and store access.
+//! Jujutsu repository inspection, graph parsing, rebase-isolated diffing, and store access.
 
 extern crate alloc;
 
@@ -15,9 +15,9 @@ use std::process::Output;
 use std::sync::Mutex;
 
 use tellit_types::{
-    ApproveCommitResponse, CommentSide, DiffChunk, DiffFile, DiffLine, JjChange, JjChangesResponse,
-    JjCommentThread, JjCommit, JjDiffResponse, JjGraphRow, JjStatusResponse, LineCountResponse,
-    LineRangeSpec, SyntaxSpan, WordDiffSegment,
+    ApproveCommitResponse, CommentSide, DiffChunk, DiffFile, DiffLine, FileConflictState, JjChange,
+    JjChangesResponse, JjCommentThread, JjCommit, JjDiffResponse, JjGraphRow, JjStatusResponse,
+    LineCountResponse, LineRangeSpec, SyntaxSpan, WordDiffSegment,
 };
 use thiserror::Error;
 use tokio::process::Command;
@@ -42,18 +42,21 @@ const FILE_DIFF_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 /// and clients fetch individual file hunks lazily via `GET /api/jj/diff/file`.
 pub const DEFAULT_DIFF_SUMMARY_THRESHOLD: usize = 2_000;
 
+const JJ_SNAPSHOT_CONFLICT_CONFIG: &str = "ui.conflict-marker-style=snapshot";
+const JJ_GIT_PATH_PREFIX_CONFIG: &str = "diff.git.show-path-prefix=true";
+
 const JJ_CHANGE_FIELDS_EXPR: &str = r#"change_id ++ "\t" ++ change_id.shortest() ++ "\t" ++ commit_id ++ "\t" ++ if(current_working_copy, "1", "0") ++ "\t" ++ if(empty, "1", "0") ++ "\t" ++ if(immutable, "1", "0") ++ "\t" ++ if(conflict, "1", "0") ++ "\t" ++ if(root, "1", "0") ++ "\t" ++ bookmarks.map(|b| b.name()).join(",") ++ "\t" ++ parents.map(|p| p.commit_id()).join(",") ++ "\t" ++ if(author.name(), author.name(), author.email()) ++ "\t" ++ committer.timestamp().format("%Y-%m-%d %H:%M:%S") ++ "\t" ++ description.first_line()"#;
 
-const JJ_COMMIT_META_TEMPLATE: &str = r#"commit_id ++ "\t" ++ change_id ++ "\t" ++ parents.map(|p| p.commit_id()).join(",") ++ "\t" ++ if(current_working_copy, "1", "0") ++ "\t" ++ description.escape_json() ++ "\n""#;
+const JJ_COMMIT_META_TEMPLATE: &str = r#"commit_id ++ "\t" ++ change_id ++ "\t" ++ parents.map(|p| p.commit_id()).join(",") ++ "\t" ++ if(current_working_copy, "1", "0") ++ "\t" ++ if(conflict, "1", "0") ++ "\t" ++ description.escape_json() ++ "\n""#;
 
-const JJ_EVOLOG_TEMPLATE: &str = r#"commit.commit_id() ++ "\t" ++ commit.committer().timestamp().format("%Y-%m-%d %H:%M:%S") ++ "\t" ++ if(commit.current_working_copy(), "1", "0") ++ "\t" ++ commit.parents().map(|p| p.commit_id()).join(",") ++ "\t" ++ commit.description().escape_json() ++ "\t" ++ commit.description().first_line() ++ "\n""#;
+const JJ_EVOLOG_TEMPLATE: &str = r#"commit.commit_id() ++ "\t" ++ commit.committer().timestamp().format("%Y-%m-%d %H:%M:%S") ++ "\t" ++ if(commit.current_working_copy(), "1", "0") ++ "\t" ++ if(commit.conflict(), "1", "0") ++ "\t" ++ commit.parents().map(|p| p.commit_id()).join(",") ++ "\t" ++ commit.description().escape_json() ++ "\t" ++ commit.description().first_line() ++ "\n""#;
 
-const JJ_EVOLOG_FALLBACK_TEMPLATE: &str = r#"commit_id ++ "\t" ++ committer.timestamp().format("%Y-%m-%d %H:%M:%S") ++ "\t" ++ if(current_working_copy, "1", "0") ++ "\t" ++ parents.map(|p| p.commit_id()).join(",") ++ "\t" ++ description.escape_json() ++ "\t" ++ description.first_line() ++ "\n""#;
+const JJ_EVOLOG_FALLBACK_TEMPLATE: &str = r#"commit_id ++ "\t" ++ committer.timestamp().format("%Y-%m-%d %H:%M:%S") ++ "\t" ++ if(current_working_copy, "1", "0") ++ "\t" ++ if(conflict, "1", "0") ++ "\t" ++ parents.map(|p| p.commit_id()).join(",") ++ "\t" ++ description.escape_json() ++ "\t" ++ description.first_line() ++ "\n""#;
 
-/// Errors produced when inspecting Jujutsu/Git repositories or updating `.tellit/` state.
+/// Errors produced when inspecting Jujutsu repositories or updating `.tellit/` state.
 #[derive(Debug, Error)]
 pub enum JujutsuError {
-    /// Spawning an external `jj` or `git` process failed.
+    /// Spawning an external `jj` process failed.
     #[error("failed to execute {command}: {source}")]
     CommandSpawn {
         /// Program name that failed to spawn.
@@ -62,7 +65,7 @@ pub enum JujutsuError {
         #[source]
         source: io::Error,
     },
-    /// External `jj` or `git` process exited with a non-zero status.
+    /// External `jj` process exited with a non-zero status.
     #[error("{command} error: {stderr}")]
     CommandFailed {
         /// Program name that failed.
@@ -159,6 +162,7 @@ struct CachedDiffFile {
 struct CachedRawDiff {
     raw_diff: Arc<String>,
     block_ranges: HashMap<String, Range<usize>>,
+    file_conflicts: Arc<HashMap<String, FileConflictState>>,
     summary: Arc<JjDiffResponse>,
     total_diff_lines: usize,
 }
@@ -264,9 +268,15 @@ fn estimate_raw_diff_bytes(raw: &CachedRawDiff) -> usize {
         .keys()
         .map(|k| k.len() + size_of::<String>() + size_of::<Range<usize>>())
         .sum();
+    let conflict_bytes: usize = raw
+        .file_conflicts
+        .keys()
+        .map(|k| k.len() + size_of::<String>() + size_of::<FileConflictState>())
+        .sum();
     size_of::<CachedRawDiff>()
         .saturating_add(raw.raw_diff.len())
         .saturating_add(index_bytes)
+        .saturating_add(conflict_bytes)
         .saturating_add(estimate_diff_bytes(&raw.summary))
 }
 
@@ -313,6 +323,7 @@ struct CommitMeta {
     change_id: String,
     parents: Vec<String>,
     is_working_copy: bool,
+    is_conflict: bool,
     description: String,
 }
 
@@ -349,6 +360,7 @@ struct RawEvologEntry {
     commit_id: String,
     timestamp: String,
     is_working_copy: bool,
+    is_conflict: bool,
     parents: Vec<String>,
     description: String,
     first_line: String,
@@ -464,7 +476,7 @@ impl JujutsuService {
     ///
     /// # Errors
     ///
-    /// Returns [`JujutsuError`] if `change_id` is empty or running `jj`/`git` fails.
+    /// Returns [`JujutsuError`] if `change_id` is empty or running `jj` fails.
     pub async fn get_commits_for_change(
         &self,
         change_id: &str,
@@ -492,6 +504,7 @@ impl JujutsuService {
                     change_id: String::from(trimmed),
                     parents: entry.parents.clone(),
                     is_working_copy: entry.is_working_copy,
+                    is_conflict: entry.is_conflict,
                     description: entry.description.clone(),
                 },
             );
@@ -557,10 +570,9 @@ impl JujutsuService {
             else {
                 continue;
             };
-            if target_meta.parents.len() != 1 {
+            if target_meta.parents.is_empty() || target_meta.is_conflict {
                 continue;
             }
-            let target_parent = target_meta.parents[0].clone();
 
             for j in (0..i).rev() {
                 if !commits[j].approved && !commits[j].clean_rebase_approved {
@@ -572,20 +584,12 @@ impl JujutsuService {
                 else {
                     continue;
                 };
-                if earlier_meta.parents.len() != 1 {
+                if earlier_meta.parents.is_empty() || earlier_meta.is_conflict {
                     continue;
                 }
-                let earlier_parent = earlier_meta.parents[0].clone();
 
                 if self
-                    .is_clean_rebase_between_commits(
-                        &earlier_id,
-                        &earlier_parent,
-                        &earlier_meta.description,
-                        &target_id,
-                        &target_parent,
-                        &target_meta.description,
-                    )
+                    .is_clean_rebase_between_commits(&earlier_meta, &target_meta)
                     .await
                 {
                     let source_id = commits[j]
@@ -761,9 +765,11 @@ impl JujutsuService {
 
                 // Caller requested eager/full mode for a diff whose raw text is already cached.
                 let raw_arc = Arc::clone(&cached_raw.raw_diff);
+                let conflicts_arc = Arc::clone(&cached_raw.file_conflicts);
                 let commit_msg = cached_raw.summary.files.first().cloned();
                 let files = tokio::task::spawn_blocking(move || {
                     let mut parsed = diff_parser::parse_unified_git_diff(&raw_arc);
+                    apply_file_conflicts(&mut parsed, &conflicts_arc);
                     if let Some(msg) = commit_msg {
                         parsed.insert(0, msg);
                     }
@@ -796,54 +802,45 @@ impl JujutsuService {
         let mut is_rebase_diff = false;
         let mut rebase_ignored = false;
         let mut rebase_conflict = false;
-        let mut raw_diff: Option<String> = None;
+        let mut isolated_pair: Option<(String, HashMap<String, FileConflictState>)> = None;
 
         if let (Some(_), Some(b_meta), Some(t_meta)) = (
             resolved.normalized_base.as_deref(),
             resolved.base_meta.as_ref(),
             resolved.target_meta.as_ref(),
         ) && b_meta.change_id == t_meta.change_id
-            && b_meta.parents.len() == 1
-            && t_meta.parents.len() == 1
-            && b_meta.parents[0] != t_meta.parents[0]
+            && !b_meta.parents.is_empty()
+            && !t_meta.parents.is_empty()
+            && b_meta.parents != t_meta.parents
         {
             is_rebase_diff = true;
             if ignore_rebase {
-                if let Some(isolated) = self
-                    .compute_rebase_isolated_diff(
-                        &b_meta.parents[0],
-                        &t_meta.parents[0],
-                        &b_meta.commit_id,
-                        &t_meta.commit_id,
-                    )
+                if let Some((isolated, conflicts)) = self
+                    .run_jj_interdiff_with_types(&b_meta.commit_id, &t_meta.commit_id, None)
                     .await
                 {
-                    raw_diff = Some(isolated);
                     rebase_ignored = true;
+                    rebase_conflict = !conflicts.is_empty() || t_meta.is_conflict;
+                    isolated_pair = Some((isolated, conflicts));
                 } else {
                     rebase_conflict = true;
                 }
             }
         }
+        let interdiff_failed = is_rebase_diff && ignore_rebase && !rebase_ignored;
 
-        let raw_diff = match raw_diff {
-            Some(diff) => diff,
-            None => match resolved.normalized_base.as_deref() {
-                Some(base_ref) => {
-                    let from_commit = resolved
+        let (raw_diff, file_conflicts) = match isolated_pair {
+            Some(pair) => pair,
+            None => {
+                let from_commit = resolved.normalized_base.as_deref().map(|base_ref| {
+                    resolved
                         .base_meta
                         .as_ref()
-                        .map_or(base_ref, |m| m.commit_id.as_str());
-                    let from_arg = alloc::format!("--from={from_commit}");
-                    let to_arg = alloc::format!("--to={}", resolved.resolved_target);
-                    self.run_jj_raw(&["diff", &from_arg, &to_arg, "--git"])
-                        .await?
-                }
-                None => {
-                    let rev_arg = alloc::format!("--revision={}", resolved.resolved_target);
-                    self.run_jj_raw(&["diff", &rev_arg, "--git"]).await?
-                }
-            },
+                        .map_or(base_ref, |m| m.commit_id.as_str())
+                });
+                self.run_jj_diff_with_types(from_commit, &resolved.resolved_target, None)
+                    .await?
+            }
         };
 
         let (target_desc, base_desc) = self.resolve_commit_descriptions(&resolved).await;
@@ -855,6 +852,7 @@ impl JujutsuService {
                 files: Vec<DiffFile>,
                 raw_diff: String,
                 block_ranges: HashMap<String, Range<usize>>,
+                file_conflicts: HashMap<String, FileConflictState>,
                 total_diff_lines: usize,
             },
         }
@@ -865,14 +863,17 @@ impl JujutsuService {
             let mut summary = diff_parser::summarize_unified_git_diff(&raw_diff);
             if summary.total_diff_lines <= threshold {
                 let mut files = diff_parser::parse_unified_git_diff(&raw_diff);
+                apply_file_conflicts(&mut files, &file_conflicts);
                 files.insert(0, commit_msg_file);
                 ParsedDiffKind::Full(files)
             } else {
+                apply_file_conflicts(&mut summary.files, &file_conflicts);
                 summary.files.insert(0, commit_msg_file);
                 ParsedDiffKind::Summary {
                     files: summary.files,
                     raw_diff,
                     block_ranges: summary.block_ranges,
+                    file_conflicts,
                     total_diff_lines: summary.total_diff_lines,
                 }
             }
@@ -894,8 +895,9 @@ impl JujutsuService {
                     rebase_ignored,
                     rebase_conflict,
                 });
-                let cacheable = resolved.cache_key.is_some();
-                if let Some(key) = resolved.cache_key
+                let cacheable = resolved.cache_key.is_some() && !interdiff_failed;
+                if cacheable
+                    && let Some(key) = resolved.cache_key
                     && let Ok(mut guard) = self.diff_cache.lock()
                 {
                     let bytes = estimate_diff_bytes(&response);
@@ -911,6 +913,7 @@ impl JujutsuService {
                 files,
                 raw_diff,
                 block_ranges,
+                file_conflicts,
                 total_diff_lines,
             } => {
                 let is_empty = files
@@ -925,13 +928,15 @@ impl JujutsuService {
                     rebase_ignored,
                     rebase_conflict,
                 });
-                let cacheable = resolved.cache_key.is_some();
-                if let Some(key) = resolved.cache_key
+                let cacheable = resolved.cache_key.is_some() && !interdiff_failed;
+                if cacheable
+                    && let Some(key) = resolved.cache_key
                     && let Ok(mut guard) = self.raw_diff_cache.lock()
                 {
                     let cached = Arc::new(CachedRawDiff {
                         raw_diff: Arc::new(raw_diff),
                         block_ranges,
+                        file_conflicts: Arc::new(file_conflicts),
                         summary: Arc::clone(&response),
                         total_diff_lines,
                     });
@@ -1020,8 +1025,11 @@ impl JujutsuService {
                     )));
                 };
                 let raw_arc = Arc::clone(&cached_raw.raw_diff);
+                let conflict_state = cached_raw.file_conflicts.get(clean_path).copied();
                 let parsed = tokio::task::spawn_blocking(move || {
-                    diff_parser::parse_single_file_block(&raw_arc[range])
+                    let mut file = diff_parser::parse_single_file_block(&raw_arc[range])?;
+                    file.conflict_state = conflict_state;
+                    Some(file)
                 })
                 .await
                 .map_err(|err| JujutsuError::Io(io::Error::other(err)))?;
@@ -1164,56 +1172,47 @@ impl JujutsuService {
             });
         }
 
-        let mut isolated_raw: Option<String> = None;
+        let fileset = jj_exact_file_fileset(&clean_path);
+        let mut isolated_pair: Option<(String, HashMap<String, FileConflictState>)> = None;
+        let mut interdiff_failed = false;
         if let (Some(_), Some(b_meta), Some(t_meta)) = (
             resolved.normalized_base.as_deref(),
             resolved.base_meta.as_ref(),
             resolved.target_meta.as_ref(),
         ) && b_meta.change_id == t_meta.change_id
-            && b_meta.parents.len() == 1
-            && t_meta.parents.len() == 1
-            && b_meta.parents[0] != t_meta.parents[0]
+            && !b_meta.parents.is_empty()
+            && !t_meta.parents.is_empty()
+            && b_meta.parents != t_meta.parents
             && ignore_rebase
         {
-            isolated_raw = self
-                .compute_rebase_isolated_diff(
-                    &b_meta.parents[0],
-                    &t_meta.parents[0],
-                    &b_meta.commit_id,
-                    &t_meta.commit_id,
-                )
+            isolated_pair = self
+                .run_jj_interdiff_with_types(&b_meta.commit_id, &t_meta.commit_id, Some(&fileset))
                 .await;
+            interdiff_failed = isolated_pair.is_none();
         }
 
-        let target_path_for_parse = clean_path.clone();
-        let raw_single = match isolated_raw {
-            Some(raw) => raw,
+        let (raw_single, file_conflicts) = match isolated_pair {
+            Some(pair) => pair,
             None => {
-                let fileset = jj_exact_file_fileset(&clean_path);
-                match resolved.normalized_base.as_deref() {
-                    Some(base_ref) => {
-                        let from_commit = resolved
-                            .base_meta
-                            .as_ref()
-                            .map_or(base_ref, |m| m.commit_id.as_str());
-                        let from_arg = alloc::format!("--from={from_commit}");
-                        let to_arg = alloc::format!("--to={}", resolved.resolved_target);
-                        self.run_jj_raw(&["diff", &from_arg, &to_arg, "--git", "--", &fileset])
-                            .await?
-                    }
-                    None => {
-                        let rev_arg = alloc::format!("--revision={}", resolved.resolved_target);
-                        self.run_jj_raw(&["diff", &rev_arg, "--git", "--", &fileset])
-                            .await?
-                    }
-                }
+                let from_commit = resolved.normalized_base.as_deref().map(|base_ref| {
+                    resolved
+                        .base_meta
+                        .as_ref()
+                        .map_or(base_ref, |m| m.commit_id.as_str())
+                });
+                self.run_jj_diff_with_types(from_commit, &resolved.resolved_target, Some(&fileset))
+                    .await?
             }
         };
 
+        let conflict_state = file_conflicts.get(&clean_path).copied();
+        let target_path_for_parse = clean_path.clone();
         let parsed = tokio::task::spawn_blocking(move || {
             let block =
                 diff_parser::extract_file_block_by_path(&raw_single, &target_path_for_parse)?;
-            diff_parser::parse_single_file_block(block)
+            let mut file = diff_parser::parse_single_file_block(block)?;
+            file.conflict_state = conflict_state;
+            Some(file)
         })
         .await
         .map_err(|err| JujutsuError::Io(io::Error::other(err)))?;
@@ -1224,8 +1223,9 @@ impl JujutsuService {
             )));
         };
         let file_arc = Arc::new(file);
-        let cacheable = resolved.cache_key.is_some();
-        if let Some(key) = resolved.cache_key
+        let cacheable = resolved.cache_key.is_some() && !interdiff_failed;
+        if cacheable
+            && let Some(key) = resolved.cache_key
             && let Ok(mut guard) = self.file_diff_cache.lock()
         {
             let file_key = FileDiffCacheKey {
@@ -1287,13 +1287,16 @@ impl JujutsuService {
         let args = [
             "--no-pager",
             "--ignore-working-copy",
+            "--color=never",
+            "--config",
+            JJ_SNAPSHOT_CONFLICT_CONFIG,
             "file",
             "show",
             &rev_arg,
             "--",
             &rel_posix,
         ];
-        let output = run_command_with_retry("jj", &self.repo_path, &args, None).await?;
+        let output = run_command_with_retry("jj", &self.repo_path, &args).await?;
         if !output.status.success() {
             return Err(JujutsuError::NotFound(alloc::format!(
                 "file '{rel_posix}' not found at revision '{rev}'"
@@ -1673,9 +1676,7 @@ impl JujutsuService {
         let template = alloc::format!(
             "\"{JJ_LOG_NODE_MARKER}\\t\" ++ {JJ_CHANGE_FIELDS_EXPR} ++ \"\\n{JJ_LOG_EDGE_MARKER}\\n\""
         );
-        let output = self
-            .run_jj_raw(&["log", "--color=never", "-T", &template])
-            .await?;
+        let output = self.run_jj_raw(&["log", "-T", &template]).await?;
         let mut parsed = parse_jj_log_graph(&output);
         let mut meta_cache: HashMap<String, CommitMeta> = HashMap::new();
 
@@ -1828,30 +1829,26 @@ impl JujutsuService {
         change.approved = false;
         change.clean_rebase_approved = false;
 
-        if approved_commits.is_empty() || change.parent_commit_ids.len() != 1 {
+        if approved_commits.is_empty() || change.parent_commit_ids.is_empty() || change.is_conflict
+        {
             return;
         }
-        let target_parent = change.parent_commit_ids[0].clone();
         let Some(target_meta) = self.cached_commit_meta(&change.commit_id, meta_cache).await else {
             return;
         };
+        if target_meta.parents.is_empty() || target_meta.is_conflict {
+            return;
+        }
 
         for earlier_id in approved_commits.iter().rev() {
             let Some(earlier_meta) = self.cached_commit_meta(earlier_id, meta_cache).await else {
                 continue;
             };
-            if earlier_meta.parents.len() != 1 {
+            if earlier_meta.parents.is_empty() || earlier_meta.is_conflict {
                 continue;
             }
             if self
-                .is_clean_rebase_between_commits(
-                    &earlier_meta.commit_id,
-                    &earlier_meta.parents[0],
-                    &earlier_meta.description,
-                    &change.commit_id,
-                    &target_parent,
-                    &target_meta.description,
-                )
+                .is_clean_rebase_between_commits(&earlier_meta, &target_meta)
                 .await
             {
                 change.clean_rebase_approved = true;
@@ -2026,7 +2023,7 @@ impl JujutsuService {
             .ok()?;
         let line = output.lines().find(|l| !l.trim().is_empty())?;
         let parts: Vec<&str> = line.split('\t').collect();
-        if parts.len() < 5 {
+        if parts.len() < 6 {
             return None;
         }
         let commit_id = parts[0].trim();
@@ -2040,12 +2037,14 @@ impl JujutsuService {
             .map(String::from)
             .collect();
         let is_working_copy = parts[3].trim() == "1";
-        let description = serde_json::from_str::<String>(parts[4]).unwrap_or_default();
+        let is_conflict = parts[4].trim() == "1";
+        let description = serde_json::from_str::<String>(parts[5]).unwrap_or_default();
         Some(CommitMeta {
             commit_id: String::from(commit_id),
             change_id: String::from(change_id),
             parents,
             is_working_copy,
+            is_conflict,
             description,
         })
     }
@@ -2064,102 +2063,125 @@ impl JujutsuService {
         .unwrap_or_default()
     }
 
-    async fn compute_rebase_isolated_diff(
+    async fn run_jj_interdiff_with_types(
         &self,
-        earlier_parent: &str,
-        target_parent: &str,
-        earlier_commit: &str,
-        target_commit: &str,
-    ) -> Option<String> {
-        if !is_hex_oid(earlier_parent)
-            || !is_hex_oid(target_parent)
-            || !is_hex_oid(earlier_commit)
-            || !is_hex_oid(target_commit)
-        {
-            return None;
-        }
-        let merge_output = self
-            .run_git(&[
-                "merge-tree",
-                "--write-tree",
-                "--merge-base",
-                earlier_parent,
-                target_parent,
-                earlier_commit,
-            ])
-            .await?;
-        if !merge_output.status.success() {
-            return None;
-        }
-        let merge_stdout = String::from_utf8_lossy(&merge_output.stdout);
-        let virtual_tree = merge_stdout.lines().next()?.trim();
-        if !is_hex_oid(virtual_tree) {
-            return None;
+        from_commit: &str,
+        to_commit: &str,
+        fileset: Option<&str>,
+    ) -> Option<(String, HashMap<String, FileConflictState>)> {
+        let from_arg = alloc::format!("--from={from_commit}");
+        let to_arg = alloc::format!("--to={to_commit}");
+
+        let mut git_args = alloc::vec![
+            "--config",
+            JJ_SNAPSHOT_CONFLICT_CONFIG,
+            "--config",
+            JJ_GIT_PATH_PREFIX_CONFIG,
+            "interdiff",
+            from_arg.as_str(),
+            to_arg.as_str(),
+            "--git",
+        ];
+        let mut types_args =
+            alloc::vec!["interdiff", from_arg.as_str(), to_arg.as_str(), "--types",];
+        if let Some(fs) = fileset {
+            git_args.push("--");
+            git_args.push(fs);
+            types_args.push("--");
+            types_args.push(fs);
         }
 
-        let diff_output = self
-            .run_git(&[
-                "diff",
-                "--no-color",
-                "--no-ext-diff",
-                "--src-prefix=a/",
-                "--dst-prefix=b/",
-                virtual_tree,
-                target_commit,
-            ])
-            .await?;
-        if !diff_output.status.success() {
-            return None;
+        let (git_res, types_res) =
+            tokio::join!(self.run_jj_raw(&git_args), self.run_jj_raw(&types_args));
+        let raw_git = git_res.ok()?;
+        let raw_diff = strip_jj_interdiff_description_block(&raw_git).to_owned();
+        let raw_types = types_res.ok()?;
+        Some((raw_diff, parse_jj_diff_types(&raw_types)))
+    }
+
+    async fn run_jj_diff_with_types(
+        &self,
+        from_commit: Option<&str>,
+        target_commit: &str,
+        fileset: Option<&str>,
+    ) -> Result<(String, HashMap<String, FileConflictState>), JujutsuError> {
+        let rev_arg;
+        let from_arg;
+        let to_arg;
+        let mut git_args = alloc::vec![
+            "--config",
+            JJ_SNAPSHOT_CONFLICT_CONFIG,
+            "--config",
+            JJ_GIT_PATH_PREFIX_CONFIG,
+            "diff",
+        ];
+        let mut types_args = alloc::vec!["diff"];
+
+        match from_commit {
+            Some(from) => {
+                from_arg = alloc::format!("--from={from}");
+                to_arg = alloc::format!("--to={target_commit}");
+                git_args.push(from_arg.as_str());
+                git_args.push(to_arg.as_str());
+                types_args.push(from_arg.as_str());
+                types_args.push(to_arg.as_str());
+            }
+            None => {
+                rev_arg = alloc::format!("--revision={target_commit}");
+                git_args.push(rev_arg.as_str());
+                types_args.push(rev_arg.as_str());
+            }
         }
-        Some(String::from_utf8_lossy(&diff_output.stdout).into_owned())
+        git_args.push("--git");
+        types_args.push("--types");
+
+        if let Some(fs) = fileset {
+            git_args.push("--");
+            git_args.push(fs);
+            types_args.push("--");
+            types_args.push(fs);
+        }
+
+        let (git_res, types_res) =
+            tokio::join!(self.run_jj_raw(&git_args), self.run_jj_raw(&types_args));
+        let raw_diff = git_res?;
+        let raw_types = types_res?;
+        Ok((raw_diff, parse_jj_diff_types(&raw_types)))
     }
 
     async fn is_clean_rebase_between_commits(
         &self,
-        earlier_commit: &str,
-        earlier_parent: &str,
-        earlier_desc: &str,
-        target_commit: &str,
-        target_parent: &str,
-        target_desc: &str,
+        earlier: &CommitMeta,
+        target: &CommitMeta,
     ) -> bool {
-        if normalize_desc_for_compare(earlier_desc) != normalize_desc_for_compare(target_desc) {
+        // Reject conflicted commits up front: `jj interdiff` between an unconflicted revision and
+        // its unresolved conflicted rebase produces empty output.
+        if earlier.is_conflict
+            || target.is_conflict
+            || earlier.parents.is_empty()
+            || target.parents.is_empty()
+        {
             return false;
         }
-        if !is_hex_oid(earlier_commit) || !is_hex_oid(target_commit) {
+        if normalize_desc_for_compare(&earlier.description)
+            != normalize_desc_for_compare(&target.description)
+        {
+            return false;
+        }
+        if !is_hex_oid(&earlier.commit_id) || !is_hex_oid(&target.commit_id) {
             return false;
         }
 
-        if earlier_parent != target_parent {
-            return self
-                .compute_rebase_isolated_diff(
-                    earlier_parent,
-                    target_parent,
-                    earlier_commit,
-                    target_commit,
-                )
-                .await
-                .is_some_and(|diff| diff.trim().is_empty());
-        }
-
-        let Some(diff_output) = self
-            .run_git(&[
-                "diff",
-                "--no-color",
-                "--no-ext-diff",
-                "--src-prefix=a/",
-                "--dst-prefix=b/",
-                earlier_commit,
-                target_commit,
-            ])
-            .await
-        else {
-            return false;
+        let from_arg = alloc::format!("--from={}", earlier.commit_id);
+        let to_arg = alloc::format!("--to={}", target.commit_id);
+        let subcommand = if earlier.parents != target.parents {
+            "interdiff"
+        } else {
+            "diff"
         };
-        diff_output.status.success()
-            && String::from_utf8_lossy(&diff_output.stdout)
-                .trim()
-                .is_empty()
+        self.run_jj_raw(&[subcommand, &from_arg, &to_arg, "--types"])
+            .await
+            .is_ok_and(|out| out.trim().is_empty())
     }
 
     async fn run_jj(&self, args: &[&str]) -> Result<String, JujutsuError> {
@@ -2168,12 +2190,13 @@ impl JujutsuService {
     }
 
     async fn run_jj_raw(&self, args: &[&str]) -> Result<String, JujutsuError> {
-        let mut effective = Vec::with_capacity(args.len() + 2);
+        let mut effective = Vec::with_capacity(args.len() + 3);
         effective.push("--no-pager");
         effective.push("--ignore-working-copy");
+        effective.push("--color=never");
         effective.extend_from_slice(args);
 
-        let output = run_command_with_retry("jj", &self.repo_path, &effective, None).await?;
+        let output = run_command_with_retry("jj", &self.repo_path, &effective).await?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
             return Err(JujutsuError::CommandFailed {
@@ -2185,14 +2208,6 @@ impl JujutsuService {
             .trim_end_matches(['\r', '\n'])
             .to_string())
     }
-
-    async fn run_git(&self, args: &[&str]) -> Option<Output> {
-        let git_dir = resolve_git_dir(&self.repo_path);
-        let env_pair = git_dir.as_deref().map(|dir| ("GIT_DIR", dir));
-        run_command_with_retry("git", &self.repo_path, args, env_pair)
-            .await
-            .ok()
-    }
 }
 
 /// Lists repository-relative paths modified in the current working-copy commit (`@`) without
@@ -2201,13 +2216,12 @@ pub async fn list_working_copy_diff_files(repo_path: &Path) -> Option<Vec<PathBu
     let args = [
         "--no-pager",
         "--ignore-working-copy",
+        "--color=never",
         "diff",
         "--revision=@",
         "--name-only",
     ];
-    let output = run_command_with_retry("jj", repo_path, &args, None)
-        .await
-        .ok()?;
+    let output = run_command_with_retry("jj", repo_path, &args).await.ok()?;
     if !output.status.success() {
         return None;
     }
@@ -2275,50 +2289,15 @@ pub fn resolve_jj_repo_paths(repo_dir: &Path) -> Option<JjRepoPaths> {
     }
 }
 
-/// Resolves the backing Git directory when running in a non-colocated or secondary workspace.
-#[must_use]
-pub fn resolve_git_dir(repo_dir: &Path) -> Option<PathBuf> {
-    if repo_dir.join(".git").exists() {
-        return None;
-    }
-    if let Some(paths) = resolve_jj_repo_paths(repo_dir) {
-        let store_dir = paths.jj_repo_dir.join("store");
-        let direct_git = store_dir.join("git");
-        if direct_git.exists() {
-            return Some(direct_git);
-        }
-        let git_target = store_dir.join("git_target");
-        if let Ok(raw) = std::fs::read_to_string(&git_target) {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                let target_path = Path::new(trimmed);
-                let resolved = if target_path.is_relative() {
-                    store_dir.join(target_path)
-                } else {
-                    target_path.to_path_buf()
-                };
-                if resolved.exists() {
-                    return Some(resolved.canonicalize().unwrap_or(resolved));
-                }
-            }
-        }
-    }
-    None
-}
-
 async fn run_command_with_retry(
     program: &'static str,
     dir: &Path,
     args: &[&str],
-    env_override: Option<(&str, &Path)>,
 ) -> Result<Output, JujutsuError> {
     let mut attempt = 0u32;
     loop {
         let mut cmd = Command::new(program);
         cmd.args(args).current_dir(dir).kill_on_drop(true);
-        if let Some((key, val)) = env_override {
-            cmd.env(key, val);
-        }
         match cmd.output().await {
             Ok(output) => return Ok(output),
             Err(err)
@@ -2555,9 +2534,144 @@ fn parse_jj_change_fields(parts: &[&str]) -> Option<ParsedChangeRow> {
     Some(ParsedChangeRow { change, is_root })
 }
 
+/// Strips the leading synthetic `JJ-COMMIT-DESCRIPTION` diff block emitted by `jj interdiff --git`
+/// whenever the compared commit descriptions differ.
+fn strip_jj_interdiff_description_block(raw: &str) -> &str {
+    let mut lines = raw.split_inclusive('\n');
+    let (Some(l1), Some(l2), Some(l3)) = (lines.next(), lines.next(), lines.next()) else {
+        return raw;
+    };
+    if l1.trim_end_matches(['\r', '\n'])
+        != "diff --git a/JJ-COMMIT-DESCRIPTION b/JJ-COMMIT-DESCRIPTION"
+        || l2.trim_end_matches(['\r', '\n']) != "--- JJ-COMMIT-DESCRIPTION"
+        || l3.trim_end_matches(['\r', '\n']) != "+++ JJ-COMMIT-DESCRIPTION"
+    {
+        return raw;
+    }
+
+    let mut offset = l1.len() + l2.len() + l3.len();
+    for line in lines {
+        if line.starts_with("diff --git ") {
+            return &raw[offset..];
+        }
+        offset += line.len();
+    }
+    ""
+}
+
+/// Expands a Jujutsu rename path segment (`prefix{old => new}suffix`) to its target path.
+///
+/// Jujutsu always places rename braces on whole `/`-delimited path-component boundaries, so
+/// nested or literal braces inside component names are skipped via depth tracking.
+fn expand_jj_rename_target_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(rel_arrow) = raw[search_from..].find(" => ") {
+        let arrow = search_from + rel_arrow;
+        let after_arrow = arrow + " => ".len();
+
+        let mut open = None;
+        let mut depth = 0usize;
+        for idx in (0..arrow).rev() {
+            match bytes[idx] {
+                b'}' => depth += 1,
+                b'{' => {
+                    if depth > 0 {
+                        depth -= 1;
+                    } else if idx == 0 || bytes[idx - 1] == b'/' {
+                        open = Some(idx);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut close = None;
+        let mut depth = 0usize;
+        for (idx, &b) in bytes.iter().enumerate().skip(after_arrow) {
+            match b {
+                b'{' => depth += 1,
+                b'}' => {
+                    if depth > 0 {
+                        depth -= 1;
+                    } else if idx + 1 == bytes.len() || bytes[idx + 1] == b'/' {
+                        close = Some(idx);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let (Some(open), Some(close)) = (open, close) {
+            let prefix = &raw[..open];
+            let new_part = &raw[after_arrow..close];
+            let suffix = &raw[close + 1..];
+            if new_part.is_empty()
+                && (prefix.is_empty() || prefix.ends_with('/'))
+                && let Some(trimmed_suffix) = suffix.strip_prefix('/')
+            {
+                return alloc::format!("{prefix}{trimmed_suffix}");
+            }
+            return alloc::format!("{prefix}{new_part}{suffix}");
+        }
+
+        search_from = after_arrow;
+    }
+
+    String::from(raw)
+}
+
+/// Parses `jj diff --types` / `jj interdiff --types` output into per-file conflict states.
+fn parse_jj_diff_types(raw: &str) -> HashMap<String, FileConflictState> {
+    let mut conflicts = HashMap::new();
+    for raw_line in raw.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let bytes = line.as_bytes();
+        if bytes.len() < 4 || bytes[2] != b' ' {
+            continue;
+        }
+        let valid_code = |b: u8| b.is_ascii_uppercase() || b == b'-';
+        if !valid_code(bytes[0]) || !valid_code(bytes[1]) {
+            continue;
+        }
+        let state = match (bytes[0], bytes[1]) {
+            (b'C', b'C') => FileConflictState::BothConflicted,
+            (b'C', _) => FileConflictState::Resolved,
+            (_, b'C') => FileConflictState::Unresolved,
+            _ => continue,
+        };
+        #[cfg(windows)]
+        let normalized_path = line[3..].replace('\\', "/");
+        #[cfg(windows)]
+        let path = expand_jj_rename_target_path(&normalized_path);
+        #[cfg(not(windows))]
+        let path = expand_jj_rename_target_path(&line[3..]);
+        if !path.is_empty() {
+            conflicts.insert(path, state);
+        }
+    }
+    conflicts
+}
+
+fn apply_file_conflicts(
+    files: &mut [DiffFile],
+    file_conflicts: &HashMap<String, FileConflictState>,
+) {
+    if file_conflicts.is_empty() {
+        return;
+    }
+    for file in files {
+        if let Some(&state) = file_conflicts.get(&file.path) {
+            file.conflict_state = Some(state);
+        }
+    }
+}
+
 fn parse_evolog_line(line: &str) -> Option<RawEvologEntry> {
     let parts: Vec<&str> = line.split('\t').collect();
-    if parts.len() < 5 {
+    if parts.len() < 6 {
         return None;
     }
     let commit_id = parts[0].trim();
@@ -2566,18 +2680,20 @@ fn parse_evolog_line(line: &str) -> Option<RawEvologEntry> {
     }
     let timestamp = String::from(parts[1].trim());
     let is_working_copy = parts[2] == "1";
-    let parents: Vec<String> = parts[3]
+    let is_conflict = parts[3] == "1";
+    let parents: Vec<String> = parts[4]
         .split(',')
         .filter(|s| !s.is_empty())
         .map(String::from)
         .collect();
-    let description = serde_json::from_str::<String>(parts[4]).unwrap_or_default();
-    let first_line = parts[5..].join("\t").trim().to_string();
+    let description = serde_json::from_str::<String>(parts[5]).unwrap_or_default();
+    let first_line = parts[6..].join("\t").trim().to_string();
 
     Some(RawEvologEntry {
         commit_id: String::from(commit_id),
         timestamp,
         is_working_copy,
+        is_conflict,
         parents,
         description,
         first_line,
@@ -3310,6 +3426,7 @@ mod tests {
             change_id: String::from(change_id),
             parents: parents.into_iter().map(String::from).collect(),
             is_working_copy: false,
+            is_conflict: false,
             description: String::new(),
         };
 
@@ -3439,6 +3556,7 @@ mod tests {
                     }],
                 }],
                 chunks_loaded: true,
+                conflict_state: None,
             }],
             is_empty: false,
             is_rebase_diff: false,
@@ -3510,6 +3628,7 @@ mod tests {
             change_id: String::from("chg1"),
             parents: alloc::vec![String::from(oid_parent)],
             is_working_copy: false,
+            is_conflict: false,
             description: String::new(),
         };
         let valid_base = CommitMeta {
@@ -3517,6 +3636,7 @@ mod tests {
             change_id: String::from("chg0"),
             parents: Vec::new(),
             is_working_copy: false,
+            is_conflict: false,
             description: String::new(),
         };
 
@@ -3599,9 +3719,12 @@ mod tests {
             rebase_ignored: false,
             rebase_conflict: false,
         });
+        let mut file_conflicts = HashMap::new();
+        file_conflicts.insert(String::from("src/a.rs"), FileConflictState::Resolved);
         let cached_raw = Arc::new(CachedRawDiff {
             raw_diff: Arc::new(String::from(raw)),
             block_ranges: summary.block_ranges,
+            file_conflicts: Arc::new(file_conflicts),
             summary: summary_resp,
             total_diff_lines: summary.total_diff_lines,
         });
@@ -3624,6 +3747,10 @@ mod tests {
         assert_eq!(from_raw.base_commit, base);
         assert!(from_raw.file.chunks_loaded);
         assert_eq!(from_raw.file.chunks.len(), 1);
+        assert_eq!(
+            from_raw.file.conflict_state,
+            Some(FileConflictState::Resolved)
+        );
 
         // Clear `raw_diff_cache` and verify `file_diff_cache` fast path (including uppercase OID).
         {
@@ -3639,5 +3766,181 @@ mod tests {
         assert_eq!(from_file_cache.commit, oid);
         assert_eq!(from_file_cache.base_commit, base);
         assert_eq!(from_file_cache.file.path, "src/a.rs");
+        assert_eq!(
+            from_file_cache.file.conflict_state,
+            Some(FileConflictState::Resolved)
+        );
+    }
+
+    /// Verifies `parse_jj_diff_types` classifies conflict transitions, handles spaces and rename
+    /// brace expansions (including component-boundary braces and literal non-renamed paths), and
+    /// ignores non-conflicted or malformed lines.
+    #[test]
+    fn parses_jj_diff_types_conflicts_spaces_and_renames() {
+        let raw = "\
+FF src/clean.rs
+CF src/resolved.rs
+C- dir with space/deleted.txt
+FC src/new_conflict.rs
+-C src/added_conflict.rs
+CC src/still_conflicted.rs
+CL links/resolved_symlink
+CF {orig.txt => moved with space.txt}
+FC src/{a/old.txt => b/new.txt}
+CC src/{ => sub}/file.txt
+CF src/{sub => }/out.txt
+CF {dir => }/root.txt
+CF routes/{{old_id} => {new_id}}/page.rs
+FC templates/{{{old}}.rs => {{new}}.rs}
+CC {dir}/{a/{old} => b/{new}}/f.txt
+CF {dir}/{{a}/{b} => {c}/{d}}/f.txt
+CF dir/{a{b.txt => c}d.txt}
+FC has{a => b}.txt
+
+malformed line
+";
+        let parsed = parse_jj_diff_types(raw);
+        assert!(!parsed.contains_key("src/clean.rs"));
+        assert_eq!(
+            parsed.get("src/resolved.rs"),
+            Some(&FileConflictState::Resolved)
+        );
+        assert_eq!(
+            parsed.get("dir with space/deleted.txt"),
+            Some(&FileConflictState::Resolved)
+        );
+        assert_eq!(
+            parsed.get("src/new_conflict.rs"),
+            Some(&FileConflictState::Unresolved)
+        );
+        assert_eq!(
+            parsed.get("src/added_conflict.rs"),
+            Some(&FileConflictState::Unresolved)
+        );
+        assert_eq!(
+            parsed.get("src/still_conflicted.rs"),
+            Some(&FileConflictState::BothConflicted)
+        );
+        assert_eq!(
+            parsed.get("links/resolved_symlink"),
+            Some(&FileConflictState::Resolved)
+        );
+        assert_eq!(
+            parsed.get("moved with space.txt"),
+            Some(&FileConflictState::Resolved)
+        );
+        assert_eq!(
+            parsed.get("src/b/new.txt"),
+            Some(&FileConflictState::Unresolved)
+        );
+        assert_eq!(
+            parsed.get("src/sub/file.txt"),
+            Some(&FileConflictState::BothConflicted)
+        );
+        assert_eq!(
+            parsed.get("src/out.txt"),
+            Some(&FileConflictState::Resolved)
+        );
+        assert_eq!(parsed.get("root.txt"), Some(&FileConflictState::Resolved));
+        assert_eq!(
+            parsed.get("routes/{new_id}/page.rs"),
+            Some(&FileConflictState::Resolved)
+        );
+        assert_eq!(
+            parsed.get("templates/{{new}}.rs"),
+            Some(&FileConflictState::Unresolved)
+        );
+        assert_eq!(
+            parsed.get("{dir}/b/{new}/f.txt"),
+            Some(&FileConflictState::BothConflicted)
+        );
+        assert_eq!(
+            parsed.get("{dir}/{c}/{d}/f.txt"),
+            Some(&FileConflictState::Resolved)
+        );
+        assert_eq!(
+            parsed.get("dir/c}d.txt"),
+            Some(&FileConflictState::Resolved)
+        );
+        assert_eq!(
+            parsed.get("has{a => b}.txt"),
+            Some(&FileConflictState::Unresolved)
+        );
+        assert_eq!(parsed.len(), 17);
+    }
+
+    /// Verifies `strip_jj_interdiff_description_block` removes synthetic `JJ-COMMIT-DESCRIPTION`
+    /// blocks while preserving subsequent file blocks and real tracked files of the same name.
+    #[test]
+    fn strips_synthetic_jj_interdiff_description_block_only() {
+        let desc_only = "\
+diff --git a/JJ-COMMIT-DESCRIPTION b/JJ-COMMIT-DESCRIPTION
+--- JJ-COMMIT-DESCRIPTION
++++ JJ-COMMIT-DESCRIPTION
+@@ -1,1 +1,1 @@
+-old desc
++new desc
+";
+        assert_eq!(strip_jj_interdiff_description_block(desc_only), "");
+
+        let desc_and_file = "\
+diff --git a/JJ-COMMIT-DESCRIPTION b/JJ-COMMIT-DESCRIPTION\r
+--- JJ-COMMIT-DESCRIPTION\r
++++ JJ-COMMIT-DESCRIPTION\r
+@@ -1,1 +1,2 @@\r
+-old desc\r
++new desc\r
++diff --git a/quoted.txt b/quoted.txt\r
+diff --git a/src/lib.rs b/src/lib.rs\r
+index 1111111..2222222 100644\r
+--- a/src/lib.rs\r
++++ b/src/lib.rs\r
+@@ -1,1 +1,1 @@\r
+-old\r
++new\r
+";
+        let stripped = strip_jj_interdiff_description_block(desc_and_file);
+        assert!(stripped.starts_with("diff --git a/src/lib.rs b/src/lib.rs"));
+
+        let real_tracked_file = "\
+diff --git a/JJ-COMMIT-DESCRIPTION b/JJ-COMMIT-DESCRIPTION
+index 1111111..2222222 100644
+--- a/JJ-COMMIT-DESCRIPTION
++++ b/JJ-COMMIT-DESCRIPTION
+@@ -1,1 +1,1 @@
+-real old
++real new
+";
+        assert_eq!(
+            strip_jj_interdiff_description_block(real_tracked_file),
+            real_tracked_file
+        );
+    }
+
+    /// Verifies `parse_evolog_line` decodes the conflict flag alongside parents and descriptions.
+    #[test]
+    fn parses_evolog_line_with_conflict_flag() {
+        let clean = parse_evolog_line(
+            "aaaa1111\t2026-12-29 10:00:00\t0\t0\tpppp1111\t\"feat: clean\\n\"\tfeat: clean",
+        )
+        .expect("clean evolog line must parse");
+        assert_eq!(clean.commit_id, "aaaa1111");
+        assert!(!clean.is_working_copy);
+        assert!(!clean.is_conflict);
+        assert_eq!(clean.parents, alloc::vec!["pppp1111"]);
+        assert_eq!(clean.description, "feat: clean\n");
+        assert_eq!(clean.first_line, "feat: clean");
+
+        let conflicted = parse_evolog_line(
+            "bbbb2222\t2026-12-29 10:05:00\t1\t1\tpppp1111,pppp2222\t\"merge\\n\"\tmerge",
+        )
+        .expect("conflicted evolog line must parse");
+        assert_eq!(conflicted.commit_id, "bbbb2222");
+        assert!(conflicted.is_working_copy);
+        assert!(conflicted.is_conflict);
+        assert_eq!(conflicted.parents, alloc::vec!["pppp1111", "pppp2222"]);
+        assert_eq!(conflicted.first_line, "merge");
+
+        assert!(parse_evolog_line("too\tfew\tcolumns\t0\t\"\"").is_none());
     }
 }

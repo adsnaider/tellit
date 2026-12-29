@@ -666,6 +666,18 @@ const fn default_true() -> bool {
     true
 }
 
+/// Conflict transition state of a file across a diff or interdiff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FileConflictState {
+    /// File was conflicted on the base side and is resolved or removed on the target side.
+    Resolved,
+    /// File was unconflicted or absent on the base side and is conflicted on the target side.
+    Unresolved,
+    /// File is conflicted on both sides of the comparison.
+    BothConflicted,
+}
+
 /// Changed file entry in [`JjDiffResponse`], including the virtual `"Commit Message"` entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -689,6 +701,9 @@ pub struct DiffFile {
     /// whose chunks are loaded on demand via `GET /api/jj/diff/file`.
     #[serde(default = "default_true")]
     pub chunks_loaded: bool,
+    /// Per-file conflict transition state when either side of the diff is conflicted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict_state: Option<FileConflictState>,
 }
 
 /// Response payload returned by `GET /api/jj/diff`.
@@ -705,9 +720,12 @@ pub struct JjDiffResponse {
     pub is_empty: bool,
     /// `true` when comparing two revisions of the same change across different parent commits.
     pub is_rebase_diff: bool,
-    /// `true` when upstream rebase changes were isolated out via `git merge-tree`.
+    /// `true` when upstream rebase changes were isolated via `jj interdiff` (including when
+    /// conflicts are present).
     pub rebase_ignored: bool,
-    /// `true` when in-memory `git merge-tree` encountered a conflict and fell back to raw diff.
+    /// `true` when an isolated rebase diff involves conflicts (at least one file has a conflict
+    /// state or the target commit is conflicted), or when `jj interdiff` failed and fell back to
+    /// `jj diff`.
     pub rebase_conflict: bool,
 }
 
@@ -1378,5 +1396,59 @@ mod tests {
         .unwrap();
         assert_eq!(legacy.originated_commit_id, None);
         assert_eq!(legacy.line_range, None);
+    }
+
+    /// Verifies `FileConflictState` serializes in camelCase and `DiffFile::conflict_state`
+    /// omits `None` while defaulting missing fields to `None`.
+    #[test]
+    fn file_conflict_state_serde_roundtrip_and_omission() {
+        for (state, expected_json) in [
+            (FileConflictState::Resolved, r#""resolved""#),
+            (FileConflictState::Unresolved, r#""unresolved""#),
+            (FileConflictState::BothConflicted, r#""bothConflicted""#),
+        ] {
+            let encoded = serde_json::to_string(&state).unwrap();
+            assert_eq!(encoded, expected_json);
+            assert_eq!(
+                serde_json::from_str::<FileConflictState>(&encoded).unwrap(),
+                state
+            );
+        }
+
+        let with_conflict = DiffFile {
+            path: String::from("src/lib.rs"),
+            old_path: None,
+            status: FileStatus::Modified,
+            additions: 1,
+            deletions: 2,
+            is_generated: false,
+            chunks: Vec::new(),
+            chunks_loaded: false,
+            conflict_state: Some(FileConflictState::BothConflicted),
+        };
+        let encoded_with = serde_json::to_string(&with_conflict).unwrap();
+        assert!(encoded_with.contains(r#""conflictState":"bothConflicted""#));
+        assert_eq!(
+            serde_json::from_str::<DiffFile>(&encoded_with).unwrap(),
+            with_conflict
+        );
+
+        let without_conflict = DiffFile {
+            conflict_state: None,
+            ..with_conflict
+        };
+        let encoded_without = serde_json::to_string(&without_conflict).unwrap();
+        assert!(!encoded_without.contains("conflictState"));
+        assert_eq!(
+            serde_json::from_str::<DiffFile>(&encoded_without).unwrap(),
+            without_conflict
+        );
+
+        let legacy: DiffFile = serde_json::from_str(
+            r#"{"path":"src/lib.rs","status":"modified","additions":0,"deletions":0,"isGenerated":false,"chunks":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.conflict_state, None);
+        assert!(legacy.chunks_loaded);
     }
 }

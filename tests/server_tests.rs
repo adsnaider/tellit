@@ -15,9 +15,10 @@ use reqwest::StatusCode;
 use tellit_cli::server::{BackgroundServerInfo, ServerConfig, start_server};
 use tellit_types::{
     ApproveCommitRequest, ApproveCommitResponse, CommentSide, CreateCommentRequest,
-    CreateCommentResponse, HeartbeatEvent, JjChangesResponse, JjCommentsResponse,
-    JjCommitsResponse, JjDiffResponse, JjStatusResponse, LineRangeSpec, ReplyCommentRequest,
-    ReplyCommentResponse, ResolveCommentRequest, ResolveCommentResponse, WatchEvent, WatchSource,
+    CreateCommentResponse, DiffFile, FileConflictState, HeartbeatEvent, JjChangesResponse,
+    JjCommentsResponse, JjCommitsResponse, JjDiffResponse, JjStatusResponse, LineRangeSpec,
+    ReplyCommentRequest, ReplyCommentResponse, ResolveCommentRequest, ResolveCommentResponse,
+    WatchEvent, WatchSource,
 };
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2863,4 +2864,606 @@ async fn post_jj_comment_rejects_invalid_commit_and_anchor_ids_with_bad_request(
 
     non_jj_server.shutdown();
     non_jj_server.wait().await.unwrap();
+}
+
+/// Verifies conflicted rebase interdiffs isolate upstream-only files via `jj interdiff`, report
+/// `FileConflictState::Resolved`, emit snapshot conflict markers, and preserve conflict state
+/// across summary caching, raw-cache hydration, eager upgrade, and cold per-file lookups.
+#[tokio::test]
+async fn jj_conflicted_rebase_interdiff_isolates_upstream_and_preserves_conflict_state() {
+    let repo = setup_jj_test_repo();
+    let root = repo.path();
+
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/shared.txt"), "header\nbase value\nfooter\n").unwrap();
+    fs::write(root.join("src/upstream.txt"), "upstream v1\n").unwrap();
+    run_jj_test(root, &["describe", "-m", "base"]);
+    let base_commit = run_jj_test(root, &["log", "-r", "@", "--no-graph", "-T", "commit_id"]);
+
+    run_jj_test(root, &["new", "-m", "feat: update shared"]);
+    fs::write(
+        root.join("src/shared.txt"),
+        "header\nfeature value\nfooter\n",
+    )
+    .unwrap();
+    let change_id = run_jj_test(root, &["log", "-r", "@", "--no-graph", "-T", "change_id"]);
+    let v1_commit = run_jj_test(root, &["log", "-r", "@", "--no-graph", "-T", "commit_id"]);
+
+    // Upstream modifies both the conflicting file and an unrelated file.
+    run_jj_test(root, &["new", &base_commit, "-m", "upstream: diverge"]);
+    fs::write(
+        root.join("src/shared.txt"),
+        "header\nupstream value\nfooter\n",
+    )
+    .unwrap();
+    fs::write(root.join("src/upstream.txt"), "upstream v2\n").unwrap();
+    let upstream_commit = run_jj_test(root, &["log", "-r", "@", "--no-graph", "-T", "commit_id"]);
+
+    // Rebase feature onto upstream (producing V2_conflicted), then resolve and update the
+    // commit description in V3_resolved so `jj interdiff --git` emits `JJ-COMMIT-DESCRIPTION`.
+    run_jj_test(root, &["rebase", "-r", &change_id, "-d", &upstream_commit]);
+    run_jj_test(root, &["edit", &change_id]);
+    fs::write(
+        root.join("src/shared.txt"),
+        "header\nresolved value\nfooter\n",
+    )
+    .unwrap();
+    run_jj_test(root, &["describe", "-m", "feat: update shared (resolved)"]);
+    let v3_resolved = run_jj_test(
+        root,
+        &["log", "-r", &change_id, "--no-graph", "-T", "commit_id"],
+    );
+
+    // Configure hostile repo defaults so the test actively proves the server overrides color,
+    // conflict marker style, and git path prefixes.
+    run_jj_test(root, &["config", "set", "--repo", "ui.color", "always"]);
+    run_jj_test(
+        root,
+        &["config", "set", "--repo", "ui.conflict-marker-style", "git"],
+    );
+    run_jj_test(
+        root,
+        &[
+            "config",
+            "set",
+            "--repo",
+            "diff.git.show-path-prefix",
+            "false",
+        ],
+    );
+
+    let server = start_server(
+        ServerConfig::new(root.to_path_buf())
+            .with_port(Some(0))
+            .with_keep_alive(true)
+            .with_quiet(true),
+    )
+    .await
+    .unwrap();
+    let client = reqwest::Client::new();
+
+    // 1. Summary mode on `V1 -> V3_resolved` (`ignoreRebase=true`) isolates upstream-only files,
+    //    strips `jj interdiff`'s synthetic `JJ-COMMIT-DESCRIPTION` block, and marks
+    //    `src/shared.txt` as `Resolved`.
+    let summary_diff: JjDiffResponse = client
+        .get(format!(
+            "{}/api/jj/diff?target={v3_resolved}&base={v1_commit}&ignoreRebase=true&summaryThreshold=1",
+            server.url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(summary_diff.is_rebase_diff);
+    assert!(summary_diff.rebase_ignored);
+    assert!(summary_diff.rebase_conflict);
+    assert!(
+        !summary_diff
+            .files
+            .iter()
+            .any(|f| f.path == "JJ-COMMIT-DESCRIPTION"),
+        "synthetic JJ-COMMIT-DESCRIPTION block must be stripped from interdiff"
+    );
+    assert!(
+        !summary_diff
+            .files
+            .iter()
+            .any(|f| f.path == "src/upstream.txt"),
+        "unrelated upstream file must be hidden by jj interdiff"
+    );
+    assert!(
+        summary_diff.files[0].path == "Commit Message" && summary_diff.files[0].additions > 0,
+        "virtual Commit Message entry must still reflect the description edit"
+    );
+    let summary_shared = summary_diff
+        .files
+        .iter()
+        .find(|f| f.path == "src/shared.txt")
+        .expect("conflicted file must appear in summary interdiff");
+    assert!(!summary_shared.chunks_loaded);
+    assert_eq!(
+        summary_shared.conflict_state,
+        Some(FileConflictState::Resolved)
+    );
+
+    // 2. Per-file hydration from `raw_diff_cache` preserves `conflict_state` and snapshot markers.
+    let hydrated_file: DiffFile = client
+        .get(format!(
+            "{}/api/jj/diff/file?target={v3_resolved}&base={v1_commit}&ignoreRebase=true&path=src/shared.txt",
+            server.url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(hydrated_file.chunks_loaded);
+    assert_eq!(
+        hydrated_file.conflict_state,
+        Some(FileConflictState::Resolved)
+    );
+    let hydrated_text: Vec<&str> = hydrated_file
+        .chunks
+        .iter()
+        .flat_map(|c| c.lines.iter().map(|l| l.content.as_str()))
+        .collect();
+    assert!(hydrated_text.iter().any(|l| l.starts_with("<<<<<<<")));
+    assert!(hydrated_text.iter().any(|l| l.starts_with("+++++++")));
+    assert!(hydrated_text.iter().any(|l| l.starts_with("-------")));
+    assert!(hydrated_text.iter().any(|l| l.starts_with(">>>>>>>")));
+
+    // 3. `eager=true` upgrade from `raw_diff_cache` also preserves `conflict_state` and omits
+    //    `JJ-COMMIT-DESCRIPTION`.
+    let eager_diff: JjDiffResponse = client
+        .get(format!(
+            "{}/api/jj/diff?target={v3_resolved}&base={v1_commit}&ignoreRebase=true&eager=true",
+            server.url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(eager_diff.rebase_ignored);
+    assert!(eager_diff.rebase_conflict);
+    assert!(
+        !eager_diff
+            .files
+            .iter()
+            .any(|f| f.path == "JJ-COMMIT-DESCRIPTION")
+    );
+    let eager_shared = eager_diff
+        .files
+        .iter()
+        .find(|f| f.path == "src/shared.txt")
+        .unwrap();
+    assert!(eager_shared.chunks_loaded);
+    assert_eq!(
+        eager_shared.conflict_state,
+        Some(FileConflictState::Resolved)
+    );
+
+    // 4. `ignoreRebase=false` includes unrelated upstream files and clears `rebase_ignored`.
+    let full_diff: JjDiffResponse = client
+        .get(format!(
+            "{}/api/jj/diff?target={v3_resolved}&base={v1_commit}&ignoreRebase=false",
+            server.url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(full_diff.is_rebase_diff);
+    assert!(!full_diff.rebase_ignored);
+    assert!(!full_diff.rebase_conflict);
+    assert!(
+        full_diff.files.iter().any(|f| f.path == "src/upstream.txt"),
+        "ignoreRebase=false must include upstream-only changes"
+    );
+
+    server.shutdown();
+    server.wait().await.unwrap();
+
+    // 5. Cold `get_diff_file` on a fresh server preserves `conflict_state` via `jj interdiff --types`
+    //    and rejects the synthetic `JJ-COMMIT-DESCRIPTION` path with 404.
+    let cold_server = start_server(
+        ServerConfig::new(root.to_path_buf())
+            .with_port(Some(0))
+            .with_keep_alive(true)
+            .with_quiet(true),
+    )
+    .await
+    .unwrap();
+    let cold_file: DiffFile = client
+        .get(format!(
+            "{}/api/jj/diff/file?target={v3_resolved}&base={v1_commit}&ignoreRebase=true&path=src/shared.txt",
+            cold_server.url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(cold_file.chunks_loaded);
+    assert_eq!(cold_file.conflict_state, Some(FileConflictState::Resolved));
+
+    let cold_desc_resp = client
+        .get(format!(
+            "{}/api/jj/diff/file?target={v3_resolved}&base={v1_commit}&ignoreRebase=true&path=JJ-COMMIT-DESCRIPTION",
+            cold_server.url
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cold_desc_resp.status(), StatusCode::NOT_FOUND);
+
+    cold_server.shutdown();
+    cold_server.wait().await.unwrap();
+}
+
+/// Verifies an unresolved conflicted rebase never inherits `clean_rebase_approved` from an
+/// approved revision, and parent diffs + blobs expose `Unresolved` conflict state and snapshot markers.
+#[tokio::test]
+async fn jj_unresolved_conflicted_rebase_blocks_clean_approval_and_marks_unresolved() {
+    let repo = setup_jj_test_repo();
+    let root = repo.path();
+
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/conflict.txt"), "base\n").unwrap();
+    run_jj_test(root, &["describe", "-m", "base"]);
+    let base_commit = run_jj_test(root, &["log", "-r", "@", "--no-graph", "-T", "commit_id"]);
+
+    run_jj_test(root, &["new", "-m", "feat: edit conflict file"]);
+    fs::write(root.join("src/conflict.txt"), "feature\n").unwrap();
+    let change_id = run_jj_test(root, &["log", "-r", "@", "--no-graph", "-T", "change_id"]);
+    let v1_commit = run_jj_test(root, &["log", "-r", "@", "--no-graph", "-T", "commit_id"]);
+
+    run_jj_test(root, &["new", &base_commit, "-m", "upstream: conflict"]);
+    fs::write(root.join("src/conflict.txt"), "upstream\n").unwrap();
+    let upstream_commit = run_jj_test(root, &["log", "-r", "@", "--no-graph", "-T", "commit_id"]);
+
+    run_jj_test(root, &["rebase", "-r", &change_id, "-d", &upstream_commit]);
+    let v2_conflicted = run_jj_test(
+        root,
+        &["log", "-r", &change_id, "--no-graph", "-T", "commit_id"],
+    );
+    assert_ne!(v1_commit, v2_conflicted);
+
+    let server = start_server(
+        ServerConfig::new(root.to_path_buf())
+            .with_port(Some(0))
+            .with_keep_alive(true)
+            .with_quiet(true),
+    )
+    .await
+    .unwrap();
+    let client = reqwest::Client::new();
+
+    // Approve V1 before inspecting evolog and change graph.
+    let approve_resp: ApproveCommitResponse = client
+        .post(format!("{}/api/jj/approve", server.url))
+        .json(&ApproveCommitRequest {
+            commit_id: v1_commit.clone(),
+            disapprove: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(approve_resp.approved);
+
+    // V2_conflicted must NOT receive `clean_rebase_approved` in evolog or change list.
+    let commits_resp: JjCommitsResponse = client
+        .get(format!("{}/api/jj/changes/{change_id}/commits", server.url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let v2_entry = commits_resp
+        .commits
+        .iter()
+        .find(|c| c.commit_id == v2_conflicted)
+        .expect("conflicted rebased commit must appear in evolog");
+    assert!(!v2_entry.approved);
+    assert!(
+        !v2_entry.clean_rebase_approved,
+        "conflicted rebase must never inherit clean_rebase_approved"
+    );
+
+    let changes_resp: JjChangesResponse = client
+        .get(format!("{}/api/jj/changes?query={change_id}", server.url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(changes_resp.changes.len(), 1);
+    assert!(changes_resp.changes[0].is_conflict);
+    assert!(!changes_resp.changes[0].clean_rebase_approved);
+
+    // Interdiff `V1 -> V2_conflicted` with `ignoreRebase=true` surfaces `rebase_conflict=true`
+    // even though `jj interdiff` itself is empty (no manual resolution edits yet).
+    let untouched_interdiff: JjDiffResponse = client
+        .get(format!(
+            "{}/api/jj/diff?target={v2_conflicted}&base={v1_commit}&ignoreRebase=true",
+            server.url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(untouched_interdiff.is_rebase_diff);
+    assert!(untouched_interdiff.rebase_ignored);
+    assert!(untouched_interdiff.rebase_conflict);
+    assert!(untouched_interdiff.is_empty);
+
+    // Parent diff on V2_conflicted marks `src/conflict.txt` as `Unresolved` with snapshot markers.
+    let parent_diff: JjDiffResponse = client
+        .get(format!("{}/api/jj/diff?target={v2_conflicted}", server.url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!parent_diff.is_rebase_diff);
+    assert!(!parent_diff.rebase_conflict);
+    let conflict_file = parent_diff
+        .files
+        .iter()
+        .find(|f| f.path == "src/conflict.txt")
+        .expect("conflicted file must appear in parent diff");
+    assert_eq!(
+        conflict_file.conflict_state,
+        Some(FileConflictState::Unresolved)
+    );
+    let diff_lines: Vec<&str> = conflict_file
+        .chunks
+        .iter()
+        .flat_map(|c| c.lines.iter().map(|l| l.content.as_str()))
+        .collect();
+    assert!(diff_lines.iter().any(|l| l.starts_with("<<<<<<<")));
+    assert!(diff_lines.iter().any(|l| l.starts_with("+++++++")));
+    assert!(diff_lines.iter().any(|l| l.starts_with("-------")));
+    assert!(diff_lines.iter().any(|l| l.starts_with(">>>>>>>")));
+
+    // Rebase onto a second conflicting upstream commit to produce `V2b_conflicted` and verify
+    // comparing two conflicted revisions reports `FileConflictState::BothConflicted` (`CC`).
+    run_jj_test(
+        root,
+        &["new", &upstream_commit, "-m", "upstream: conflict 2"],
+    );
+    fs::write(root.join("src/conflict.txt"), "upstream 2\n").unwrap();
+    let upstream2_commit = run_jj_test(root, &["log", "-r", "@", "--no-graph", "-T", "commit_id"]);
+    run_jj_test(root, &["rebase", "-r", &change_id, "-d", &upstream2_commit]);
+    let v2b_conflicted = run_jj_test(
+        root,
+        &["log", "-r", &change_id, "--no-graph", "-T", "commit_id"],
+    );
+    let both_conflicted_diff: JjDiffResponse = client
+        .get(format!(
+            "{}/api/jj/diff?target={v2b_conflicted}&base={v2_conflicted}&ignoreRebase=false",
+            server.url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cc_file = both_conflicted_diff
+        .files
+        .iter()
+        .find(|f| f.path == "src/conflict.txt")
+        .expect("file conflicted on both sides must appear in full diff");
+    assert_eq!(
+        cc_file.conflict_state,
+        Some(FileConflictState::BothConflicted)
+    );
+
+    // Blob endpoint also forces snapshot conflict markers.
+    let blob_text = client
+        .get(format!(
+            "{}/api/blob/src/conflict.txt?ref={v2_conflicted}",
+            server.url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(blob_text.contains("<<<<<<<"));
+    assert!(blob_text.contains("+++++++"));
+    assert!(blob_text.contains("-------"));
+    assert!(blob_text.contains(">>>>>>>"));
+
+    server.shutdown();
+    server.wait().await.unwrap();
+
+    // Cold `get_diff_file` on parent diff of V2_conflicted also reports `Unresolved`.
+    let cold_server = start_server(
+        ServerConfig::new(root.to_path_buf())
+            .with_port(Some(0))
+            .with_keep_alive(true)
+            .with_quiet(true),
+    )
+    .await
+    .unwrap();
+    let cold_file: DiffFile = client
+        .get(format!(
+            "{}/api/jj/diff/file?target={v2_conflicted}&path=src/conflict.txt",
+            cold_server.url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        cold_file.conflict_state,
+        Some(FileConflictState::Unresolved)
+    );
+
+    cold_server.shutdown();
+    cold_server.wait().await.unwrap();
+}
+
+/// Verifies multi-parent merge commits support rebase isolation via `jj interdiff` and carry
+/// `clean_rebase_approved` across clean merge rebases.
+#[tokio::test]
+async fn jj_multi_parent_merge_commit_rebase_isolation_and_clean_approval() {
+    let repo = setup_jj_test_repo();
+    let root = repo.path();
+
+    fs::write(root.join("base.txt"), "base\n").unwrap();
+    run_jj_test(root, &["describe", "-m", "root base"]);
+    let root_commit = run_jj_test(root, &["log", "-r", "@", "--no-graph", "-T", "commit_id"]);
+
+    run_jj_test(root, &["new", &root_commit, "-m", "branch A"]);
+    fs::write(root.join("a.txt"), "a1\n").unwrap();
+    let a1_commit = run_jj_test(root, &["log", "-r", "@", "--no-graph", "-T", "commit_id"]);
+
+    run_jj_test(root, &["new", &root_commit, "-m", "branch B"]);
+    fs::write(root.join("b.txt"), "b1\n").unwrap();
+    let b1_commit = run_jj_test(root, &["log", "-r", "@", "--no-graph", "-T", "commit_id"]);
+
+    // Merge commit M_old with 2 parents `(a1, b1)`.
+    run_jj_test(root, &["new", &a1_commit, &b1_commit, "-m", "merge M"]);
+    fs::write(root.join("merge.txt"), "v1\n").unwrap();
+    let m_change_id = run_jj_test(root, &["log", "-r", "@", "--no-graph", "-T", "change_id"]);
+    let m_old = run_jj_test(root, &["log", "-r", "@", "--no-graph", "-T", "commit_id"]);
+
+    // Advance branch A with an unrelated file, then rebase M onto `(a2, b1)`.
+    run_jj_test(root, &["new", &a1_commit, "-m", "branch A2"]);
+    fs::write(root.join("upstream_a.txt"), "up\n").unwrap();
+    let a2_commit = run_jj_test(root, &["log", "-r", "@", "--no-graph", "-T", "commit_id"]);
+
+    run_jj_test(
+        root,
+        &[
+            "rebase",
+            "-r",
+            &m_change_id,
+            "-d",
+            &a2_commit,
+            "-d",
+            &b1_commit,
+        ],
+    );
+    let m_rebased = run_jj_test(
+        root,
+        &["log", "-r", &m_change_id, "--no-graph", "-T", "commit_id"],
+    );
+
+    // Edit `merge.txt` on the rebased merge commit to produce `M_new`.
+    run_jj_test(root, &["edit", &m_change_id]);
+    fs::write(root.join("merge.txt"), "v2\n").unwrap();
+    run_jj_test(root, &["status"]);
+    let m_new = run_jj_test(
+        root,
+        &["log", "-r", &m_change_id, "--no-graph", "-T", "commit_id"],
+    );
+
+    let server = start_server(
+        ServerConfig::new(root.to_path_buf())
+            .with_port(Some(0))
+            .with_keep_alive(true)
+            .with_quiet(true),
+    )
+    .await
+    .unwrap();
+    let client = reqwest::Client::new();
+
+    // Approving `M_old` carries `clean_rebase_approved` onto `M_rebased`, but not `M_new`.
+    let approve_resp: ApproveCommitResponse = client
+        .post(format!("{}/api/jj/approve", server.url))
+        .json(&ApproveCommitRequest {
+            commit_id: m_old.clone(),
+            disapprove: false,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(approve_resp.approved);
+
+    let commits_resp: JjCommitsResponse = client
+        .get(format!(
+            "{}/api/jj/changes/{m_change_id}/commits",
+            server.url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rebased_entry = commits_resp
+        .commits
+        .iter()
+        .find(|c| c.commit_id == m_rebased)
+        .expect("rebased merge commit must appear in evolog");
+    assert!(rebased_entry.clean_rebase_approved);
+    let new_entry = commits_resp
+        .commits
+        .iter()
+        .find(|c| c.commit_id == m_new)
+        .expect("edited merge commit must appear in evolog");
+    assert!(!new_entry.clean_rebase_approved);
+
+    // Rebase-isolated interdiff `M_old -> M_new` hides `upstream_a.txt` and shows only `merge.txt`.
+    let isolated: JjDiffResponse = client
+        .get(format!(
+            "{}/api/jj/diff?target={m_new}&base={m_old}&ignoreRebase=true",
+            server.url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(isolated.is_rebase_diff);
+    assert!(isolated.rebase_ignored);
+    assert!(!isolated.rebase_conflict);
+    assert!(!isolated.files.iter().any(|f| f.path == "upstream_a.txt"));
+    assert!(isolated.files.iter().any(|f| f.path == "merge.txt"));
+
+    // With `ignoreRebase=false`, `upstream_a.txt` is shown alongside `merge.txt`.
+    let full: JjDiffResponse = client
+        .get(format!(
+            "{}/api/jj/diff?target={m_new}&base={m_old}&ignoreRebase=false",
+            server.url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(full.is_rebase_diff);
+    assert!(!full.rebase_ignored);
+    assert!(full.files.iter().any(|f| f.path == "upstream_a.txt"));
+    assert!(full.files.iter().any(|f| f.path == "merge.txt"));
+
+    server.shutdown();
+    server.wait().await.unwrap();
 }

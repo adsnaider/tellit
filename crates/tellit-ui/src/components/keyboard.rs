@@ -721,6 +721,7 @@ mod tests {
                 lines,
             }],
             chunks_loaded: true,
+            conflict_state: None,
         }
     }
 
@@ -747,6 +748,7 @@ mod tests {
                     ],
                 }],
                 chunks_loaded: true,
+                conflict_state: None,
             },
             DiffFile {
                 path: String::from("b.rs"),
@@ -764,6 +766,7 @@ mod tests {
                     lines: alloc::vec![mk_line(DiffLineKind::Add, None, Some(1))],
                 }],
                 chunks_loaded: true,
+                conflict_state: None,
             },
         ];
 
@@ -895,6 +898,7 @@ mod tests {
             is_generated: false,
             chunks: Vec::new(),
             chunks_loaded: false,
+            conflict_state: None,
         };
 
         let files = alloc::vec![
@@ -1029,6 +1033,7 @@ mod tests {
                 },
             ],
             chunks_loaded: true,
+            conflict_state: None,
         };
 
         // Initial next/prev land on first and last hunk starts respectively.
@@ -1090,6 +1095,7 @@ mod tests {
                 },
             ],
             chunks_loaded: true,
+            conflict_state: None,
         };
         assert_eq!(
             step_full_mode_hunk_line(&deleted, None, NavigationDirection::Next),
@@ -1114,6 +1120,7 @@ mod tests {
             is_generated: false,
             chunks: Vec::new(),
             chunks_loaded: true,
+            conflict_state: None,
         };
         assert_eq!(
             step_full_mode_hunk_line(&empty, None, NavigationDirection::Next),

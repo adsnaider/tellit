@@ -1140,6 +1140,7 @@ mod tests {
                 ],
             }],
             chunks_loaded: true,
+            conflict_state: None,
         };
 
         let from_desc =

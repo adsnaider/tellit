@@ -624,6 +624,7 @@ mod tests {
             is_generated: true,
             chunks: Vec::new(),
             chunks_loaded: true,
+            conflict_state: None,
         };
         let entry = FileTreeEntry::from(&diff_file);
         assert_eq!(entry.path, "src/main.rs");

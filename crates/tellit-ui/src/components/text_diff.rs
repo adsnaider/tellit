@@ -4076,6 +4076,7 @@ mod tests {
                 ],
             }],
             chunks_loaded: true,
+            conflict_state: None,
         });
 
         assert_eq!(
@@ -4170,6 +4171,7 @@ mod tests {
                 ],
             }],
             chunks_loaded: true,
+            conflict_state: None,
         });
         let merged = merge_chunks_for_file(&file, None);
 
@@ -4516,6 +4518,7 @@ mod tests {
                 lines: added_lines,
             }],
             chunks_loaded: true,
+            conflict_state: None,
         });
         let added_merged = merge_chunks_for_file(&added_file, None);
 
@@ -4587,6 +4590,7 @@ mod tests {
                 lines: mod_lines,
             }],
             chunks_loaded: true,
+            conflict_state: None,
         });
         let exp = FileExpandedState {
             new_total_lines: Some(800),
@@ -4680,6 +4684,7 @@ mod tests {
                 lines: alloc::vec![mk_line(DiffLineKind::Add, None, Some(51), "added")],
             }],
             chunks_loaded: true,
+            conflict_state: None,
         });
         let mut exp = FileExpandedState {
             new_total_lines: Some(120),
@@ -4758,6 +4763,7 @@ mod tests {
                 },
             ],
             chunks_loaded: true,
+            conflict_state: None,
         });
         let mut exp = FileExpandedState {
             new_total_lines: Some(960),
@@ -5046,6 +5052,7 @@ mod tests {
             is_generated: false,
             chunks: Vec::new(),
             chunks_loaded: true,
+            conflict_state: None,
         };
         let modified = DiffFile {
             path: String::from("src/lib.rs"),
@@ -5056,6 +5063,7 @@ mod tests {
             is_generated: false,
             chunks: Vec::new(),
             chunks_loaded: true,
+            conflict_state: None,
         };
 
         assert_eq!(

@@ -622,6 +622,7 @@ mod tests {
                 ],
             }],
             chunks_loaded: true,
+            conflict_state: None,
         };
         let full_desc = "feat: full title\n\nBody paragraph\n\ntail context\nupdated footer\n";
         assert_eq!(

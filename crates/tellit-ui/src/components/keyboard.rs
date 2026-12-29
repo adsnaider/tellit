@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use core::borrow::Borrow;
 use std::collections::HashSet;
 
-use tellit_types::{CommentSide, DiffFile, DiffLineKind, FileStatus};
+use tellit_types::{CommentSide, ConflictBlock, DiffChunk, DiffFile, DiffLineKind, FileStatus};
 use wasm_bindgen::JsCast;
 use web_sys::{HtmlElement, KeyboardEvent, ScrollIntoViewOptions, ScrollLogicalPosition};
 
@@ -94,32 +94,85 @@ pub fn scroll_to_element_id(element_id: &str, block: ScrollLogicalPosition) -> b
     true
 }
 
+fn conflict_at_line(chunk: &DiffChunk, line_index: usize) -> Option<(usize, &ConflictBlock)> {
+    if chunk.conflicts.is_empty() {
+        return None;
+    }
+    let idx = chunk
+        .conflicts
+        .partition_point(|b| b.line_end <= line_index);
+    let block = chunk.conflicts.get(idx)?;
+    (line_index >= block.line_start).then_some((idx, block))
+}
+
+fn is_resolved_conflict_line(block: &ConflictBlock, line_index: usize) -> bool {
+    block
+        .resolved
+        .as_ref()
+        .is_some_and(|lines| lines.iter().any(|l| l.orig_line_idx == line_index))
+}
+
+fn is_conflict_primary_stop(block: &ConflictBlock, line_index: usize) -> bool {
+    match block.resolved.as_deref() {
+        Some([first, ..]) => line_index == first.orig_line_idx,
+        Some([]) | None => line_index == block.line_start,
+    }
+}
+
+/// Returns `true` when `pos` points to a real, commentable diff line (rather than a synthetic
+/// conflict marker row inside an unresolved or shadowed conflict span).
+#[must_use]
+pub fn is_cursor_commentable<F: Borrow<DiffFile>>(pos: CursorPosition, files: &[F]) -> bool {
+    let Some(chunk) = files
+        .get(pos.file_index)
+        .and_then(|f| f.borrow().chunks.get(pos.chunk_index))
+    else {
+        return false;
+    };
+    if let Some((_, block)) = conflict_at_line(chunk, pos.line_index) {
+        return pos.side == CommentSide::New && is_resolved_conflict_line(block, pos.line_index);
+    }
+    chunk.lines.get(pos.line_index).is_some()
+}
+
 /// Adjusts `pos.side` when a split-pane row only has content on the opposite side.
 #[must_use]
 pub fn normalize_cursor_side<F: Borrow<DiffFile>>(
     mut pos: CursorPosition,
     files: &[F],
 ) -> CursorPosition {
-    if let Some(line) = files
+    if let Some(chunk) = files
         .get(pos.file_index)
         .and_then(|f| f.borrow().chunks.get(pos.chunk_index))
-        .and_then(|c| c.lines.get(pos.line_index))
     {
-        match line.kind {
-            DiffLineKind::Add => pos.side = CommentSide::New,
-            DiffLineKind::Delete => pos.side = CommentSide::Old,
-            DiffLineKind::Context => {}
+        if let Some((_, block)) = conflict_at_line(chunk, pos.line_index) {
+            if is_resolved_conflict_line(block, pos.line_index) {
+                pos.side = CommentSide::New;
+            }
+            return pos;
+        }
+        if let Some(line) = chunk.lines.get(pos.line_index) {
+            match line.kind {
+                DiffLineKind::Add => pos.side = CommentSide::New,
+                DiffLineKind::Delete => pos.side = CommentSide::Old,
+                DiffLineKind::Context => {}
+            }
         }
     }
     pos
 }
 
 fn has_content_on_side<F: Borrow<DiffFile>>(pos: CursorPosition, files: &[F]) -> bool {
-    let Some(line) = files
+    let Some(chunk) = files
         .get(pos.file_index)
         .and_then(|f| f.borrow().chunks.get(pos.chunk_index))
-        .and_then(|c| c.lines.get(pos.line_index))
     else {
+        return false;
+    };
+    if let Some((_, block)) = conflict_at_line(chunk, pos.line_index) {
+        return pos.side == CommentSide::New && is_resolved_conflict_line(block, pos.line_index);
+    }
+    let Some(line) = chunk.lines.get(pos.line_index) else {
         return false;
     };
     match pos.side {
@@ -326,6 +379,18 @@ fn matches_target<F: Borrow<DiffFile>>(
             if is_unhydrated_navigable_file(file) {
                 return pos.chunk_index == 0 && pos.line_index == 0;
             }
+            let Some(chunk) = file.chunks.get(pos.chunk_index) else {
+                return false;
+            };
+            if let Some((_, block)) = conflict_at_line(chunk, pos.line_index) {
+                return match block.resolved.as_deref() {
+                    Some(resolved) if !resolved.is_empty() => {
+                        is_resolved_conflict_line(block, pos.line_index)
+                            && (mode == DiffViewMode::Unified || pos.side == CommentSide::New)
+                    }
+                    _ => pos.line_index == block.line_start,
+                };
+            }
             mode == DiffViewMode::Unified || has_content_on_side(pos, files)
         }
         NavigationTarget::Chunk => {
@@ -338,6 +403,9 @@ fn matches_target<F: Borrow<DiffFile>>(
             let Some(chunk) = file.chunks.get(pos.chunk_index) else {
                 return false;
             };
+            if let Some((_, block)) = conflict_at_line(chunk, pos.line_index) {
+                return is_conflict_primary_stop(block, pos.line_index);
+            }
             let Some(line) = chunk.lines.get(pos.line_index) else {
                 return false;
             };
@@ -345,6 +413,7 @@ fn matches_target<F: Borrow<DiffFile>>(
                 return false;
             }
             pos.line_index == 0
+                || conflict_at_line(chunk, pos.line_index - 1).is_some()
                 || chunk
                     .lines
                     .get(pos.line_index - 1)
@@ -524,13 +593,13 @@ pub fn switch_split_side<F: Borrow<DiffFile>>(
     side: CommentSide,
     files: &[F],
 ) -> CursorPosition {
-    let Some(lines) = files
+    let Some(chunk) = files
         .get(cursor.file_index)
         .and_then(|f| f.borrow().chunks.get(cursor.chunk_index))
-        .map(|c| c.lines.as_slice())
     else {
         return cursor;
     };
+    let lines = chunk.lines.as_slice();
     let Some(cur_line) = lines.get(cursor.line_index) else {
         return cursor;
     };
@@ -538,6 +607,7 @@ pub fn switch_split_side<F: Borrow<DiffFile>>(
     if side == CommentSide::Old
         && cur_line.kind == DiffLineKind::Add
         && let Some(prev_idx) = cursor.line_index.checked_sub(1)
+        && conflict_at_line(chunk, prev_idx).is_none()
         && lines
             .get(prev_idx)
             .is_some_and(|l| l.kind == DiffLineKind::Delete)
@@ -551,6 +621,7 @@ pub fn switch_split_side<F: Borrow<DiffFile>>(
 
     if side == CommentSide::New
         && cur_line.kind == DiffLineKind::Delete
+        && conflict_at_line(chunk, cursor.line_index + 1).is_none()
         && lines
             .get(cursor.line_index + 1)
             .is_some_and(|l| l.kind == DiffLineKind::Add)
@@ -599,10 +670,23 @@ pub fn cursor_scroll_id<F: Borrow<DiffFile>>(
     mode: DiffViewMode,
 ) -> Option<String> {
     let file = files.get(pos.file_index)?.borrow();
-    let line = file
-        .chunks
-        .get(pos.chunk_index)
-        .and_then(|c| c.lines.get(pos.line_index))?;
+    let chunk = file.chunks.get(pos.chunk_index)?;
+    if let Some((conflict_idx, block)) = conflict_at_line(chunk, pos.line_index) {
+        if is_resolved_conflict_line(block, pos.line_index) {
+            return Some(state::diff_line_element_id(
+                &file.path,
+                pos.chunk_index,
+                pos.line_index,
+                CommentSide::New,
+            ));
+        }
+        return Some(state::conflict_block_element_id(
+            &file.path,
+            pos.chunk_index,
+            conflict_idx,
+        ));
+    }
+    let line = chunk.lines.get(pos.line_index)?;
     let side = if mode == DiffViewMode::Unified {
         if line.kind == DiffLineKind::Delete {
             CommentSide::Old
@@ -620,15 +704,33 @@ pub fn cursor_scroll_id<F: Borrow<DiffFile>>(
     ))
 }
 
+fn full_conflict_span_containing(line: u32, conflict_ranges: &[(u32, u32)]) -> Option<(u32, u32)> {
+    if line == 0 || conflict_ranges.is_empty() {
+        return None;
+    }
+    let idx = conflict_ranges.partition_point(|&(_, end)| end < line);
+    let &(start, end) = conflict_ranges.get(idx)?;
+    (line >= start && line <= end).then_some((start, end))
+}
+
+/// Returns `true` when 1-based `line_number` lies inside any parsed full-file conflict span.
+#[must_use]
+pub fn is_full_line_in_conflict(line_number: u32, conflict_ranges: &[(u32, u32)]) -> bool {
+    full_conflict_span_containing(line_number, conflict_ranges).is_some()
+}
+
 /// Steps to the next or previous diff hunk start line inside `file` when viewing in `Full` mode.
 ///
 /// Uses `chunk.old_start` for [`FileStatus::Deleted`] files and `chunk.new_start` otherwise
-/// (clamping pure-deletion `0` anchors to `1`), wrapping cleanly around the file's hunks.
+/// (clamping pure-deletion `0` anchors to `1`), snapping any hunk anchor inside a conflict span to
+/// that conflict's starting line and advancing past the current conflict span so navigation never
+/// stalls on a conflict card.
 #[must_use]
 pub fn step_full_mode_hunk_line(
     file: &DiffFile,
     current_line: Option<u32>,
     dir: NavigationDirection,
+    conflict_ranges: &[(u32, u32)],
 ) -> Option<u32> {
     if file.chunks.is_empty() {
         return None;
@@ -642,8 +744,10 @@ pub fn step_full_mode_hunk_line(
                 chunk.old_start
             } else {
                 chunk.new_start
-            };
-            raw.max(1)
+            }
+            .max(1);
+            full_conflict_span_containing(raw, conflict_ranges)
+                .map_or(raw, |(span_start, _)| span_start)
         })
         .collect();
     starts.sort_unstable();
@@ -652,7 +756,12 @@ pub fn step_full_mode_hunk_line(
         return None;
     }
 
-    match (dir, current_line) {
+    let effective_cur = current_line.map(|cur| {
+        full_conflict_span_containing(cur, conflict_ranges)
+            .map_or(cur, |(span_start, _)| span_start)
+    });
+
+    match (dir, effective_cur) {
         (NavigationDirection::Next, None) => starts.first().copied(),
         (NavigationDirection::Prev, None) => starts.last().copied(),
         (NavigationDirection::Next, Some(cur)) => starts
@@ -669,21 +778,57 @@ pub fn step_full_mode_hunk_line(
     }
 }
 
-/// Steps line-by-line within `1..=total_lines` when navigating a full-file code view with `j`/`k`.
+/// Steps line-by-line within `1..=total_lines` when navigating a full-file code view with `j`/`k`,
+/// treating each conflict span in `conflict_ranges` as a single atomic stop at its `start_line`.
 #[must_use]
 pub fn step_full_mode_line(
     total_lines: u32,
     current_line: Option<u32>,
     dir: NavigationDirection,
+    conflict_ranges: &[(u32, u32)],
 ) -> Option<u32> {
     if total_lines == 0 {
         return None;
     }
+    let snap_to_stop = |line: u32| -> u32 {
+        let clamped = line.clamp(1, total_lines);
+        full_conflict_span_containing(clamped, conflict_ranges)
+            .map_or(clamped, |(span_start, _)| span_start.max(1))
+    };
+
     match (dir, current_line) {
-        (NavigationDirection::Next, None) => Some(1),
-        (NavigationDirection::Prev, None) => Some(total_lines),
-        (NavigationDirection::Next, Some(cur)) => Some(cur.saturating_add(1).min(total_lines)),
-        (NavigationDirection::Prev, Some(cur)) => Some(cur.saturating_sub(1).max(1)),
+        (NavigationDirection::Next, None) => Some(snap_to_stop(1)),
+        (NavigationDirection::Prev, None) => Some(snap_to_stop(total_lines)),
+        (NavigationDirection::Next, Some(cur)) => {
+            if let Some((span_start, span_end)) =
+                full_conflict_span_containing(cur, conflict_ranges)
+            {
+                if span_end >= total_lines {
+                    Some(span_start.max(1))
+                } else {
+                    Some(snap_to_stop(span_end.saturating_add(1)))
+                }
+            } else if cur >= total_lines {
+                Some(snap_to_stop(total_lines))
+            } else {
+                Some(snap_to_stop(cur.saturating_add(1)))
+            }
+        }
+        (NavigationDirection::Prev, Some(cur)) => {
+            if let Some((span_start, _)) = full_conflict_span_containing(cur, conflict_ranges) {
+                if cur > span_start {
+                    Some(span_start.max(1))
+                } else if span_start <= 1 {
+                    Some(1)
+                } else {
+                    Some(snap_to_stop(span_start.saturating_sub(1)))
+                }
+            } else if cur <= 1 {
+                Some(snap_to_stop(1))
+            } else {
+                Some(snap_to_stop(cur.saturating_sub(1)))
+            }
+        }
     }
 }
 
@@ -1044,33 +1189,33 @@ mod tests {
 
         // Initial next/prev land on first and last hunk starts respectively.
         assert_eq!(
-            step_full_mode_hunk_line(&modified, None, NavigationDirection::Next),
+            step_full_mode_hunk_line(&modified, None, NavigationDirection::Next, &[]),
             Some(12)
         );
         assert_eq!(
-            step_full_mode_hunk_line(&modified, None, NavigationDirection::Prev),
+            step_full_mode_hunk_line(&modified, None, NavigationDirection::Prev, &[]),
             Some(210)
         );
         // Forward stepping advances and wraps back to 12.
         assert_eq!(
-            step_full_mode_hunk_line(&modified, Some(12), NavigationDirection::Next),
+            step_full_mode_hunk_line(&modified, Some(12), NavigationDirection::Next, &[]),
             Some(85)
         );
         assert_eq!(
-            step_full_mode_hunk_line(&modified, Some(90), NavigationDirection::Next),
+            step_full_mode_hunk_line(&modified, Some(90), NavigationDirection::Next, &[]),
             Some(210)
         );
         assert_eq!(
-            step_full_mode_hunk_line(&modified, Some(210), NavigationDirection::Next),
+            step_full_mode_hunk_line(&modified, Some(210), NavigationDirection::Next, &[]),
             Some(12)
         );
         // Backward stepping retreats and wraps back to 210.
         assert_eq!(
-            step_full_mode_hunk_line(&modified, Some(85), NavigationDirection::Prev),
+            step_full_mode_hunk_line(&modified, Some(85), NavigationDirection::Prev, &[]),
             Some(12)
         );
         assert_eq!(
-            step_full_mode_hunk_line(&modified, Some(12), NavigationDirection::Prev),
+            step_full_mode_hunk_line(&modified, Some(12), NavigationDirection::Prev, &[]),
             Some(210)
         );
 
@@ -1106,15 +1251,15 @@ mod tests {
             conflict_state: None,
         };
         assert_eq!(
-            step_full_mode_hunk_line(&deleted, None, NavigationDirection::Next),
+            step_full_mode_hunk_line(&deleted, None, NavigationDirection::Next, &[]),
             Some(5)
         );
         assert_eq!(
-            step_full_mode_hunk_line(&deleted, Some(5), NavigationDirection::Next),
+            step_full_mode_hunk_line(&deleted, Some(5), NavigationDirection::Next, &[]),
             Some(50)
         );
         assert_eq!(
-            step_full_mode_hunk_line(&deleted, Some(5), NavigationDirection::Prev),
+            step_full_mode_hunk_line(&deleted, Some(5), NavigationDirection::Prev, &[]),
             Some(50)
         );
 
@@ -1131,7 +1276,7 @@ mod tests {
             conflict_state: None,
         };
         assert_eq!(
-            step_full_mode_hunk_line(&empty, None, NavigationDirection::Next),
+            step_full_mode_hunk_line(&empty, None, NavigationDirection::Next, &[]),
             None
         );
     }
@@ -1140,32 +1285,360 @@ mod tests {
     #[test]
     fn step_full_mode_line_clamps_within_file_bounds() {
         assert_eq!(
-            step_full_mode_line(0, None, NavigationDirection::Next),
+            step_full_mode_line(0, None, NavigationDirection::Next, &[]),
             None
         );
         assert_eq!(
-            step_full_mode_line(10, None, NavigationDirection::Next),
+            step_full_mode_line(10, None, NavigationDirection::Next, &[]),
             Some(1)
         );
         assert_eq!(
-            step_full_mode_line(10, None, NavigationDirection::Prev),
+            step_full_mode_line(10, None, NavigationDirection::Prev, &[]),
             Some(10)
         );
         assert_eq!(
-            step_full_mode_line(10, Some(1), NavigationDirection::Prev),
+            step_full_mode_line(10, Some(1), NavigationDirection::Prev, &[]),
             Some(1)
         );
         assert_eq!(
-            step_full_mode_line(10, Some(1), NavigationDirection::Next),
+            step_full_mode_line(10, Some(1), NavigationDirection::Next, &[]),
             Some(2)
         );
         assert_eq!(
-            step_full_mode_line(10, Some(10), NavigationDirection::Next),
+            step_full_mode_line(10, Some(10), NavigationDirection::Next, &[]),
             Some(10)
         );
         assert_eq!(
-            step_full_mode_line(10, Some(10), NavigationDirection::Prev),
+            step_full_mode_line(10, Some(10), NavigationDirection::Prev, &[]),
             Some(9)
         );
+    }
+
+    /// Verifies Full-mode `j`/`k`/`n`/`p` navigation and commentability guard treat each
+    /// conflict span as an atomic stop across start-of-file, mid-file, adjacent, and EOF spans.
+    #[test]
+    fn full_mode_navigation_treats_conflict_spans_as_atomic_stops() {
+        // Start-of-file (1..=3), adjacent mid-file (5..=8, 9..=12), and end-of-file (15..=20).
+        let spans = [(1, 3), (5, 8), (9, 12), (15, 20)];
+        let total = 20;
+
+        // `is_full_line_in_conflict` guards `c` on every line inside a conflict span.
+        assert!(is_full_line_in_conflict(1, &spans));
+        assert!(is_full_line_in_conflict(3, &spans));
+        assert!(!is_full_line_in_conflict(4, &spans));
+        assert!(is_full_line_in_conflict(5, &spans));
+        assert!(is_full_line_in_conflict(12, &spans));
+        assert!(!is_full_line_in_conflict(13, &spans));
+        assert!(is_full_line_in_conflict(20, &spans));
+
+        // Initial Next / Prev land on start-of-file conflict (1) and EOF conflict start (15).
+        assert_eq!(
+            step_full_mode_line(total, None, NavigationDirection::Next, &spans),
+            Some(1)
+        );
+        assert_eq!(
+            step_full_mode_line(total, None, NavigationDirection::Prev, &spans),
+            Some(15)
+        );
+
+        // Forward stepping skips shadowed interiors and handles adjacent and EOF conflicts.
+        assert_eq!(
+            step_full_mode_line(total, Some(1), NavigationDirection::Next, &spans),
+            Some(4)
+        );
+        assert_eq!(
+            step_full_mode_line(total, Some(4), NavigationDirection::Next, &spans),
+            Some(5)
+        );
+        assert_eq!(
+            step_full_mode_line(total, Some(5), NavigationDirection::Next, &spans),
+            Some(9)
+        );
+        assert_eq!(
+            step_full_mode_line(total, Some(7), NavigationDirection::Next, &spans),
+            Some(9)
+        );
+        assert_eq!(
+            step_full_mode_line(total, Some(9), NavigationDirection::Next, &spans),
+            Some(13)
+        );
+        assert_eq!(
+            step_full_mode_line(total, Some(15), NavigationDirection::Next, &spans),
+            Some(15)
+        );
+
+        // Backward stepping lands on conflict start lines and clamps at start-of-file conflict.
+        assert_eq!(
+            step_full_mode_line(total, Some(15), NavigationDirection::Prev, &spans),
+            Some(14)
+        );
+        assert_eq!(
+            step_full_mode_line(total, Some(18), NavigationDirection::Prev, &spans),
+            Some(15)
+        );
+        assert_eq!(
+            step_full_mode_line(total, Some(13), NavigationDirection::Prev, &spans),
+            Some(9)
+        );
+        assert_eq!(
+            step_full_mode_line(total, Some(9), NavigationDirection::Prev, &spans),
+            Some(5)
+        );
+        assert_eq!(
+            step_full_mode_line(total, Some(5), NavigationDirection::Prev, &spans),
+            Some(4)
+        );
+        assert_eq!(
+            step_full_mode_line(total, Some(4), NavigationDirection::Prev, &spans),
+            Some(1)
+        );
+        assert_eq!(
+            step_full_mode_line(total, Some(1), NavigationDirection::Prev, &spans),
+            Some(1)
+        );
+
+        // `step_full_mode_hunk_line` snaps hunk anchors inside a conflict to `start_line` and
+        // advances cleanly without getting stuck when `current_line` is on or inside that span.
+        let file = DiffFile {
+            path: String::from("src/conflicted.rs"),
+            old_path: None,
+            status: FileStatus::Modified,
+            additions: 10,
+            deletions: 0,
+            is_generated: false,
+            chunks: alloc::vec![
+                DiffChunk {
+                    old_start: 6,
+                    old_lines: 2,
+                    new_start: 7, // inside conflict (5..=8) -> snaps to 5
+                    new_lines: 2,
+                    header: String::from("@@ -6,2 +7,2 @@"),
+                    lines: Vec::new(),
+                    conflicts: Vec::new(),
+                },
+                DiffChunk {
+                    old_start: 10,
+                    old_lines: 2,
+                    new_start: 11, // inside adjacent conflict (9..=12) -> snaps to 9
+                    new_lines: 2,
+                    header: String::from("@@ -10,2 +11,2 @@"),
+                    lines: Vec::new(),
+                    conflicts: Vec::new(),
+                },
+                DiffChunk {
+                    old_start: 13,
+                    old_lines: 1,
+                    new_start: 14, // normal line outside conflicts
+                    new_lines: 1,
+                    header: String::from("@@ -13,1 +14,1 @@"),
+                    lines: Vec::new(),
+                    conflicts: Vec::new(),
+                },
+            ],
+            chunks_loaded: true,
+            conflict_state: Some(tellit_types::FileConflictState::Unresolved),
+        };
+
+        assert_eq!(
+            step_full_mode_hunk_line(&file, None, NavigationDirection::Next, &spans),
+            Some(5)
+        );
+        assert_eq!(
+            step_full_mode_hunk_line(&file, Some(5), NavigationDirection::Next, &spans),
+            Some(9)
+        );
+        assert_eq!(
+            step_full_mode_hunk_line(&file, Some(7), NavigationDirection::Next, &spans),
+            Some(9)
+        );
+        assert_eq!(
+            step_full_mode_hunk_line(&file, Some(9), NavigationDirection::Next, &spans),
+            Some(14)
+        );
+        assert_eq!(
+            step_full_mode_hunk_line(&file, Some(14), NavigationDirection::Prev, &spans),
+            Some(9)
+        );
+        assert_eq!(
+            step_full_mode_hunk_line(&file, Some(11), NavigationDirection::Prev, &spans),
+            Some(5)
+        );
+        assert_eq!(
+            step_full_mode_hunk_line(&file, Some(5), NavigationDirection::Prev, &spans),
+            Some(14)
+        );
+    }
+
+    /// Verifies keyboard line and chunk navigation skips shadowed conflict markers, lands on
+    /// resolved lines or unresolved conflict blocks, and avoids synthetic lines when switching sides.
+    #[test]
+    fn keyboard_navigation_skips_shadowed_conflict_lines_and_targets_blocks_or_resolved_rows() {
+        use tellit_types::{ConflictOutcome, ConflictResolvedLine, FileConflictState};
+
+        let resolved_file = DiffFile {
+            path: String::from("src/resolved.rs"),
+            old_path: None,
+            status: FileStatus::Modified,
+            additions: 2,
+            deletions: 4,
+            is_generated: false,
+            chunks: alloc::vec![DiffChunk {
+                old_start: 1,
+                old_lines: 6,
+                new_start: 1,
+                new_lines: 4,
+                header: String::from("@@ -1,6 +1,4 @@"),
+                lines: alloc::vec![
+                    mk_line(DiffLineKind::Context, Some(1), Some(1)),
+                    // Shadowed conflict lines: 1..7 (indices 1..5 are deleted markers/sides, 5..7 resolved adds)
+                    mk_line(DiffLineKind::Delete, Some(2), None),
+                    mk_line(DiffLineKind::Delete, Some(3), None),
+                    mk_line(DiffLineKind::Delete, Some(4), None),
+                    mk_line(DiffLineKind::Delete, Some(5), None),
+                    mk_line(DiffLineKind::Add, None, Some(2)),
+                    mk_line(DiffLineKind::Add, None, Some(3)),
+                    mk_line(DiffLineKind::Context, Some(6), Some(4)),
+                ],
+                conflicts: alloc::vec![ConflictBlock {
+                    line_start: 1,
+                    line_end: 7,
+                    conflict_index: 1,
+                    conflict_total: 1,
+                    outcome: ConflictOutcome::ManualMerge,
+                    sections: Vec::new(),
+                    resolved: Some(alloc::vec![
+                        ConflictResolvedLine {
+                            new_line_number: 2,
+                            orig_line_idx: 5,
+                            content: String::from("resolved 1"),
+                            syntax_spans: Vec::new(),
+                        },
+                        ConflictResolvedLine {
+                            new_line_number: 3,
+                            orig_line_idx: 6,
+                            content: String::from("resolved 2"),
+                            syntax_spans: Vec::new(),
+                        },
+                    ]),
+                }],
+            }],
+            chunks_loaded: true,
+            conflict_state: Some(FileConflictState::Resolved),
+        };
+
+        let unresolved_file = DiffFile {
+            path: String::from("src/unresolved.rs"),
+            old_path: None,
+            status: FileStatus::Modified,
+            additions: 3,
+            deletions: 0,
+            is_generated: false,
+            chunks: alloc::vec![DiffChunk {
+                old_start: 1,
+                old_lines: 2,
+                new_start: 1,
+                new_lines: 5,
+                header: String::from("@@ -1,2 +1,5 @@"),
+                lines: alloc::vec![
+                    mk_line(DiffLineKind::Context, Some(1), Some(1)),
+                    mk_line(DiffLineKind::Add, None, Some(2)),
+                    mk_line(DiffLineKind::Add, None, Some(3)),
+                    mk_line(DiffLineKind::Add, None, Some(4)),
+                    mk_line(DiffLineKind::Context, Some(2), Some(5)),
+                ],
+                conflicts: alloc::vec![ConflictBlock {
+                    line_start: 1,
+                    line_end: 4,
+                    conflict_index: 1,
+                    conflict_total: 1,
+                    outcome: ConflictOutcome::Unresolved,
+                    sections: Vec::new(),
+                    resolved: None,
+                }],
+            }],
+            chunks_loaded: true,
+            conflict_state: Some(FileConflictState::Unresolved),
+        };
+
+        let files = alloc::vec![resolved_file, unresolved_file];
+        let reviewed = HashSet::new();
+        let collapsed = HashSet::new();
+
+        // Stepping `j` from line 0 of resolved.rs skips shadowed lines 1..=4 and lands on resolved line 5.
+        let start = CursorPosition {
+            file_index: 0,
+            chunk_index: 0,
+            line_index: 0,
+            side: CommentSide::New,
+        };
+        let step1 = find_next_position(
+            Some(start),
+            NavigationDirection::Next,
+            NavigationTarget::Line,
+            &files,
+            DiffViewMode::Unified,
+            &reviewed,
+            &collapsed,
+        )
+        .unwrap();
+        assert_eq!(step1.line_index, 5);
+        assert_eq!(step1.side, CommentSide::New);
+        assert!(is_cursor_commentable(step1, &files));
+        assert_eq!(
+            cursor_scroll_id(step1, &files, DiffViewMode::Split).as_deref(),
+            Some("diffline-src_resolved_rs-0-5-new")
+        );
+
+        // Switching to Old side in Split mode from resolved line 5 must NOT jump into shadowed line 4.
+        let switched_old = switch_split_side(step1, CommentSide::Old, &files);
+        assert_eq!(switched_old.line_index, 7);
+        assert_eq!(switched_old.side, CommentSide::Old);
+
+        // Chunk jump (`n`) lands on resolved line 5, then directly on unresolved conflict block 1.
+        let chunk1 = find_next_position(
+            Some(start),
+            NavigationDirection::Next,
+            NavigationTarget::Chunk,
+            &files,
+            DiffViewMode::Split,
+            &reviewed,
+            &collapsed,
+        )
+        .unwrap();
+        assert_eq!(chunk1.file_index, 0);
+        assert_eq!(chunk1.line_index, 5);
+        assert_eq!(chunk1.side, CommentSide::New);
+
+        let chunk2 = find_next_position(
+            Some(chunk1),
+            NavigationDirection::Next,
+            NavigationTarget::Chunk,
+            &files,
+            DiffViewMode::Split,
+            &reviewed,
+            &collapsed,
+        )
+        .unwrap();
+        assert_eq!(chunk2.file_index, 1);
+        assert_eq!(chunk2.line_index, 1);
+        assert!(!is_cursor_commentable(chunk2, &files));
+        assert_eq!(
+            cursor_scroll_id(chunk2, &files, DiffViewMode::Split).as_deref(),
+            Some("conflict-src_unresolved_rs-0-0")
+        );
+
+        // Stepping `j` past unresolved conflict block 1 skips shadowed lines 2..=3 and lands on line 4.
+        let after_unresolved = find_next_position(
+            Some(chunk2),
+            NavigationDirection::Next,
+            NavigationTarget::Line,
+            &files,
+            DiffViewMode::Unified,
+            &reviewed,
+            &collapsed,
+        )
+        .unwrap();
+        assert_eq!(after_unresolved.file_index, 1);
+        assert_eq!(after_unresolved.line_index, 4);
     }
 }

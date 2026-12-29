@@ -77,6 +77,7 @@ use components::text_diff::expanded::{
 };
 use components::text_diff::full_view::{
     FullLinesLoadedEvent, build_commit_message_lines, extract_highlighted_slice_snippet,
+    find_cached_full_conflict_ranges, should_parse_full_view_conflicts,
 };
 use components::text_diff::word_highlight;
 use components::text_diff::{
@@ -4462,6 +4463,7 @@ pub fn App() -> impl IntoView {
                                                         commit_description=active_commit_description
                                                         content_mode=ctx.content_mode
                                                         diff_mode=ctx.diff_mode
+                                                        rebase_ignored=rebase_ignored
                                                         show_resolved_inline=ctx.show_resolved_inline
                                                         expanded_lines=ctx.expanded_lines
                                                         expand_loading=ctx.expand_loading
@@ -4486,6 +4488,7 @@ pub fn App() -> impl IntoView {
                                                         all_threads=scoped_comments
                                                         content_mode=ctx.content_mode
                                                         diff_mode=ctx.diff_mode
+                                                        rebase_ignored=rebase_ignored
                                                         show_resolved_inline=ctx.show_resolved_inline
                                                         expanded_lines=ctx.expanded_lines
                                                         expand_loading=ctx.expand_loading
@@ -5060,6 +5063,10 @@ fn handle_global_keydown(ctx: AppCtx, ev: &KeyboardEvent) {
             if content_mode == ContentViewMode::Full {
                 if let Some(fc) = ctx.full_cursor.get_untracked()
                     && let Some(file) = files.get(fc.file_index)
+                    && !keyboard::is_full_line_in_conflict(
+                        fc.line_number,
+                        &full_file_conflict_ranges(ctx, file),
+                    )
                     && let Some(slot) = ctx
                         .file_slot_map
                         .with_value(|map| map.get(&file.path).cloned())
@@ -5103,6 +5110,7 @@ fn handle_global_keydown(ctx: AppCtx, ev: &KeyboardEvent) {
                     }));
                 }
             } else if let Some(cur) = ctx.active_cursor.get_untracked()
+                && keyboard::is_cursor_commentable(cur, files)
                 && let Some(file) = files.get(cur.file_index)
                 && let Some(line) = file
                     .chunks
@@ -5254,6 +5262,38 @@ fn full_file_total_lines(ctx: AppCtx, file: &DiffFile) -> Option<u32> {
     })
 }
 
+fn full_file_conflict_ranges(ctx: AppCtx, file: &DiffFile) -> Vec<(u32, u32)> {
+    if file.path == route::COMMIT_MESSAGE_PATH {
+        return Vec::new();
+    }
+    let rebase_ignored = ctx
+        .diff_data
+        .with_untracked(|d| d.as_ref().is_some_and(|d| d.rebase_ignored));
+    if !should_parse_full_view_conflicts(file.status, file.conflict_state, rebase_ignored) {
+        return Vec::new();
+    }
+    let is_deleted = file.status == FileStatus::Deleted;
+    ctx.expanded_lines.with_untracked(|map| {
+        let Some(exp) = map.get(&file.path) else {
+            return Vec::new();
+        };
+        let (cached, total) = if is_deleted {
+            (
+                &exp.old_lines,
+                exp.old_total_lines
+                    .unwrap_or_else(|| exp.old_lines.cached_line_count()),
+            )
+        } else {
+            (
+                &exp.new_lines,
+                exp.new_total_lines
+                    .unwrap_or_else(|| exp.new_lines.cached_line_count()),
+            )
+        };
+        find_cached_full_conflict_ranges(cached, total)
+    })
+}
+
 fn apply_full_mode_cursor_step(
     ctx: AppCtx,
     file_index: usize,
@@ -5279,6 +5319,7 @@ fn apply_full_mode_cursor_step(
         .get_untracked()
         .filter(|fc| fc.file_index == file_index)
         .map(|fc| fc.line_number);
+    let conflict_ranges = full_file_conflict_ranges(ctx, file);
 
     let next_line = match target {
         NavigationTarget::Chunk => {
@@ -5293,10 +5334,12 @@ fn apply_full_mode_cursor_step(
                 enqueue_file_diff_fetch_priority(ctx, file.path.clone());
                 return;
             }
-            keyboard::step_full_mode_hunk_line(file, current_line, dir)
+            keyboard::step_full_mode_hunk_line(file, current_line, dir, &conflict_ranges)
                 .map(|ln| ln.min(total_lines))
         }
-        NavigationTarget::Line => keyboard::step_full_mode_line(total_lines, current_line, dir),
+        NavigationTarget::Line => {
+            keyboard::step_full_mode_line(total_lines, current_line, dir, &conflict_ranges)
+        }
         NavigationTarget::File => Some(1),
     };
     let Some(line_number) = next_line else {

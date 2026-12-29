@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 
 use tellit_types::DiffLineKind;
 
+use super::conflict::match_conflict_span_at;
 use super::expanded::MergedChunk;
 
 /// Single paired row for split (side-by-side) diff presentation referencing lines in [`MergedChunk`].
@@ -17,30 +18,54 @@ pub struct SideBySideRow {
     pub new_line_idx: Option<usize>,
 }
 
+/// Single renderable row in split (side-by-side) diff view, collapsing each parsed
+/// [`ConflictBlock`](tellit_types::ConflictBlock) into one atomic entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitRow {
+    /// Paired old/new code row referencing indices inside [`MergedChunk::lines`].
+    Line(SideBySideRow),
+    /// Atomic snapshot conflict block at `file.chunks[chunk_idx].conflicts[conflict_idx]`.
+    Conflict {
+        /// Index into [`tellit_types::DiffFile::chunks`].
+        chunk_idx: usize,
+        /// Index into [`tellit_types::DiffChunk::conflicts`].
+        conflict_idx: usize,
+    },
+}
+
 /// Pairs contiguous delete and add runs row-for-row across `chunk`, keeping context lines aligned
-/// across both panes.
+/// across both panes and collapsing each parsed conflict span into an atomic [`SplitRow::Conflict`].
 #[must_use]
-pub fn pair_side_by_side_rows(chunk: &MergedChunk) -> Vec<SideBySideRow> {
+pub fn pair_side_by_side_rows(chunk: &MergedChunk) -> Vec<SplitRow> {
     let total = chunk.lines.len();
     let mut rows = Vec::with_capacity(total);
     let mut i = 0usize;
 
     while i < total {
+        if let Some(span) = match_conflict_span_at(chunk, i) {
+            rows.push(SplitRow::Conflict {
+                chunk_idx: span.chunk_idx,
+                conflict_idx: span.conflict_idx,
+            });
+            i = span.merged_end_idx;
+            continue;
+        }
         let Some(line) = chunk.line(i) else {
             i += 1;
             continue;
         };
         match line.kind {
             DiffLineKind::Context => {
-                rows.push(SideBySideRow {
+                rows.push(SplitRow::Line(SideBySideRow {
                     old_line_idx: Some(i),
                     new_line_idx: Some(i),
-                });
+                }));
                 i += 1;
             }
             DiffLineKind::Delete => {
                 let del_start = i;
                 while i < total
+                    && match_conflict_span_at(chunk, i).is_none()
                     && chunk
                         .line(i)
                         .is_some_and(|l| l.kind == DiffLineKind::Delete)
@@ -50,7 +75,10 @@ pub fn pair_side_by_side_rows(chunk: &MergedChunk) -> Vec<SideBySideRow> {
                 let del_end = i;
 
                 let add_start = i;
-                while i < total && chunk.line(i).is_some_and(|l| l.kind == DiffLineKind::Add) {
+                while i < total
+                    && match_conflict_span_at(chunk, i).is_none()
+                    && chunk.line(i).is_some_and(|l| l.kind == DiffLineKind::Add)
+                {
                     i += 1;
                 }
                 let add_end = i;
@@ -62,17 +90,17 @@ pub fn pair_side_by_side_rows(chunk: &MergedChunk) -> Vec<SideBySideRow> {
                 for offset in 0..max_len {
                     let old_line_idx = (offset < del_len).then_some(del_start + offset);
                     let new_line_idx = (offset < add_len).then_some(add_start + offset);
-                    rows.push(SideBySideRow {
+                    rows.push(SplitRow::Line(SideBySideRow {
                         old_line_idx,
                         new_line_idx,
-                    });
+                    }));
                 }
             }
             DiffLineKind::Add => {
-                rows.push(SideBySideRow {
+                rows.push(SplitRow::Line(SideBySideRow {
                     old_line_idx: None,
                     new_line_idx: Some(i),
-                });
+                }));
                 i += 1;
             }
         }
@@ -150,13 +178,29 @@ mod tests {
         let paired = pair_side_by_side_rows(&chunk);
 
         assert_eq!(paired.len(), 4);
-        assert!(chunk.is_line_expanded(paired[0].old_line_idx.unwrap()));
-        assert!(chunk.is_line_expanded(paired[0].new_line_idx.unwrap()));
-        assert!(paired[1].old_line_idx.is_some() && paired[1].new_line_idx.is_some());
-        assert!(paired[2].old_line_idx.is_none() && paired[2].new_line_idx.is_some());
+        let row0 = match paired[0] {
+            SplitRow::Line(r) => r,
+            SplitRow::Conflict { .. } => panic!("expected regular line row"),
+        };
+        let row1 = match paired[1] {
+            SplitRow::Line(r) => r,
+            SplitRow::Conflict { .. } => panic!("expected regular line row"),
+        };
+        let row2 = match paired[2] {
+            SplitRow::Line(r) => r,
+            SplitRow::Conflict { .. } => panic!("expected regular line row"),
+        };
+        let row3 = match paired[3] {
+            SplitRow::Line(r) => r,
+            SplitRow::Conflict { .. } => panic!("expected regular line row"),
+        };
+        assert!(chunk.is_line_expanded(row0.old_line_idx.unwrap()));
+        assert!(chunk.is_line_expanded(row0.new_line_idx.unwrap()));
+        assert!(row1.old_line_idx.is_some() && row1.new_line_idx.is_some());
+        assert!(row2.old_line_idx.is_none() && row2.new_line_idx.is_some());
         assert_eq!(
             chunk
-                .line(paired[3].new_line_idx.unwrap())
+                .line(row3.new_line_idx.unwrap())
                 .unwrap()
                 .new_line_number,
             Some(4)
@@ -212,8 +256,95 @@ mod tests {
         let windowed = &all_paired[..150];
         assert_eq!(windowed.len(), 150);
         for (i, row) in windowed.iter().enumerate() {
-            assert_eq!(row.old_line_idx, Some(i));
-            assert_eq!(row.new_line_idx, Some(200 + i));
+            assert_eq!(
+                *row,
+                SplitRow::Line(SideBySideRow {
+                    old_line_idx: Some(i),
+                    new_line_idx: Some(200 + i),
+                })
+            );
         }
+    }
+
+    /// Verifies `pair_side_by_side_rows` flushes pending deletes before an atomic conflict row and
+    /// never pairs adjacent regular lines with conflict lines.
+    #[test]
+    fn flushes_pending_deletes_before_atomic_conflict_and_never_pairs_across_boundary() {
+        use tellit_types::{ConflictBlock, ConflictOutcome, FileConflictState};
+
+        let lines = alloc::vec![
+            mk(DiffLineKind::Delete, Some(1), None),
+            mk(DiffLineKind::Delete, Some(2), None),
+            // Conflict span: indices 2..5 (starts with Add / Delete markers)
+            mk(DiffLineKind::Add, None, Some(1)),
+            mk(DiffLineKind::Add, None, Some(2)),
+            mk(DiffLineKind::Add, None, Some(3)),
+            // Trailing regular add immediately after conflict
+            mk(DiffLineKind::Add, None, Some(4)),
+        ];
+        let file = Arc::new(DiffFile {
+            path: String::from("src/conflict.rs"),
+            old_path: None,
+            status: FileStatus::Modified,
+            additions: 4,
+            deletions: 2,
+            is_generated: false,
+            chunks: alloc::vec![DiffChunk {
+                old_start: 1,
+                old_lines: 2,
+                new_start: 1,
+                new_lines: 4,
+                header: String::from("@@ -1,2 +1,4 @@"),
+                lines,
+                conflicts: alloc::vec![ConflictBlock {
+                    line_start: 2,
+                    line_end: 5,
+                    conflict_index: 1,
+                    conflict_total: 1,
+                    outcome: ConflictOutcome::Unresolved,
+                    sections: Vec::new(),
+                    resolved: None,
+                }],
+            }],
+            chunks_loaded: true,
+            conflict_state: Some(FileConflictState::Unresolved),
+        });
+        let chunk = MergedChunk {
+            file,
+            old_start: 1,
+            old_lines: 2,
+            new_start: 1,
+            new_lines: 4,
+            header: String::from("@@ -1,2 +1,4 @@"),
+            lines: (0..6).map(|li| ChunkLineRef::Original(0, li)).collect(),
+            original_indices: alloc::vec![0],
+            hidden_lines_before: 0,
+            before_gap: None,
+            hidden_lines_after: Some(0),
+            after_gap: None,
+        };
+
+        let paired = pair_side_by_side_rows(&chunk);
+        assert_eq!(
+            paired,
+            alloc::vec![
+                SplitRow::Line(SideBySideRow {
+                    old_line_idx: Some(0),
+                    new_line_idx: None,
+                }),
+                SplitRow::Line(SideBySideRow {
+                    old_line_idx: Some(1),
+                    new_line_idx: None,
+                }),
+                SplitRow::Conflict {
+                    chunk_idx: 0,
+                    conflict_idx: 0,
+                },
+                SplitRow::Line(SideBySideRow {
+                    old_line_idx: None,
+                    new_line_idx: Some(5),
+                }),
+            ]
+        );
     }
 }

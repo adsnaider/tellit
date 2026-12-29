@@ -85,6 +85,7 @@ pub fn ChangeOverview(
     #[prop(into)] all_threads: Signal<Vec<JjCommentThread>>,
     #[prop(into)] content_mode: Signal<ContentViewMode>,
     #[prop(into)] diff_mode: Signal<DiffViewMode>,
+    #[prop(into)] rebase_ignored: Signal<bool>,
     #[prop(into)] show_resolved_inline: Signal<bool>,
     #[prop(into)] expanded_lines: Signal<ExpandedLinesMap>,
     #[prop(into)] expand_loading: Signal<bool>,
@@ -495,6 +496,7 @@ pub fn ChangeOverview(
                                                     collapsed_files=empty_collapsed
                                                     content_mode=content_mode
                                                     diff_mode=diff_mode
+                                                    rebase_ignored=rebase_ignored
                                                     show_resolved_inline=show_resolved_inline
                                                     expanded_lines=expanded_lines
                                                     expand_loading=expand_loading

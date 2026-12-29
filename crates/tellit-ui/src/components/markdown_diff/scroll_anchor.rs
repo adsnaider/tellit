@@ -9,8 +9,9 @@ use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
 use crate::components::markdown_diff::MarkdownRenderMode;
+use crate::components::text_diff::conflict::{UnifiedRow, build_unified_rows};
 use crate::components::text_diff::expanded::MergedChunk;
-use crate::components::text_diff::split::pair_side_by_side_rows;
+use crate::components::text_diff::split::{SplitRow, pair_side_by_side_rows};
 use crate::components::text_diff::{
     CHUNK_WINDOW_STEP_LINES, LARGE_FILE_WINDOW_THRESHOLD, align_window_limit_to_step,
 };
@@ -554,26 +555,68 @@ pub fn required_window_limit_for_line_with_limit(
     for mc in merged_chunks {
         if mode == DiffViewMode::Split {
             for row in pair_side_by_side_rows(mc) {
-                let new_ln = row
-                    .new_line_idx
-                    .and_then(|i| mc.line(i))
-                    .and_then(|l| l.new_line_number.or(l.old_line_number));
-                let old_ln = row
-                    .old_line_idx
-                    .and_then(|i| mc.line(i))
-                    .and_then(|l| l.old_line_number.or(l.new_line_number));
-                consider(new_ln.or(old_ln), row_idx);
-                if new_ln.is_some() && old_ln.is_some() {
-                    consider(old_ln, row_idx);
+                match row {
+                    SplitRow::Line(pair) => {
+                        let new_ln = pair
+                            .new_line_idx
+                            .and_then(|i| mc.line(i))
+                            .and_then(|l| l.new_line_number.or(l.old_line_number));
+                        let old_ln = pair
+                            .old_line_idx
+                            .and_then(|i| mc.line(i))
+                            .and_then(|l| l.old_line_number.or(l.new_line_number));
+                        consider(new_ln.or(old_ln), row_idx);
+                        if new_ln.is_some() && old_ln.is_some() {
+                            consider(old_ln, row_idx);
+                        }
+                    }
+                    SplitRow::Conflict {
+                        chunk_idx,
+                        conflict_idx,
+                    } => {
+                        if let Some(resolved) = mc
+                            .file
+                            .chunks
+                            .get(chunk_idx)
+                            .and_then(|c| c.conflicts.get(conflict_idx))
+                            .and_then(|b| b.resolved.as_ref())
+                        {
+                            for line in resolved {
+                                consider(Some(line.new_line_number), row_idx);
+                            }
+                        }
+                    }
                 }
                 row_idx += 1;
             }
         } else {
-            for line in mc.iter_lines() {
-                let primary = line.new_line_number.or(line.old_line_number);
-                consider(primary, row_idx);
-                if line.new_line_number.is_some() && line.old_line_number.is_some() {
-                    consider(line.old_line_number, row_idx);
+            for row in build_unified_rows(mc) {
+                match row {
+                    UnifiedRow::Line(line_idx) => {
+                        if let Some(line) = mc.line(line_idx) {
+                            let primary = line.new_line_number.or(line.old_line_number);
+                            consider(primary, row_idx);
+                            if line.new_line_number.is_some() && line.old_line_number.is_some() {
+                                consider(line.old_line_number, row_idx);
+                            }
+                        }
+                    }
+                    UnifiedRow::Conflict {
+                        chunk_idx,
+                        conflict_idx,
+                    } => {
+                        if let Some(resolved) = mc
+                            .file
+                            .chunks
+                            .get(chunk_idx)
+                            .and_then(|c| c.conflicts.get(conflict_idx))
+                            .and_then(|b| b.resolved.as_ref())
+                        {
+                            for line in resolved {
+                                consider(Some(line.new_line_number), row_idx);
+                            }
+                        }
+                    }
                 }
                 row_idx += 1;
             }
@@ -1608,5 +1651,111 @@ mod tests {
         assert_eq!(md_to_code.target.md_mode, MarkdownRenderMode::Code);
         assert_eq!(md_to_code.target.surface, ScrollSurface::CodeLines);
         assert_eq!(md_to_code.source_line, Some(90));
+    }
+
+    /// Verifies `required_window_limit_for_line_with_limit` widens progressive windows to reach
+    /// resolved target lines nested inside atomic `Conflict` rows in both Unified and Split modes.
+    #[test]
+    fn required_window_limit_matches_resolved_lines_inside_conflict_rows() {
+        use tellit_types::{
+            ConflictBlock, ConflictOutcome, ConflictResolvedLine, FileConflictState,
+        };
+
+        let mut lines: Vec<DiffLine> = (1..=350u32)
+            .map(|n| DiffLine {
+                kind: DiffLineKind::Context,
+                content: alloc::format!("ctx {n}"),
+                old_line_number: Some(n),
+                new_line_number: Some(n),
+                syntax_spans: Vec::new(),
+                word_diff: Vec::new(),
+            })
+            .collect();
+        let conflict_start = lines.len();
+        for offset in 0..8u32 {
+            lines.push(DiffLine {
+                kind: DiffLineKind::Delete,
+                content: String::from("conflict input"),
+                old_line_number: Some(351 + offset),
+                new_line_number: None,
+                syntax_spans: Vec::new(),
+                word_diff: Vec::new(),
+            });
+        }
+        let resolved_idx = lines.len();
+        lines.push(DiffLine {
+            kind: DiffLineKind::Add,
+            content: String::from("resolved line"),
+            old_line_number: None,
+            new_line_number: Some(351),
+            syntax_spans: Vec::new(),
+            word_diff: Vec::new(),
+        });
+        let conflict_end = lines.len();
+        for offset in 0..260u32 {
+            lines.push(DiffLine {
+                kind: DiffLineKind::Context,
+                content: String::from("tail"),
+                old_line_number: Some(359 + offset),
+                new_line_number: Some(352 + offset),
+                syntax_spans: Vec::new(),
+                word_diff: Vec::new(),
+            });
+        }
+
+        let file = Arc::new(DiffFile {
+            path: String::from("CONFLICT.md"),
+            old_path: None,
+            status: FileStatus::Modified,
+            additions: 1,
+            deletions: 8,
+            is_generated: false,
+            chunks: alloc::vec![DiffChunk {
+                old_start: 1,
+                old_lines: 618,
+                new_start: 1,
+                new_lines: 611,
+                header: String::from("@@ -1,618 +1,611 @@"),
+                lines,
+                conflicts: alloc::vec![ConflictBlock {
+                    line_start: conflict_start,
+                    line_end: conflict_end,
+                    conflict_index: 1,
+                    conflict_total: 1,
+                    outcome: ConflictOutcome::KeptUpstream,
+                    sections: Vec::new(),
+                    resolved: Some(alloc::vec![ConflictResolvedLine {
+                        new_line_number: 351,
+                        orig_line_idx: resolved_idx,
+                        content: String::from("resolved line"),
+                        syntax_spans: Vec::new(),
+                    }]),
+                }],
+            }],
+            chunks_loaded: true,
+            conflict_state: Some(FileConflictState::Resolved),
+        });
+        let chunks = crate::components::text_diff::expanded::merge_chunks_for_file(&file, None);
+
+        // Resolved line 351 sits in conflict row 350 (> initial 300-row window): both Unified and
+        // Split widen to 600 (350 + 100 lookahead = 450 -> aligned to 600).
+        assert_eq!(
+            required_window_limit_for_line(
+                &chunks,
+                DiffViewMode::Unified,
+                CHUNK_WINDOW_STEP_LINES,
+                351,
+            ),
+            Some(CHUNK_WINDOW_STEP_LINES * 2)
+        );
+        assert_eq!(
+            required_window_limit_for_line(
+                &chunks,
+                DiffViewMode::Split,
+                CHUNK_WINDOW_STEP_LINES,
+                351,
+            ),
+            Some(CHUNK_WINDOW_STEP_LINES * 2)
+        );
     }
 }

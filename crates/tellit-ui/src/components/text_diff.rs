@@ -2,6 +2,7 @@
 
 extern crate alloc;
 
+pub(crate) mod conflict;
 pub(crate) mod expanded;
 pub mod full_view;
 pub(crate) mod split;
@@ -40,6 +41,7 @@ use crate::components::markdown_diff::{MarkdownPreviewBody, MarkdownRenderMode};
 use crate::components::viewed_check::{ViewedCheckIndicator, ViewedCheckState};
 use crate::state::{self, AutoCollapseReason, ContentViewMode, DiffViewMode};
 
+use conflict::{ConflictBlockView, ConflictLayoutMode, UnifiedRow, build_unified_rows};
 use expanded::{
     DEFAULT_EXPAND_COUNT, ExpandEdge, ExpandedLinesMap, FileExpandedState, GapBounds, GapSlice,
     HiddenGap, MergedChunk, compute_auto_expand_plan, has_hidden_context, matches_surviving_gap,
@@ -48,7 +50,7 @@ use expanded::{
 use full_view::{
     FullCodeView, FullLinesLoadedEvent, build_commit_message_lines, extract_full_file_snippet,
 };
-use split::{SideBySideRow, pair_side_by_side_rows};
+use split::{SplitRow, pair_side_by_side_rows};
 use word_highlight::render_code_line;
 
 const COMMIT_MESSAGE_PATH: &str = "Commit Message";
@@ -154,6 +156,30 @@ pub fn next_progressive_window_limit(current_limit: usize, total_rows: usize) ->
     }
     let next = align_window_limit_to_step(current_limit.saturating_add(CHUNK_WINDOW_STEP_LINES));
     Some(next.min(total_rows))
+}
+
+/// Returns the next `visible_line_limit` advancing past both `current_limit` and `shown_lines`,
+/// snapped to a [`CHUNK_WINDOW_STEP_LINES`] multiple (clamped to `total_rows`).
+///
+/// Accounts for conflict blocks that snap `shown_lines` past the next step boundary so clicking
+/// "Show next" or scrolling the sentinel always makes forward progress while keeping progressive
+/// segments append-only.
+#[must_use]
+pub fn next_progressive_window_limit_from_shown(
+    current_limit: usize,
+    shown_lines: usize,
+    total_rows: usize,
+) -> Option<usize> {
+    if shown_lines >= total_rows || current_limit >= total_rows {
+        return None;
+    }
+    let shown_floor = (shown_lines / CHUNK_WINDOW_STEP_LINES) * CHUNK_WINDOW_STEP_LINES;
+    let base = current_limit.max(shown_floor);
+    let mut next = next_progressive_window_limit(base, total_rows)?;
+    if next <= shown_lines && shown_lines < total_rows {
+        next = next_progressive_window_limit(next, total_rows)?;
+    }
+    Some(next)
 }
 
 /// Partitions visible rows into append-only [`ChunkWindowSegment`] slices.
@@ -989,6 +1015,20 @@ enum ExpandFileButtonState {
 
 const MAX_AUTO_EXPAND_WINDOW_LIMIT: usize = 2_000;
 
+fn conflict_block_matches_new_line(
+    mc: &MergedChunk,
+    chunk_idx: usize,
+    conflict_idx: usize,
+    target_line: u32,
+) -> bool {
+    mc.file
+        .chunks
+        .get(chunk_idx)
+        .and_then(|c| c.conflicts.get(conflict_idx))
+        .and_then(|b| b.resolved.as_ref())
+        .is_some_and(|lines| lines.iter().any(|l| l.new_line_number == target_line))
+}
+
 fn required_window_limit_for_side_line(
     merged_chunks: &[MergedChunk],
     mode: DiffViewMode,
@@ -1005,15 +1045,32 @@ fn required_window_limit_for_side_line(
     for mc in merged_chunks {
         match mode {
             DiffViewMode::Unified => {
-                for (idx, line) in mc.iter_lines().enumerate() {
-                    let matches = match side {
-                        CommentSide::Old => {
-                            line.kind != DiffLineKind::Add
-                                && line.old_line_number == Some(target_line)
+                let rows = build_unified_rows(mc);
+                for (idx, row) in rows.iter().enumerate() {
+                    let matches = match *row {
+                        UnifiedRow::Line(line_idx) => {
+                            mc.line(line_idx).is_some_and(|line| match side {
+                                CommentSide::Old => {
+                                    line.kind != DiffLineKind::Add
+                                        && line.old_line_number == Some(target_line)
+                                }
+                                CommentSide::New => {
+                                    line.kind != DiffLineKind::Delete
+                                        && line.new_line_number == Some(target_line)
+                                }
+                            })
                         }
-                        CommentSide::New => {
-                            line.kind != DiffLineKind::Delete
-                                && line.new_line_number == Some(target_line)
+                        UnifiedRow::Conflict {
+                            chunk_idx,
+                            conflict_idx,
+                        } => {
+                            side == CommentSide::New
+                                && conflict_block_matches_new_line(
+                                    mc,
+                                    chunk_idx,
+                                    conflict_idx,
+                                    target_line,
+                                )
                         }
                     };
                     if matches {
@@ -1025,23 +1082,37 @@ fn required_window_limit_for_side_line(
                         });
                     }
                 }
-                rows_before = rows_before.saturating_add(mc.lines.len());
+                rows_before = rows_before.saturating_add(rows.len());
             }
             DiffViewMode::Split => {
                 let rows = pair_side_by_side_rows(mc);
                 for (idx, row) in rows.iter().enumerate() {
-                    let matches = match side {
-                        CommentSide::Old => {
-                            row.old_line_idx
-                                .and_then(|i| mc.line(i))
-                                .and_then(|l| l.old_line_number)
-                                == Some(target_line)
-                        }
-                        CommentSide::New => {
-                            row.new_line_idx
-                                .and_then(|i| mc.line(i))
-                                .and_then(|l| l.new_line_number)
-                                == Some(target_line)
+                    let matches = match *row {
+                        SplitRow::Line(pair) => match side {
+                            CommentSide::Old => {
+                                pair.old_line_idx
+                                    .and_then(|i| mc.line(i))
+                                    .and_then(|l| l.old_line_number)
+                                    == Some(target_line)
+                            }
+                            CommentSide::New => {
+                                pair.new_line_idx
+                                    .and_then(|i| mc.line(i))
+                                    .and_then(|l| l.new_line_number)
+                                    == Some(target_line)
+                            }
+                        },
+                        SplitRow::Conflict {
+                            chunk_idx,
+                            conflict_idx,
+                        } => {
+                            side == CommentSide::New
+                                && conflict_block_matches_new_line(
+                                    mc,
+                                    chunk_idx,
+                                    conflict_idx,
+                                    target_line,
+                                )
                         }
                     };
                     if matches {
@@ -1121,7 +1192,10 @@ fn compute_expand_file_button_state(
             .map(|mc| pair_side_by_side_rows(mc).len())
             .sum()
     } else {
-        total_merged_lines
+        merged_chunks
+            .iter()
+            .map(|mc| build_unified_rows(mc).len())
+            .sum()
     };
     let is_window_truncated =
         total_merged_lines > LARGE_FILE_WINDOW_THRESHOLD && current_window_limit < total_rows;
@@ -1149,7 +1223,7 @@ enum SplitAlign {
 
 /// Pre-indexed inline review threads for `O(1)` per-row placement lookup.
 #[derive(Debug, Default, PartialEq, Eq)]
-struct ThreadIndex {
+pub(crate) struct ThreadIndex {
     by_side_and_end_line: HashMap<(CommentSide, u32), Vec<JjCommentThread>>,
 }
 
@@ -1238,7 +1312,7 @@ impl ThreadIndex {
 
 /// Per-`(side, end_line)` reactive notifier that wakes only inline thread slots whose threads changed.
 #[derive(Default)]
-struct ThreadSlotNotifier {
+pub(crate) struct ThreadSlotNotifier {
     triggers: HashMap<(CommentSide, u32), ArcTrigger>,
 }
 
@@ -1262,16 +1336,16 @@ impl ThreadSlotNotifier {
 }
 
 #[derive(Clone, Copy)]
-struct ChunkRenderCtx {
-    is_commit_msg: bool,
-    composer_selector: StoredValue<Selector<Option<(CommentSide, u32)>>, LocalStorage>,
-    active_composer: RwSignal<Option<ActiveComposer>>,
-    thread_index: Memo<Arc<ThreadIndex>>,
-    thread_notifier: StoredValue<ThreadSlotNotifier, LocalStorage>,
-    merged_chunks: Memo<Arc<Vec<MergedChunk>>>,
-    on_create_thread: Callback<CreateThreadEvent>,
-    on_reply: Callback<CommentReplyEvent>,
-    on_toggle_resolve: Callback<(String, bool)>,
+pub(crate) struct ChunkRenderCtx {
+    pub is_commit_msg: bool,
+    pub composer_selector: StoredValue<Selector<Option<(CommentSide, u32)>>, LocalStorage>,
+    pub active_composer: RwSignal<Option<ActiveComposer>>,
+    pub thread_index: Memo<Arc<ThreadIndex>>,
+    pub thread_notifier: StoredValue<ThreadSlotNotifier, LocalStorage>,
+    pub merged_chunks: Memo<Arc<Vec<MergedChunk>>>,
+    pub on_create_thread: Callback<CreateThreadEvent>,
+    pub on_reply: Callback<CommentReplyEvent>,
+    pub on_toggle_resolve: Callback<(String, bool)>,
 }
 
 /// Navigation controls merged into [`TextDiffCard`]'s sticky header in single-file view.
@@ -1323,6 +1397,7 @@ pub fn TextDiffCard(
     #[prop(into)] collapsed_files: Signal<HashSet<String>>,
     #[prop(into)] content_mode: Signal<ContentViewMode>,
     #[prop(into)] diff_mode: Signal<DiffViewMode>,
+    #[prop(into)] rebase_ignored: Signal<bool>,
     #[prop(into)] show_resolved_inline: Signal<bool>,
     #[prop(into)] expanded_lines: Signal<ExpandedLinesMap>,
     #[prop(into)] expand_loading: Signal<bool>,
@@ -2337,6 +2412,7 @@ pub fn TextDiffCard(
                                                     file=file
                                                     commits=commits
                                                     commit_description=commit_description
+                                                    rebase_ignored=rebase_ignored
                                                     is_near_viewport=is_near_viewport
                                                     is_single_file=is_single_file
                                                     file_exp=file_exp_memo
@@ -2392,10 +2468,20 @@ pub fn TextDiffCard(
 
                                         let total_merged_lines: usize =
                                             merged_chunks.iter().map(|mc| mc.lines.len()).sum();
-                                        // In split mode, pair full Delete/Add runs before slicing
-                                        // to the window budget so side-by-side alignment stays
-                                        // intact when additional rows load.
-                                        let split_chunks: Arc<Vec<Vec<SideBySideRow>>> = Arc::new(
+                                        // Collapse conflict blocks into atomic rows before slicing
+                                        // to the window budget so progressive segments never cut
+                                        // mid-conflict and split pairing stays aligned.
+                                        let unified_chunks: Arc<Vec<Vec<UnifiedRow>>> = Arc::new(
+                                            if mode == DiffViewMode::Unified {
+                                                merged_chunks
+                                                    .iter()
+                                                    .map(build_unified_rows)
+                                                    .collect()
+                                            } else {
+                                                Vec::new()
+                                            },
+                                        );
+                                        let split_chunks: Arc<Vec<Vec<SplitRow>>> = Arc::new(
                                             if mode == DiffViewMode::Split {
                                                 merged_chunks
                                                     .iter()
@@ -2409,10 +2495,7 @@ pub fn TextDiffCard(
                                             if mode == DiffViewMode::Split {
                                                 split_chunks.iter().map(Vec::len).collect()
                                             } else {
-                                                merged_chunks
-                                                    .iter()
-                                                    .map(|mc| mc.lines.len())
-                                                    .collect()
+                                                unified_chunks.iter().map(Vec::len).collect()
                                             },
                                         );
                                         let counts_for_plan = Arc::clone(&chunk_counts);
@@ -2453,6 +2536,7 @@ pub fn TextDiffCard(
                                         // Recompute unplaced threads reactively as progressive
                                         // segments mount without remounting existing chunks.
                                         let merged_for_unplaced = Arc::clone(&merged_chunks);
+                                        let unified_for_unplaced = Arc::clone(&unified_chunks);
                                         let split_for_unplaced = Arc::clone(&split_chunks);
                                         let unplaced_threads = Memo::new(move |_| {
                                             let active_threads = visible_threads.get();
@@ -2471,6 +2555,7 @@ pub fn TextDiffCard(
                                             let placed_keys = window_plan_memo.with(|plan| {
                                                 collect_rendered_code_keys(
                                                     &merged_for_unplaced,
+                                                    &unified_for_unplaced,
                                                     &split_for_unplaced,
                                                     &plan.chunk_limits,
                                                     mode,
@@ -2579,6 +2664,7 @@ pub fn TextDiffCard(
                                                     }.into_any()
                                                 } else {
                                                     let merged_for_for = Arc::clone(&merged_chunks);
+                                                    let unified_for_for = Arc::clone(&unified_chunks);
                                                     let split_for_for = Arc::clone(&split_chunks);
                                                     let counts_for_for = Arc::clone(&chunk_counts);
                                                     let file_for_for = Arc::clone(&file_snapshot);
@@ -2690,9 +2776,12 @@ pub fn TextDiffCard(
                                                                                 chunk_ctx,
                                                                             ).into_any()
                                                                         } else {
+                                                                            let all_rows = &unified_for_for[merged_idx];
+                                                                            let start = seg.row_start.min(all_rows.len());
+                                                                            let end = seg.row_end.min(all_rows.len());
                                                                             render_unified_chunk(
                                                                                 mc,
-                                                                                seg.row_start..seg.row_end,
+                                                                                &all_rows[start..end],
                                                                                 &path_for_for,
                                                                                 ChunkSubmitPaths {
                                                                                     old: &submit_old_for_for,
@@ -3123,9 +3212,9 @@ impl WindowSentinelController {
             if !self.is_sentinel_within_margin() {
                 return;
             }
-            let Some((total_lines, remaining_lines)) = self
+            let Some((shown_lines, total_lines, remaining_lines)) = self
                 .window_plan
-                .try_with_untracked(|p| (p.total_lines, p.remaining_lines))
+                .try_with_untracked(|p| (p.shown_lines, p.total_lines, p.remaining_lines))
             else {
                 return;
             };
@@ -3135,7 +3224,9 @@ impl WindowSentinelController {
             let Some(current_limit) = self.visible_line_limit.try_get_untracked() else {
                 return;
             };
-            let Some(next_limit) = next_progressive_window_limit(current_limit, total_lines) else {
+            let Some(next_limit) =
+                next_progressive_window_limit_from_shown(current_limit, shown_lines, total_lines)
+            else {
                 return;
             };
 
@@ -3255,17 +3346,29 @@ fn WindowSentinelBar(
                     class="btn btn--ghost btn--xs"
                     on:click=move |_| {
                         controller.cancel();
-                        let total = window_plan.with_untracked(|p| p.total_lines);
+                        let (shown, total) =
+                            window_plan.with_untracked(|p| (p.shown_lines, p.total_lines));
                         let current = visible_line_limit.get_untracked();
-                        if let Some(next_limit) = next_progressive_window_limit(current, total) {
+                        if let Some(next_limit) =
+                            next_progressive_window_limit_from_shown(current, shown, total)
+                        {
                             visible_line_limit.set(next_limit);
                             on_window_expanded.run(());
                         }
                     }
                 >
                     {move || {
-                        let next_step = window_plan
-                            .with(|p| p.remaining_lines.min(CHUNK_WINDOW_STEP_LINES));
+                        let current = visible_line_limit.get();
+                        let next_step = window_plan.with(|p| {
+                            next_progressive_window_limit_from_shown(
+                                current,
+                                p.shown_lines,
+                                p.total_lines,
+                            )
+                            .map_or(p.remaining_lines, |next| {
+                                next.saturating_sub(p.shown_lines)
+                            })
+                        });
                         alloc::format!("Show next {next_step} lines")
                     }}
                 </button>
@@ -3341,13 +3444,11 @@ struct ChunkSubmitPaths<'a> {
 
 fn render_unified_chunk(
     mc: &MergedChunk,
-    row_range: core::ops::Range<usize>,
+    rows: &[UnifiedRow],
     file_path: &str,
     submit_paths: ChunkSubmitPaths<'_>,
     ctx: ChunkRenderCtx,
 ) -> impl IntoView {
-    let start = row_range.start.min(mc.lines.len());
-    let end = row_range.end.min(mc.lines.len());
     view! {
         <table class="diff-table diff-table--unified">
             <colgroup>
@@ -3356,197 +3457,238 @@ fn render_unified_chunk(
                 <col class="col-code" />
             </colgroup>
             <tbody>
-                {(start..end).filter_map(|idx| {
-                    let line = mc.line(idx)?;
-                    let is_expanded = mc.is_line_expanded(idx);
-                    let row_class_base = unified_row_class(line.kind, is_expanded);
-                    let default_side = if line.kind == DiffLineKind::Delete {
-                        CommentSide::Old
-                    } else {
-                        CommentSide::New
-                    };
-                    let default_num = match default_side {
-                        CommentSide::Old => line.old_line_number,
-                        CommentSide::New => line.new_line_number.or(line.old_line_number),
-                    };
-
-                    let editor_line = (!ctx.is_commit_msg && line.kind != DiffLineKind::Delete)
-                        .then(|| line.new_line_number.or(line.old_line_number))
-                        .flatten();
-                    let old_num = line.old_line_number;
-                    let new_num = line.new_line_number;
-                    let kind = line.kind;
-                    let sigil = line_sigil(kind);
-                    let sigil_class = line_sigil_class(kind);
-                    let line_src = mc.line_source(idx);
-                    let row_id = line_src.map(|(oc, ol)| {
-                        state::diff_line_element_id(file_path, oc, ol, default_side)
-                    });
-
-                    let data_old_line = (kind != DiffLineKind::Add)
-                        .then_some(old_num)
-                        .flatten()
-                        .map(|n| n.to_string());
-                    let data_new_line = (kind != DiffLineKind::Delete)
-                        .then_some(new_num)
-                        .flatten()
-                        .map(|n| n.to_string());
-                    let old_gutter_line = old_num.map(|n| n.to_string());
-                    let new_gutter_line = new_num.map(|n| n.to_string());
-
-                    let old_gutter_text = old_gutter_line.clone().unwrap_or_default();
-                    let new_gutter_text = new_gutter_line.clone().unwrap_or_default();
-
-                    let is_composer_here = move || {
-                        (kind != DiffLineKind::Delete
-                            && new_num.is_some_and(|n| {
-                                ctx.composer_selector
-                                    .with_value(|sel| sel.selected(&Some((CommentSide::New, n))))
-                            }))
-                            || (kind != DiffLineKind::Add
-                                && old_num.is_some_and(|n| {
-                                    ctx.composer_selector.with_value(|sel| {
-                                        sel.selected(&Some((CommentSide::Old, n)))
-                                    })
-                                }))
-                    };
-                    let submit_old = String::from(submit_paths.old);
-                    let submit_new = String::from(submit_paths.new);
-
-                    let thread_views = move || {
-                        let _ = ctx.thread_notifier.try_update_value(|reg| {
-                            if kind == DiffLineKind::Delete {
-                                if let Some(n) = old_num {
-                                    reg.track(CommentSide::Old, n);
-                                }
-                            } else {
-                                if let Some(n) = new_num {
-                                    reg.track(CommentSide::New, n);
-                                }
-                                if kind == DiffLineKind::Context
-                                    && let Some(n) = old_num
-                                {
-                                    reg.track(CommentSide::Old, n);
-                                }
-                            }
-                        });
-                        let threads = ctx
-                            .thread_index
-                            .try_with_untracked(|idx| {
-                                idx.unified_line_threads_for(kind, old_num, new_num)
-                            })
-                            .unwrap_or_default();
-                        if threads.is_empty() {
-                            return None;
-                        }
+                {rows.iter().copied().filter_map(|row| match row {
+                    UnifiedRow::Conflict {
+                        chunk_idx,
+                        conflict_idx,
+                    } => {
+                        let block = mc
+                            .file
+                            .chunks
+                            .get(chunk_idx)?
+                            .conflicts
+                            .get(conflict_idx)?
+                            .clone();
+                        let fp = String::from(file_path);
+                        let submit_new = String::from(submit_paths.new);
                         Some(
-                            threads
-                                .into_iter()
-                                .map(|thread| {
-                                    let snippet = thread.line_range.and_then(|lr| {
-                                        ctx.merged_chunks.try_with_untracked(|chunks| {
-                                            extract_snippet_across_merged(chunks, thread.side, lr)
-                                        })
-                                    });
-                                    view! {
-                                        <tr class="diff-inline-slot">
-                                            <td colspan=3 class="diff-inline-cell">
-                                                <div class="diff-inline-inner">
-                                                    <CommentThreadCard
-                                                        thread=thread
-                                                        code_snippet=snippet
-                                                        on_reply=ctx.on_reply
-                                                        on_toggle_resolve=ctx.on_toggle_resolve
-                                                    />
-                                                </div>
-                                            </td>
-                                        </tr>
-                                    }
-                                })
-                                .collect_view(),
+                            view! {
+                                <tr class="diff-row diff-row--conflict">
+                                    <td colspan=3 class="diff-conflict-cell">
+                                        <ConflictBlockView
+                                            block=block
+                                            layout=ConflictLayoutMode::Unified
+                                            file_path=fp
+                                            chunk_idx=chunk_idx
+                                            conflict_idx=conflict_idx
+                                            submit_new_path=submit_new
+                                            chunk_ctx=ctx
+                                        />
+                                    </td>
+                                </tr>
+                            }
+                            .into_any(),
                         )
-                    };
+                    }
+                    UnifiedRow::Line(idx) => {
+                        let line = mc.line(idx)?;
+                        let is_expanded = mc.is_line_expanded(idx);
+                        let row_class_base = unified_row_class(line.kind, is_expanded);
+                        let default_side = if line.kind == DiffLineKind::Delete {
+                            CommentSide::Old
+                        } else {
+                            CommentSide::New
+                        };
+                        let default_num = match default_side {
+                            CommentSide::Old => line.old_line_number,
+                            CommentSide::New => line.new_line_number.or(line.old_line_number),
+                        };
 
-                    Some(view! {
-                        <>
-                            <tr
-                                id=row_id
-                                class=row_class_base
-                                data-old-line=data_old_line
-                                data-new-line=data_new_line
-                            >
-                                <td
-                                    class="diff-gutter diff-gutter--num"
-                                    title={old_num.map(|_| "Click or drag to comment on old line")}
-                                    data-gutter-side=old_num.map(|_| "old")
-                                    data-gutter-line=old_gutter_line
-                                >
-                                    {old_gutter_text}
-                                </td>
-                                <td
-                                    class="diff-gutter diff-gutter--num diff-gutter--actions"
-                                    title={new_num.map(|_| "Click or drag to comment on new line")}
-                                    data-gutter-side=new_num.map(|_| "new")
-                                    data-gutter-line=new_gutter_line
-                                >
-                                    <span>{new_gutter_text}</span>
-                                    {default_num.map(|ln| {
-                                        render_line_actions(default_side, ln, editor_line)
-                                    })}
-                                </td>
-                                <td class="diff-code-cell">
-                                    <div class="diff-code-inner">
-                                        <span class=sigil_class>{sigil}</span>
-                                        {render_code_line(line)}
-                                    </div>
-                                </td>
-                            </tr>
+                        let editor_line = (!ctx.is_commit_msg && line.kind != DiffLineKind::Delete)
+                            .then(|| line.new_line_number.or(line.old_line_number))
+                            .flatten();
+                        let old_num = line.old_line_number;
+                        let new_num = line.new_line_number;
+                        let kind = line.kind;
+                        let sigil = line_sigil(kind);
+                        let sigil_class = line_sigil_class(kind);
+                        let line_src = mc.line_source(idx);
+                        let row_id = line_src.map(|(oc, ol)| {
+                            state::diff_line_element_id(file_path, oc, ol, default_side)
+                        });
 
-                            {thread_views}
+                        let data_old_line = (kind != DiffLineKind::Add)
+                            .then_some(old_num)
+                            .flatten()
+                            .map(|n| n.to_string());
+                        let data_new_line = (kind != DiffLineKind::Delete)
+                            .then_some(new_num)
+                            .flatten()
+                            .map(|n| n.to_string());
+                        let old_gutter_line = old_num.map(|n| n.to_string());
+                        let new_gutter_line = new_num.map(|n| n.to_string());
 
-                            {move || {
-                                if !is_composer_here() {
-                                    return None;
-                                }
-                                ctx.active_composer.get().map(|comp| {
-                                    let sp = match comp.side {
-                                        CommentSide::Old => submit_old.clone(),
-                                        CommentSide::New => submit_new.clone(),
-                                    };
-                                    let title = format_composer_title(comp.range, comp.side);
-                                    view! {
-                                        <tr class="diff-inline-slot">
-                                            <td colspan=3 class="diff-inline-cell">
-                                                <div class="diff-inline-inner">
-                                                    <CommentComposer
-                                                        title=title
-                                                        selected_code=Some(comp.code_snippet.clone())
-                                                        on_submit=Callback::new(move |evt: CommentSubmitEvent| {
-                                                            let on_done = evt.on_done;
-                                                            let wrapped = Callback::new(move |res: Result<(), String>| {
-                                                                if res.is_ok() {
-                                                                    let _ = ctx.active_composer.try_set(None);
-                                                                }
-                                                                on_done.run(res);
-                                                            });
-                                                            ctx.on_create_thread.run(CreateThreadEvent {
-                                                                file_path: sp.clone(),
-                                                                side: comp.side,
-                                                                line_range: Some(comp.range),
-                                                                body: evt.body,
-                                                                on_done: wrapped,
-                                                            });
-                                                        })
-                                                        on_cancel=Callback::new(move |()| ctx.active_composer.set(None))
-                                                    />
-                                                </div>
-                                            </td>
-                                        </tr>
+                        let old_gutter_text = old_gutter_line.clone().unwrap_or_default();
+                        let new_gutter_text = new_gutter_line.clone().unwrap_or_default();
+
+                        let is_composer_here = move || {
+                            (kind != DiffLineKind::Delete
+                                && new_num.is_some_and(|n| {
+                                    ctx.composer_selector
+                                        .with_value(|sel| sel.selected(&Some((CommentSide::New, n))))
+                                }))
+                                || (kind != DiffLineKind::Add
+                                    && old_num.is_some_and(|n| {
+                                        ctx.composer_selector.with_value(|sel| {
+                                            sel.selected(&Some((CommentSide::Old, n)))
+                                        })
+                                    }))
+                        };
+                        let submit_old = String::from(submit_paths.old);
+                        let submit_new = String::from(submit_paths.new);
+
+                        let thread_views = move || {
+                            let _ = ctx.thread_notifier.try_update_value(|reg| {
+                                if kind == DiffLineKind::Delete {
+                                    if let Some(n) = old_num {
+                                        reg.track(CommentSide::Old, n);
                                     }
+                                } else {
+                                    if let Some(n) = new_num {
+                                        reg.track(CommentSide::New, n);
+                                    }
+                                    if kind == DiffLineKind::Context
+                                        && let Some(n) = old_num
+                                    {
+                                        reg.track(CommentSide::Old, n);
+                                    }
+                                }
+                            });
+                            let threads = ctx
+                                .thread_index
+                                .try_with_untracked(|idx| {
+                                    idx.unified_line_threads_for(kind, old_num, new_num)
                                 })
-                            }}
-                        </>
-                    })
+                                .unwrap_or_default();
+                            if threads.is_empty() {
+                                return None;
+                            }
+                            Some(
+                                threads
+                                    .into_iter()
+                                    .map(|thread| {
+                                        let snippet = thread.line_range.and_then(|lr| {
+                                            ctx.merged_chunks.try_with_untracked(|chunks| {
+                                                extract_snippet_across_merged(
+                                                    chunks,
+                                                    thread.side,
+                                                    lr,
+                                                )
+                                            })
+                                        });
+                                        view! {
+                                            <tr class="diff-inline-slot">
+                                                <td colspan=3 class="diff-inline-cell">
+                                                    <div class="diff-inline-inner">
+                                                        <CommentThreadCard
+                                                            thread=thread
+                                                            code_snippet=snippet
+                                                            on_reply=ctx.on_reply
+                                                            on_toggle_resolve=ctx.on_toggle_resolve
+                                                        />
+                                                    </div>
+                                                </td>
+                                            </tr>
+                                        }
+                                    })
+                                    .collect_view(),
+                            )
+                        };
+
+                        Some(
+                            view! {
+                                <>
+                                    <tr
+                                        id=row_id
+                                        class=row_class_base
+                                        data-old-line=data_old_line
+                                        data-new-line=data_new_line
+                                    >
+                                        <td
+                                            class="diff-gutter diff-gutter--num"
+                                            title={old_num.map(|_| "Click or drag to comment on old line")}
+                                            data-gutter-side=old_num.map(|_| "old")
+                                            data-gutter-line=old_gutter_line
+                                        >
+                                            {old_gutter_text}
+                                        </td>
+                                        <td
+                                            class="diff-gutter diff-gutter--num diff-gutter--actions"
+                                            title={new_num.map(|_| "Click or drag to comment on new line")}
+                                            data-gutter-side=new_num.map(|_| "new")
+                                            data-gutter-line=new_gutter_line
+                                        >
+                                            <span>{new_gutter_text}</span>
+                                            {default_num.map(|ln| {
+                                                render_line_actions(default_side, ln, editor_line)
+                                            })}
+                                        </td>
+                                        <td class="diff-code-cell">
+                                            <div class="diff-code-inner">
+                                                <span class=sigil_class>{sigil}</span>
+                                                {render_code_line(line)}
+                                            </div>
+                                        </td>
+                                    </tr>
+
+                                    {thread_views}
+
+                                    {move || {
+                                        if !is_composer_here() {
+                                            return None;
+                                        }
+                                        ctx.active_composer.get().map(|comp| {
+                                            let sp = match comp.side {
+                                                CommentSide::Old => submit_old.clone(),
+                                                CommentSide::New => submit_new.clone(),
+                                            };
+                                            let title = format_composer_title(comp.range, comp.side);
+                                            view! {
+                                                <tr class="diff-inline-slot">
+                                                    <td colspan=3 class="diff-inline-cell">
+                                                        <div class="diff-inline-inner">
+                                                            <CommentComposer
+                                                                title=title
+                                                                selected_code=Some(comp.code_snippet.clone())
+                                                                on_submit=Callback::new(move |evt: CommentSubmitEvent| {
+                                                                    let on_done = evt.on_done;
+                                                                    let wrapped = Callback::new(move |res: Result<(), String>| {
+                                                                        if res.is_ok() {
+                                                                            let _ = ctx.active_composer.try_set(None);
+                                                                        }
+                                                                        on_done.run(res);
+                                                                    });
+                                                                    ctx.on_create_thread.run(CreateThreadEvent {
+                                                                        file_path: sp.clone(),
+                                                                        side: comp.side,
+                                                                        line_range: Some(comp.range),
+                                                                        body: evt.body,
+                                                                        on_done: wrapped,
+                                                                    });
+                                                                })
+                                                                on_cancel=Callback::new(move |()| ctx.active_composer.set(None))
+                                                            />
+                                                        </div>
+                                                    </td>
+                                                </tr>
+                                            }
+                                        })
+                                    }}
+                                </>
+                            }
+                            .into_any(),
+                        )
+                    }
                 }).collect_view()}
             </tbody>
         </table>
@@ -3555,7 +3697,7 @@ fn render_unified_chunk(
 
 fn render_split_chunk(
     mc: &MergedChunk,
-    rows: &[SideBySideRow],
+    rows: &[SplitRow],
     file_path: &str,
     submit_paths: ChunkSubmitPaths<'_>,
     ctx: ChunkRenderCtx,
@@ -3569,219 +3711,256 @@ fn render_split_chunk(
                 <col class="col-code" />
             </colgroup>
             <tbody>
-                {rows.iter().copied().map(|row| {
-                    let old_line = row.old_line_idx.and_then(|i| mc.line(i));
-                    let new_line = row.new_line_idx.and_then(|i| mc.line(i));
-                    let old_is_expanded = row.old_line_idx.is_some_and(|i| mc.is_line_expanded(i));
-                    let new_is_expanded = row.new_line_idx.is_some_and(|i| mc.is_line_expanded(i));
-                    let old_src = row.old_line_idx.and_then(|i| mc.line_source(i));
-                    let new_src = row.new_line_idx.and_then(|i| mc.line_source(i));
-
-                    let old_num = old_line.and_then(|l| l.old_line_number);
-                    let new_num = new_line.and_then(|l| l.new_line_number);
-
-                    let old_class_base = match old_line {
-                        Some(l) => split_cell_class(l.kind, old_is_expanded),
-                        None => "diff-cell--blank",
-                    };
-                    let new_class_base = match new_line {
-                        Some(l) => split_cell_class(l.kind, new_is_expanded),
-                        None => "diff-cell--blank",
-                    };
-
-                    let is_context_pair = old_line.is_some_and(|l| l.kind == DiffLineKind::Context)
-                        && new_line.is_some_and(|l| l.kind == DiffLineKind::Context);
-
-                    let submit_old = String::from(submit_paths.old);
-                    let submit_new = String::from(submit_paths.new);
-
-                    let old_id = old_src.map(|(oc, ol)| {
-                        state::diff_line_element_id(file_path, oc, ol, CommentSide::Old)
-                    });
-                    let new_id = new_src.map(|(oc, ol)| {
-                        state::diff_line_element_id(file_path, oc, ol, CommentSide::New)
-                    });
-
-                    let old_line_str = old_num.map(|n| n.to_string());
-                    let new_line_str = new_num.map(|n| n.to_string());
-                    let old_line_text = old_line_str.clone().unwrap_or_default();
-                    let new_line_text = new_line_str.clone().unwrap_or_default();
-
-                    let old_composer_here = move || {
-                        old_num.is_some_and(|n| {
-                            ctx.composer_selector
-                                .with_value(|sel| sel.selected(&Some((CommentSide::Old, n))))
-                        })
-                    };
-                    let new_composer_here = move || {
-                        new_num.is_some_and(|n| {
-                            ctx.composer_selector
-                                .with_value(|sel| sel.selected(&Some((CommentSide::New, n))))
-                        })
-                    };
-
-                    let old_gutter_cls = alloc::format!("{old_class_base} diff-gutter diff-gutter--num diff-gutter--actions");
-                    let old_code_cls = alloc::format!("{old_class_base} diff-code-cell diff-code-cell--split");
-                    let new_gutter_cls = alloc::format!("{new_class_base} diff-gutter diff-gutter--num diff-gutter--actions");
-                    let new_code_cls = alloc::format!("{new_class_base} diff-code-cell diff-code-cell--split");
-
-                    let old_thread_views = move || {
-                        let ln = old_num?;
-                        let _ = ctx
-                            .thread_notifier
-                            .try_update_value(|reg| reg.track(CommentSide::Old, ln));
-                        let threads = ctx
-                            .thread_index
-                            .try_with_untracked(|idx| idx.at(CommentSide::Old, ln).to_vec())
-                            .unwrap_or_default();
-                        if threads.is_empty() {
-                            return None;
-                        }
-                        let align = if is_context_pair { SplitAlign::Full } else { SplitAlign::Left };
+                {rows.iter().copied().filter_map(|split_row| match split_row {
+                    SplitRow::Conflict {
+                        chunk_idx,
+                        conflict_idx,
+                    } => {
+                        let block = mc
+                            .file
+                            .chunks
+                            .get(chunk_idx)?
+                            .conflicts
+                            .get(conflict_idx)?
+                            .clone();
+                        let fp = String::from(file_path);
+                        let submit_new = String::from(submit_paths.new);
                         Some(
-                            threads
-                                .into_iter()
-                                .map(|thread| {
-                                    let snippet = thread.line_range.and_then(|lr| {
-                                        ctx.merged_chunks.try_with_untracked(|chunks| {
-                                            extract_snippet_across_merged(chunks, CommentSide::Old, lr)
-                                        })
-                                    });
-                                    render_split_thread_row(
-                                        thread,
-                                        snippet,
-                                        align,
-                                        ctx.on_reply,
-                                        ctx.on_toggle_resolve,
-                                    )
-                                })
-                                .collect_view(),
+                            view! {
+                                <tr class="diff-row diff-row--conflict">
+                                    <td colspan=4 class="diff-conflict-cell">
+                                        <ConflictBlockView
+                                            block=block
+                                            layout=ConflictLayoutMode::Split
+                                            file_path=fp
+                                            chunk_idx=chunk_idx
+                                            conflict_idx=conflict_idx
+                                            submit_new_path=submit_new
+                                            chunk_ctx=ctx
+                                        />
+                                    </td>
+                                </tr>
+                            }
+                            .into_any(),
                         )
-                    };
+                    }
+                    SplitRow::Line(row) => {
+                        let old_line = row.old_line_idx.and_then(|i| mc.line(i));
+                        let new_line = row.new_line_idx.and_then(|i| mc.line(i));
+                        let old_is_expanded = row.old_line_idx.is_some_and(|i| mc.is_line_expanded(i));
+                        let new_is_expanded = row.new_line_idx.is_some_and(|i| mc.is_line_expanded(i));
+                        let old_src = row.old_line_idx.and_then(|i| mc.line_source(i));
+                        let new_src = row.new_line_idx.and_then(|i| mc.line_source(i));
 
-                    let new_thread_views = move || {
-                        let ln = new_num?;
-                        let _ = ctx
-                            .thread_notifier
-                            .try_update_value(|reg| reg.track(CommentSide::New, ln));
-                        let threads = ctx
-                            .thread_index
-                            .try_with_untracked(|idx| idx.at(CommentSide::New, ln).to_vec())
-                            .unwrap_or_default();
-                        if threads.is_empty() {
-                            return None;
-                        }
-                        let align = if is_context_pair { SplitAlign::Full } else { SplitAlign::Right };
-                        Some(
-                            threads
-                                .into_iter()
-                                .map(|thread| {
-                                    let snippet = thread.line_range.and_then(|lr| {
-                                        ctx.merged_chunks.try_with_untracked(|chunks| {
-                                            extract_snippet_across_merged(chunks, CommentSide::New, lr)
-                                        })
-                                    });
-                                    render_split_thread_row(
-                                        thread,
-                                        snippet,
-                                        align,
-                                        ctx.on_reply,
-                                        ctx.on_toggle_resolve,
-                                    )
-                                })
-                                .collect_view(),
-                        )
-                    };
+                        let old_num = old_line.and_then(|l| l.old_line_number);
+                        let new_num = new_line.and_then(|l| l.new_line_number);
 
-                    view! {
-                        <>
-                            <tr
-                                class="diff-split-row"
-                                data-old-line=old_line_str.clone()
-                                data-new-line=new_line_str.clone()
-                            >
-                                <td
-                                    id=old_id
-                                    class=old_gutter_cls
-                                    title={old_num.map(|_| "Click or drag to comment on old side")}
-                                    data-gutter-side=old_num.map(|_| "old")
-                                    data-gutter-line=old_line_str.clone()
-                                    data-split-side=old_num.map(|_| "old")
-                                    data-split-line=old_line_str.clone()
-                                >
-                                    <span>{old_line_text}</span>
-                                    {old_num.map(|ln| {
-                                        render_line_actions(CommentSide::Old, ln, None)
-                                    })}
-                                </td>
-                                <td
-                                    class=old_code_cls
-                                    data-split-side=old_num.map(|_| "old")
-                                    data-split-line=old_line_str.clone()
-                                >
-                                    {old_line.map(|l| view! {
-                                        <div class="diff-code-inner">
-                                            <span class=line_sigil_class(l.kind)>{line_sigil(l.kind)}</span>
-                                            {render_code_line(l)}
-                                        </div>
-                                    })}
-                                </td>
+                        let old_class_base = match old_line {
+                            Some(l) => split_cell_class(l.kind, old_is_expanded),
+                            None => "diff-cell--blank",
+                        };
+                        let new_class_base = match new_line {
+                            Some(l) => split_cell_class(l.kind, new_is_expanded),
+                            None => "diff-cell--blank",
+                        };
 
-                                <td
-                                    id=new_id
-                                    class=new_gutter_cls
-                                    title={new_num.map(|_| "Click or drag to comment on new side")}
-                                    data-gutter-side=new_num.map(|_| "new")
-                                    data-gutter-line=new_line_str.clone()
-                                    data-split-side=new_num.map(|_| "new")
-                                    data-split-line=new_line_str.clone()
-                                >
-                                    <span>{new_line_text}</span>
-                                    {new_num.map(|ln| {
-                                        render_line_actions(
-                                            CommentSide::New,
-                                            ln,
-                                            (!ctx.is_commit_msg).then_some(ln),
+                        let is_context_pair = old_line.is_some_and(|l| l.kind == DiffLineKind::Context)
+                            && new_line.is_some_and(|l| l.kind == DiffLineKind::Context);
+
+                        let submit_old = String::from(submit_paths.old);
+                        let submit_new = String::from(submit_paths.new);
+
+                        let old_id = old_src.map(|(oc, ol)| {
+                            state::diff_line_element_id(file_path, oc, ol, CommentSide::Old)
+                        });
+                        let new_id = new_src.map(|(oc, ol)| {
+                            state::diff_line_element_id(file_path, oc, ol, CommentSide::New)
+                        });
+
+                        let old_line_str = old_num.map(|n| n.to_string());
+                        let new_line_str = new_num.map(|n| n.to_string());
+                        let old_line_text = old_line_str.clone().unwrap_or_default();
+                        let new_line_text = new_line_str.clone().unwrap_or_default();
+
+                        let old_composer_here = move || {
+                            old_num.is_some_and(|n| {
+                                ctx.composer_selector
+                                    .with_value(|sel| sel.selected(&Some((CommentSide::Old, n))))
+                            })
+                        };
+                        let new_composer_here = move || {
+                            new_num.is_some_and(|n| {
+                                ctx.composer_selector
+                                    .with_value(|sel| sel.selected(&Some((CommentSide::New, n))))
+                            })
+                        };
+
+                        let old_gutter_cls = alloc::format!("{old_class_base} diff-gutter diff-gutter--num diff-gutter--actions");
+                        let old_code_cls = alloc::format!("{old_class_base} diff-code-cell diff-code-cell--split");
+                        let new_gutter_cls = alloc::format!("{new_class_base} diff-gutter diff-gutter--num diff-gutter--actions");
+                        let new_code_cls = alloc::format!("{new_class_base} diff-code-cell diff-code-cell--split");
+
+                        let old_thread_views = move || {
+                            let ln = old_num?;
+                            let _ = ctx
+                                .thread_notifier
+                                .try_update_value(|reg| reg.track(CommentSide::Old, ln));
+                            let threads = ctx
+                                .thread_index
+                                .try_with_untracked(|idx| idx.at(CommentSide::Old, ln).to_vec())
+                                .unwrap_or_default();
+                            if threads.is_empty() {
+                                return None;
+                            }
+                            let align = if is_context_pair { SplitAlign::Full } else { SplitAlign::Left };
+                            Some(
+                                threads
+                                    .into_iter()
+                                    .map(|thread| {
+                                        let snippet = thread.line_range.and_then(|lr| {
+                                            ctx.merged_chunks.try_with_untracked(|chunks| {
+                                                extract_snippet_across_merged(chunks, CommentSide::Old, lr)
+                                            })
+                                        });
+                                        render_split_thread_row(
+                                            thread,
+                                            snippet,
+                                            align,
+                                            ctx.on_reply,
+                                            ctx.on_toggle_resolve,
                                         )
-                                    })}
-                                </td>
-                                <td
-                                    class=new_code_cls
-                                    data-split-side=new_num.map(|_| "new")
-                                    data-split-line=new_line_str.clone()
-                                >
-                                    {new_line.map(|l| view! {
-                                        <div class="diff-code-inner">
-                                            <span class=line_sigil_class(l.kind)>{line_sigil(l.kind)}</span>
-                                            {render_code_line(l)}
-                                        </div>
-                                    })}
-                                </td>
-                            </tr>
+                                    })
+                                    .collect_view(),
+                            )
+                        };
 
-                            {old_thread_views}
-                            {new_thread_views}
+                        let new_thread_views = move || {
+                            let ln = new_num?;
+                            let _ = ctx
+                                .thread_notifier
+                                .try_update_value(|reg| reg.track(CommentSide::New, ln));
+                            let threads = ctx
+                                .thread_index
+                                .try_with_untracked(|idx| idx.at(CommentSide::New, ln).to_vec())
+                                .unwrap_or_default();
+                            if threads.is_empty() {
+                                return None;
+                            }
+                            let align = if is_context_pair { SplitAlign::Full } else { SplitAlign::Right };
+                            Some(
+                                threads
+                                    .into_iter()
+                                    .map(|thread| {
+                                        let snippet = thread.line_range.and_then(|lr| {
+                                            ctx.merged_chunks.try_with_untracked(|chunks| {
+                                                extract_snippet_across_merged(chunks, CommentSide::New, lr)
+                                            })
+                                        });
+                                        render_split_thread_row(
+                                            thread,
+                                            snippet,
+                                            align,
+                                            ctx.on_reply,
+                                            ctx.on_toggle_resolve,
+                                        )
+                                    })
+                                    .collect_view(),
+                            )
+                        };
 
-                            {move || {
-                                if !old_composer_here() {
-                                    return None;
-                                }
-                                ctx.active_composer.get().map(|comp| {
-                                    let align = if is_context_pair { SplitAlign::Full } else { SplitAlign::Left };
-                                    render_split_composer_row(comp, submit_old.clone(), align, ctx.active_composer, ctx.on_create_thread)
-                                })
-                            }}
+                        Some(
+                            view! {
+                                <>
+                                    <tr
+                                        class="diff-split-row"
+                                        data-old-line=old_line_str.clone()
+                                        data-new-line=new_line_str.clone()
+                                    >
+                                        <td
+                                            id=old_id
+                                            class=old_gutter_cls
+                                            title={old_num.map(|_| "Click or drag to comment on old side")}
+                                            data-gutter-side=old_num.map(|_| "old")
+                                            data-gutter-line=old_line_str.clone()
+                                            data-split-side=old_num.map(|_| "old")
+                                            data-split-line=old_line_str.clone()
+                                        >
+                                            <span>{old_line_text}</span>
+                                            {old_num.map(|ln| {
+                                                render_line_actions(CommentSide::Old, ln, None)
+                                            })}
+                                        </td>
+                                        <td
+                                            class=old_code_cls
+                                            data-split-side=old_num.map(|_| "old")
+                                            data-split-line=old_line_str.clone()
+                                        >
+                                            {old_line.map(|l| view! {
+                                                <div class="diff-code-inner">
+                                                    <span class=line_sigil_class(l.kind)>{line_sigil(l.kind)}</span>
+                                                    {render_code_line(l)}
+                                                </div>
+                                            })}
+                                        </td>
 
-                            {move || {
-                                if !new_composer_here() {
-                                    return None;
-                                }
-                                ctx.active_composer.get().map(|comp| {
-                                    let align = if is_context_pair { SplitAlign::Full } else { SplitAlign::Right };
-                                    render_split_composer_row(comp, submit_new.clone(), align, ctx.active_composer, ctx.on_create_thread)
-                                })
-                            }}
-                        </>
+                                        <td
+                                            id=new_id
+                                            class=new_gutter_cls
+                                            title={new_num.map(|_| "Click or drag to comment on new side")}
+                                            data-gutter-side=new_num.map(|_| "new")
+                                            data-gutter-line=new_line_str.clone()
+                                            data-split-side=new_num.map(|_| "new")
+                                            data-split-line=new_line_str.clone()
+                                        >
+                                            <span>{new_line_text}</span>
+                                            {new_num.map(|ln| {
+                                                render_line_actions(
+                                                    CommentSide::New,
+                                                    ln,
+                                                    (!ctx.is_commit_msg).then_some(ln),
+                                                )
+                                            })}
+                                        </td>
+                                        <td
+                                            class=new_code_cls
+                                            data-split-side=new_num.map(|_| "new")
+                                            data-split-line=new_line_str.clone()
+                                        >
+                                            {new_line.map(|l| view! {
+                                                <div class="diff-code-inner">
+                                                    <span class=line_sigil_class(l.kind)>{line_sigil(l.kind)}</span>
+                                                    {render_code_line(l)}
+                                                </div>
+                                            })}
+                                        </td>
+                                    </tr>
+
+                                    {old_thread_views}
+                                    {new_thread_views}
+
+                                    {move || {
+                                        if !old_composer_here() {
+                                            return None;
+                                        }
+                                        ctx.active_composer.get().map(|comp| {
+                                            let align = if is_context_pair { SplitAlign::Full } else { SplitAlign::Left };
+                                            render_split_composer_row(comp, submit_old.clone(), align, ctx.active_composer, ctx.on_create_thread)
+                                        })
+                                    }}
+
+                                    {move || {
+                                        if !new_composer_here() {
+                                            return None;
+                                        }
+                                        ctx.active_composer.get().map(|comp| {
+                                            let align = if is_context_pair { SplitAlign::Full } else { SplitAlign::Right };
+                                            render_split_composer_row(comp, submit_new.clone(), align, ctx.active_composer, ctx.on_create_thread)
+                                        })
+                                    }}
+                                </>
+                            }
+                            .into_any(),
+                        )
                     }
                 }).collect_view()}
             </tbody>
@@ -3854,9 +4033,29 @@ fn render_split_composer_row(
     }
 }
 
+fn insert_conflict_resolved_keys(
+    mc: &MergedChunk,
+    chunk_idx: usize,
+    conflict_idx: usize,
+    keys: &mut HashSet<(CommentSide, u32)>,
+) {
+    if let Some(resolved) = mc
+        .file
+        .chunks
+        .get(chunk_idx)
+        .and_then(|c| c.conflicts.get(conflict_idx))
+        .and_then(|b| b.resolved.as_ref())
+    {
+        for line in resolved {
+            keys.insert((CommentSide::New, line.new_line_number));
+        }
+    }
+}
+
 fn collect_rendered_code_keys(
     merged_chunks: &[MergedChunk],
-    split_chunks: &[Vec<SideBySideRow>],
+    unified_chunks: &[Vec<UnifiedRow>],
+    split_chunks: &[Vec<SplitRow>],
     chunk_limits: &[usize],
     mode: DiffViewMode,
 ) -> HashSet<(CommentSide, u32)> {
@@ -3873,39 +4072,62 @@ fn collect_rendered_code_keys(
             };
             let visible_rows = &rows[..chunk_limit.min(rows.len())];
             for row in visible_rows {
-                if let Some(old_n) = row
-                    .old_line_idx
-                    .and_then(|i| mc.line(i))
-                    .and_then(|l| l.old_line_number)
-                {
-                    keys.insert((CommentSide::Old, old_n));
-                }
-                if let Some(new_n) = row
-                    .new_line_idx
-                    .and_then(|i| mc.line(i))
-                    .and_then(|l| l.new_line_number)
-                {
-                    keys.insert((CommentSide::New, new_n));
+                match *row {
+                    SplitRow::Conflict {
+                        chunk_idx,
+                        conflict_idx,
+                    } => {
+                        insert_conflict_resolved_keys(mc, chunk_idx, conflict_idx, &mut keys);
+                    }
+                    SplitRow::Line(pair) => {
+                        if let Some(old_n) = pair
+                            .old_line_idx
+                            .and_then(|i| mc.line(i))
+                            .and_then(|l| l.old_line_number)
+                        {
+                            keys.insert((CommentSide::Old, old_n));
+                        }
+                        if let Some(new_n) = pair
+                            .new_line_idx
+                            .and_then(|i| mc.line(i))
+                            .and_then(|l| l.new_line_number)
+                        {
+                            keys.insert((CommentSide::New, new_n));
+                        }
+                    }
                 }
             }
         } else {
-            let limit = mc.lines.len().min(chunk_limit);
-            for idx in 0..limit {
-                let Some(line) = mc.line(idx) else {
-                    continue;
-                };
-                if line.kind == DiffLineKind::Delete {
-                    if let Some(old_n) = line.old_line_number {
-                        keys.insert((CommentSide::Old, old_n));
+            let Some(rows) = unified_chunks.get(merged_idx) else {
+                continue;
+            };
+            let visible_rows = &rows[..chunk_limit.min(rows.len())];
+            for row in visible_rows {
+                match *row {
+                    UnifiedRow::Conflict {
+                        chunk_idx,
+                        conflict_idx,
+                    } => {
+                        insert_conflict_resolved_keys(mc, chunk_idx, conflict_idx, &mut keys);
                     }
-                } else {
-                    if let Some(new_n) = line.new_line_number {
-                        keys.insert((CommentSide::New, new_n));
-                    }
-                    if line.kind == DiffLineKind::Context
-                        && let Some(old_n) = line.old_line_number
-                    {
-                        keys.insert((CommentSide::Old, old_n));
+                    UnifiedRow::Line(idx) => {
+                        let Some(line) = mc.line(idx) else {
+                            continue;
+                        };
+                        if line.kind == DiffLineKind::Delete {
+                            if let Some(old_n) = line.old_line_number {
+                                keys.insert((CommentSide::Old, old_n));
+                            }
+                        } else {
+                            if let Some(new_n) = line.new_line_number {
+                                keys.insert((CommentSide::New, new_n));
+                            }
+                            if line.kind == DiffLineKind::Context
+                                && let Some(old_n) = line.old_line_number
+                            {
+                                keys.insert((CommentSide::Old, old_n));
+                            }
+                        }
                     }
                 }
             }
@@ -4178,17 +4400,18 @@ mod tests {
         let merged = merge_chunks_for_file(&file, None);
 
         // Unified window limited to first 2 lines excludes the added line 11.
-        let unified_partial = collect_rendered_code_keys(&merged, &[], &[2], DiffViewMode::Unified);
+        let unified_chunks: Vec<Vec<UnifiedRow>> = merged.iter().map(build_unified_rows).collect();
+        let unified_partial =
+            collect_rendered_code_keys(&merged, &unified_chunks, &[], &[2], DiffViewMode::Unified);
         assert!(unified_partial.contains(&(CommentSide::Old, 10)));
         assert!(unified_partial.contains(&(CommentSide::New, 10)));
         assert!(unified_partial.contains(&(CommentSide::Old, 11)));
         assert!(!unified_partial.contains(&(CommentSide::New, 11)));
 
         // Split mode pairs Delete 11 + Add 11 onto row index 1, so limit 2 includes both sides.
-        let split_chunks: Vec<Vec<SideBySideRow>> =
-            merged.iter().map(pair_side_by_side_rows).collect();
+        let split_chunks: Vec<Vec<SplitRow>> = merged.iter().map(pair_side_by_side_rows).collect();
         let split_all =
-            collect_rendered_code_keys(&merged, &split_chunks, &[2], DiffViewMode::Split);
+            collect_rendered_code_keys(&merged, &[], &split_chunks, &[2], DiffViewMode::Split);
         assert!(split_all.contains(&(CommentSide::Old, 10)));
         assert!(split_all.contains(&(CommentSide::New, 10)));
         assert!(split_all.contains(&(CommentSide::Old, 11)));
@@ -4262,6 +4485,25 @@ mod tests {
         assert_eq!(next_progressive_window_limit(final_step, total), None);
         assert_eq!(next_progressive_window_limit(usize::MAX, total), None);
         assert_eq!(next_progressive_window_limit(0, 0), None);
+
+        // When a Full-view conflict snaps `shown_lines` past 300 (for example 310, 600, or 650),
+        // `next_progressive_window_limit_from_shown` advances cleanly without a no-op or double jump.
+        assert_eq!(
+            next_progressive_window_limit_from_shown(300, 310, 1_000),
+            Some(600)
+        );
+        assert_eq!(
+            next_progressive_window_limit_from_shown(300, 600, 1_000),
+            Some(900)
+        );
+        assert_eq!(
+            next_progressive_window_limit_from_shown(300, 650, 1_000),
+            Some(900)
+        );
+        assert_eq!(
+            next_progressive_window_limit_from_shown(300, 1_000, 1_000),
+            None
+        );
     }
 
     /// Verifies that `compute_chunk_window_segments` preserves prior segment prefixes as the window grows.
@@ -5131,5 +5373,172 @@ mod tests {
     fn card_columns_attr_constrains_full_content_mode_cards() {
         assert_eq!(card_columns_attr(ContentViewMode::Diff), "auto");
         assert_eq!(card_columns_attr(ContentViewMode::Full), "1");
+    }
+
+    /// Verifies progressive windowing keeps conflicts atomic, `collect_rendered_code_keys`
+    /// excludes synthetic old conflict lines while preserving resolved new lines, and
+    /// `required_window_limit_for_side_line` widens to include resolved lines inside a conflict.
+    #[test]
+    fn conflict_rows_preserve_resolved_keys_and_widen_progressive_windows() {
+        use tellit_types::{
+            ConflictBlock, ConflictOutcome, ConflictResolvedLine, FileConflictState,
+        };
+
+        let mut lines = Vec::new();
+        for n in 1..=350u32 {
+            lines.push(mk_line(DiffLineKind::Context, Some(n), Some(n), "ctx"));
+        }
+        // Conflict block at indices 350..360 spanning 8 deleted marker/input lines + 2 resolved adds.
+        let conflict_start = lines.len();
+        for offset in 0..8u32 {
+            lines.push(mk_line(
+                DiffLineKind::Delete,
+                Some(351 + offset),
+                None,
+                "conflict marker or input",
+            ));
+        }
+        let resolved_idx_1 = lines.len();
+        lines.push(mk_line(DiffLineKind::Add, None, Some(351), "resolved 1"));
+        let resolved_idx_2 = lines.len();
+        lines.push(mk_line(DiffLineKind::Add, None, Some(352), "resolved 2"));
+        let conflict_end = lines.len();
+
+        // Pad past LARGE_FILE_WINDOW_THRESHOLD (600) so progressive windowing is active.
+        for offset in 0..260u32 {
+            lines.push(mk_line(
+                DiffLineKind::Context,
+                Some(359 + offset),
+                Some(353 + offset),
+                "tail",
+            ));
+        }
+
+        let file = Arc::new(DiffFile {
+            path: String::from("src/conflict.rs"),
+            old_path: None,
+            status: FileStatus::Modified,
+            additions: 2,
+            deletions: 8,
+            is_generated: false,
+            chunks: alloc::vec![DiffChunk {
+                old_start: 1,
+                old_lines: 618,
+                new_start: 1,
+                new_lines: 612,
+                header: String::from("@@ -1,618 +1,612 @@"),
+                lines,
+                conflicts: alloc::vec![ConflictBlock {
+                    line_start: conflict_start,
+                    line_end: conflict_end,
+                    conflict_index: 1,
+                    conflict_total: 1,
+                    outcome: ConflictOutcome::ManualMerge,
+                    sections: Vec::new(),
+                    resolved: Some(alloc::vec![
+                        ConflictResolvedLine {
+                            new_line_number: 351,
+                            orig_line_idx: resolved_idx_1,
+                            content: String::from("resolved 1"),
+                            syntax_spans: Vec::new(),
+                        },
+                        ConflictResolvedLine {
+                            new_line_number: 352,
+                            orig_line_idx: resolved_idx_2,
+                            content: String::from("resolved 2"),
+                            syntax_spans: Vec::new(),
+                        },
+                    ]),
+                }],
+            }],
+            chunks_loaded: true,
+            conflict_state: Some(FileConflictState::Resolved),
+        });
+        let merged = merge_chunks_for_file(&file, None);
+        let unified = merged.iter().map(build_unified_rows).collect::<Vec<_>>();
+        let split = merged
+            .iter()
+            .map(pair_side_by_side_rows)
+            .collect::<Vec<_>>();
+
+        // The 10-line conflict collapses to one atomic row at index 350 in both Unified and Split.
+        assert_eq!(
+            unified[0][350],
+            UnifiedRow::Conflict {
+                chunk_idx: 0,
+                conflict_idx: 0,
+            }
+        );
+        assert_eq!(
+            split[0][350],
+            SplitRow::Conflict {
+                chunk_idx: 0,
+                conflict_idx: 0,
+            }
+        );
+
+        // Progressive segments over Unified/Split row counts never cut inside the conflict row.
+        let total_merged = merged[0].lines.len();
+        let segs = compute_chunk_window_segments(
+            &[unified[0].len()],
+            total_merged,
+            CHUNK_WINDOW_STEP_LINES * 2,
+            CHUNK_WINDOW_STEP_LINES,
+        );
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0].row_start..segs[0].row_end, 0..300);
+        assert_eq!(segs[1].row_start..segs[1].row_end, 300..600);
+        assert!(segs[1].row_start <= 350 && 350 < segs[1].row_end);
+
+        // `collect_rendered_code_keys` includes resolved New lines (351, 352) and excludes
+        // synthetic Old conflict lines (351..=358) in both Unified and Split modes.
+        let unified_keys =
+            collect_rendered_code_keys(&merged, &unified, &[], &[400], DiffViewMode::Unified);
+        assert!(unified_keys.contains(&(CommentSide::New, 351)));
+        assert!(unified_keys.contains(&(CommentSide::New, 352)));
+        for old_ln in 351..=358 {
+            assert!(!unified_keys.contains(&(CommentSide::Old, old_ln)));
+        }
+
+        let split_keys =
+            collect_rendered_code_keys(&merged, &[], &split, &[400], DiffViewMode::Split);
+        assert!(split_keys.contains(&(CommentSide::New, 351)));
+        assert!(split_keys.contains(&(CommentSide::New, 352)));
+        for old_ln in 351..=358 {
+            assert!(!split_keys.contains(&(CommentSide::Old, old_ln)));
+        }
+
+        // `required_window_limit_for_side_line` finds resolved New line 352 past the 300-row
+        // window and ignores synthetic Old lines inside the conflict.
+        assert_eq!(
+            required_window_limit_for_side_line(
+                &merged,
+                DiffViewMode::Unified,
+                CHUNK_WINDOW_STEP_LINES,
+                CommentSide::New,
+                352,
+            ),
+            Some(align_window_limit_to_step(351 + CHUNK_WINDOW_STEP_LINES))
+        );
+        assert_eq!(
+            required_window_limit_for_side_line(
+                &merged,
+                DiffViewMode::Split,
+                CHUNK_WINDOW_STEP_LINES,
+                CommentSide::New,
+                352,
+            ),
+            Some(align_window_limit_to_step(351 + CHUNK_WINDOW_STEP_LINES))
+        );
+        assert_eq!(
+            required_window_limit_for_side_line(
+                &merged,
+                DiffViewMode::Unified,
+                CHUNK_WINDOW_STEP_LINES,
+                CommentSide::Old,
+                355,
+            ),
+            None
+        );
     }
 }

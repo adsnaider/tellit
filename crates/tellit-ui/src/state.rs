@@ -280,6 +280,16 @@ pub fn full_line_element_id(path: &str, line_num: u32) -> String {
     out
 }
 
+/// Builds a stable DOM element ID for scrolling to a conflict block card inside a diff chunk.
+#[must_use]
+pub fn conflict_block_element_id(path: &str, chunk_index: usize, conflict_index: usize) -> String {
+    let mut out = String::from("conflict-");
+    push_sanitized_id(&mut out, path);
+    out.push('-');
+    out.push_str(&alloc::format!("{chunk_index}-{conflict_index}"));
+    out
+}
+
 fn local_storage() -> Option<web_sys::Storage> {
     web_sys::window()?.local_storage().ok()?
 }
@@ -1053,6 +1063,10 @@ mod tests {
         assert_eq!(
             full_line_element_id("Commit Message", 1),
             "fullline-Commit_Message-1"
+        );
+        assert_eq!(
+            conflict_block_element_id("src/main.rs", 2, 1),
+            "conflict-src_main_rs-2-1"
         );
     }
 }

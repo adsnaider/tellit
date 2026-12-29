@@ -2329,3 +2329,538 @@ async fn jj_parent_diff_comments_include_base_commit_old_threads_alongside_head_
     server.shutdown();
     server.wait().await.unwrap();
 }
+
+/// Verifies anchored left-side comments stay isolated to their originating change across change
+/// counts, evolog commits, explicit cross-change interdiffs, same-change evolog interdiffs, and
+/// parent rebases including renamed `old_path` files.
+#[tokio::test]
+async fn jj_anchored_comments_preserve_isolation_counts_evolog_and_old_side_across_interdiffs_and_rebase()
+ {
+    let repo = setup_jj_test_repo();
+    let root = repo.path();
+
+    fs::create_dir_all(root.join("docs")).unwrap();
+    fs::write(root.join("docs/guide.md"), "# Guide\n\nKeep line.\n").unwrap();
+    fs::write(
+        root.join("docs/old_name.md"),
+        "Line 1\nDeleted line from rename\nLine 3\n",
+    )
+    .unwrap();
+    run_jj_test(root, &["describe", "-m", "docs: parent"]);
+    let parent_change = run_jj_test(root, &["log", "-r", "@", "--no-graph", "-T", "change_id"]);
+    let parent_commit_1 = run_jj_test(root, &["log", "-r", "@", "--no-graph", "-T", "commit_id"]);
+
+    run_jj_test(root, &["new", "-m", "docs: child rename"]);
+    fs::remove_file(root.join("docs/old_name.md")).unwrap();
+    fs::write(root.join("docs/new_name.md"), "Line 1\nLine 3\n").unwrap();
+    fs::write(root.join("docs/guide.md"), "# Guide\n\nChild edit v1.\n").unwrap();
+    let child_change = run_jj_test(root, &["log", "-r", "@", "--no-graph", "-T", "change_id"]);
+    let child_commit_1 = run_jj_test(root, &["log", "-r", "@", "--no-graph", "-T", "commit_id"]);
+
+    let server = start_server(
+        ServerConfig::new(root.to_path_buf())
+            .with_port(Some(0))
+            .with_keep_alive(true)
+            .with_quiet(true),
+    )
+    .await
+    .unwrap();
+    let client = reqwest::Client::new();
+
+    // 1. Post an anchored left-side comment on child's renamed `old_path` anchored to parent A1.
+    let anchored_created: CreateCommentResponse = client
+        .post(format!("{}/api/jj/comments", server.url))
+        .json(&CreateCommentRequest {
+            commit_id: child_commit_1.clone(),
+            anchor_commit_id: Some(parent_commit_1.clone()),
+            file_path: String::from("docs/old_name.md"),
+            line_range: Some(LineRangeSpec { start: 2, end: 2 }),
+            content: String::from("Why drop this line during rename?"),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Parent has 0 comments of its own: GET /api/jj/comments?target=A1 is empty.
+    let parent_empty: JjCommentsResponse = client
+        .get(format!(
+            "{}/api/jj/comments?target={parent_commit_1}",
+            server.url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(parent_empty.threads.is_empty());
+
+    // /api/jj/changes credits only the child (child=1, parent=0).
+    let changes_resp: JjChangesResponse = client
+        .get(format!("{}/api/jj/changes", server.url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let child_entry = changes_resp
+        .changes
+        .iter()
+        .find(|c| c.change_id == child_change)
+        .expect("child change must appear in /api/jj/changes");
+    let parent_entry = changes_resp
+        .changes
+        .iter()
+        .find(|c| c.change_id == parent_change)
+        .expect("parent change must appear in /api/jj/changes");
+    assert_eq!(child_entry.comment_count, 1);
+    assert_eq!(child_entry.unresolved_comment_count, 1);
+    assert_eq!(parent_entry.comment_count, 0);
+    assert_eq!(parent_entry.unresolved_comment_count, 0);
+
+    // /api/jj/changes/<child>/commits credits child_commit_1 and never synthesizes parent_commit_1.
+    let evolog_resp: JjCommitsResponse = client
+        .get(format!(
+            "{}/api/jj/changes/{child_change}/commits",
+            server.url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !evolog_resp
+            .commits
+            .iter()
+            .any(|c| c.commit_id == parent_commit_1)
+    );
+    let child_rev_entry = evolog_resp
+        .commits
+        .iter()
+        .find(|c| c.commit_id == child_commit_1)
+        .expect("child_commit_1 must appear in evolog");
+    assert_eq!(child_rev_entry.comment_count, 1);
+    assert_eq!(child_rev_entry.unresolved_comment_count, 1);
+
+    // 2. Add a comment directly on parent A1 and an unanchored comment on child B1.
+    let _parent_own: CreateCommentResponse = client
+        .post(format!("{}/api/jj/comments", server.url))
+        .json(&CreateCommentRequest {
+            commit_id: parent_commit_1.clone(),
+            anchor_commit_id: None,
+            file_path: String::from("docs/guide.md"),
+            line_range: Some(LineRangeSpec { start: 1, end: 1 }),
+            content: String::from("Parent-only comment"),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let child_b1_own: CreateCommentResponse = client
+        .post(format!("{}/api/jj/comments", server.url))
+        .json(&CreateCommentRequest {
+            commit_id: child_commit_1.clone(),
+            anchor_commit_id: None,
+            file_path: String::from("docs/guide.md"),
+            line_range: Some(LineRangeSpec { start: 3, end: 3 }),
+            content: String::from("Child B1 comment"),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Explicit cross-change interdiff (?target=B1&base=A1) hides parent's comment.
+    let explicit_interdiff: JjCommentsResponse = client
+        .get(format!(
+            "{}/api/jj/comments?target={child_commit_1}&base={parent_commit_1}",
+            server.url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(explicit_interdiff.threads.len(), 2);
+    assert!(
+        explicit_interdiff
+            .threads
+            .iter()
+            .all(|t| t.change_id == child_change)
+    );
+
+    // 3. Amend child B1 -> B2 and verify same-change evolog interdiff B1..B2 keeps the A1-anchored
+    //    thread on CommentSide::Old (and B1's unanchored thread on Old as well).
+    fs::write(root.join("docs/guide.md"), "# Guide\n\nChild edit v2.\n").unwrap();
+    let child_commit_2 = run_jj_test(root, &["log", "-r", "@", "--no-graph", "-T", "commit_id"]);
+    assert_ne!(child_commit_2, child_commit_1);
+
+    let evolog_interdiff: JjCommentsResponse = client
+        .get(format!(
+            "{}/api/jj/comments?target={child_commit_2}&base={child_commit_1}",
+            server.url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(evolog_interdiff.threads.len(), 2);
+    let anchored_in_evolog = evolog_interdiff
+        .threads
+        .iter()
+        .find(|t| t.id == anchored_created.thread_id)
+        .expect("A1-anchored thread must appear in B1..B2 interdiff");
+    assert_eq!(anchored_in_evolog.side, CommentSide::Old);
+    assert_eq!(anchored_in_evolog.commit_id, parent_commit_1);
+    assert_eq!(
+        anchored_in_evolog.originated_commit_id.as_deref(),
+        Some(child_commit_1.as_str())
+    );
+    assert_eq!(anchored_in_evolog.file_path, "docs/old_name.md");
+
+    let b1_in_evolog = evolog_interdiff
+        .threads
+        .iter()
+        .find(|t| t.id == child_b1_own.thread_id)
+        .expect("B1 thread must appear in B1..B2 interdiff");
+    assert_eq!(b1_in_evolog.side, CommentSide::Old);
+    assert_eq!(b1_in_evolog.commit_id, child_commit_1);
+
+    // 4. Amend parent A1 -> A2 (rebasing child B onto A2 -> B3) and verify the A1-anchored thread
+    //    on renamed `docs/old_name.md` stays on CommentSide::Old while B1's thread stays New.
+    run_jj_test(
+        root,
+        &["describe", "-r", &parent_change, "-m", "docs: parent v2"],
+    );
+    let parent_commit_2 = run_jj_test(
+        root,
+        &["log", "-r", &parent_change, "--no-graph", "-T", "commit_id"],
+    );
+    let child_commit_3 = run_jj_test(
+        root,
+        &["log", "-r", &child_change, "--no-graph", "-T", "commit_id"],
+    );
+    assert_ne!(parent_commit_2, parent_commit_1);
+    assert_ne!(child_commit_3, child_commit_2);
+
+    let rebased_comments: JjCommentsResponse = client
+        .get(format!(
+            "{}/api/jj/comments?target={child_commit_3}",
+            server.url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rebased_comments.threads.len(), 2);
+    let anchored_after_rebase = rebased_comments
+        .threads
+        .iter()
+        .find(|t| t.id == anchored_created.thread_id)
+        .expect("A1-anchored thread must remain after parent rebase");
+    assert_eq!(anchored_after_rebase.side, CommentSide::Old);
+    assert_eq!(anchored_after_rebase.commit_id, parent_commit_1);
+    assert_eq!(
+        anchored_after_rebase.originated_commit_id.as_deref(),
+        Some(child_commit_1.as_str())
+    );
+    assert_eq!(anchored_after_rebase.file_path, "docs/old_name.md");
+
+    let b1_after_rebase = rebased_comments
+        .threads
+        .iter()
+        .find(|t| t.id == child_b1_own.thread_id)
+        .expect("B1 thread must remain after parent rebase");
+    assert_eq!(b1_after_rebase.side, CommentSide::New);
+
+    server.shutdown();
+    server.wait().await.unwrap();
+}
+
+/// Verifies `POST /api/jj/comments` validates `commitId` and `anchorCommitId`, returning HTTP 400
+/// for blank, nonexistent, overlong, control-character, leading-dash, ambiguous-prefix, empty, and
+/// multi-commit revsets without writing any `.tellit/` threads.
+#[tokio::test]
+async fn post_jj_comment_rejects_invalid_commit_and_anchor_ids_with_bad_request() {
+    let repo = setup_jj_test_repo();
+    let root = repo.path();
+
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/lib.rs"), "pub fn init() {}\n").unwrap();
+    run_jj_test(root, &["describe", "-m", "commit 0"]);
+    run_jj_test(
+        root,
+        &["config", "set", "--repo", "revsets.short-prefixes", "all()"],
+    );
+    let first_commit = run_jj_test(root, &["log", "-r", "@", "--no-graph", "-T", "commit_id"]);
+
+    // Create commits until two visible commits share the same first hex character (at most 17 by
+    // pigeonhole principle over the 16-character hex alphabet) to get a deterministic ambiguous
+    // 1-character commit prefix.
+    let mut seen_prefixes: std::collections::HashSet<char> = std::collections::HashSet::new();
+    seen_prefixes.insert(first_commit.chars().next().unwrap());
+    let mut ambiguous_prefix: Option<String> = None;
+    let mut second_commit = String::new();
+    for idx in 1..=17 {
+        run_jj_test(root, &["new", "-m", &format!("commit {idx}")]);
+        let cid = run_jj_test(root, &["log", "-r", "@", "--no-graph", "-T", "commit_id"]);
+        if second_commit.is_empty() {
+            second_commit = cid.clone();
+        }
+        let first_char = cid.chars().next().unwrap();
+        if !seen_prefixes.insert(first_char) {
+            ambiguous_prefix = Some(first_char.to_string());
+            break;
+        }
+    }
+    let ambiguous_prefix =
+        ambiguous_prefix.expect("17 commits must produce a colliding 1-char hex prefix");
+    let head_commit = run_jj_test(root, &["log", "-r", "@", "--no-graph", "-T", "commit_id"]);
+
+    let server = start_server(
+        ServerConfig::new(root.to_path_buf())
+            .with_port(Some(0))
+            .with_keep_alive(true)
+            .with_quiet(true),
+    )
+    .await
+    .unwrap();
+    let client = reqwest::Client::new();
+
+    let invalid_revs = vec![
+        String::new(),
+        String::from("   "),
+        String::from("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"),
+        String::from("nonexistent-rev"),
+        format!("{head_commit}0000"),
+        "a".repeat(300),
+        format!("{head_commit}\0"),
+        format!("{head_commit}\n"),
+        String::from("--help"),
+        String::from("((("),
+        ambiguous_prefix,
+        String::from("all()"),
+        format!("{first_commit} | {second_commit}"),
+        String::from("none()"),
+    ];
+
+    for bad_rev in &invalid_revs {
+        // Invalid `anchorCommitId` with valid `commitId` -> 400.
+        let anchor_resp = client
+            .post(format!("{}/api/jj/comments", server.url))
+            .json(&CreateCommentRequest {
+                commit_id: head_commit.clone(),
+                anchor_commit_id: Some(bad_rev.clone()),
+                file_path: String::from("src/lib.rs"),
+                line_range: Some(LineRangeSpec { start: 1, end: 1 }),
+                content: String::from("should fail"),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            anchor_resp.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 for invalid anchorCommitId={bad_rev:?}"
+        );
+
+        // Invalid `commitId` with no `anchorCommitId` -> 400.
+        let commit_resp = client
+            .post(format!("{}/api/jj/comments", server.url))
+            .json(&CreateCommentRequest {
+                commit_id: bad_rev.clone(),
+                anchor_commit_id: None,
+                file_path: String::from("src/lib.rs"),
+                line_range: Some(LineRangeSpec { start: 1, end: 1 }),
+                content: String::from("should fail"),
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            commit_resp.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 for invalid commitId={bad_rev:?}"
+        );
+    }
+
+    // No thread files should have been created by any rejected request.
+    assert!(
+        !root.join(".tellit").exists(),
+        ".tellit/ must not be created when all comment requests are rejected"
+    );
+
+    // Valid request with distinct anchorCommitId succeeds with 200 OK.
+    let valid_resp = client
+        .post(format!("{}/api/jj/comments", server.url))
+        .json(&CreateCommentRequest {
+            commit_id: head_commit.clone(),
+            anchor_commit_id: Some(first_commit.clone()),
+            file_path: String::from("src/lib.rs"),
+            line_range: Some(LineRangeSpec { start: 1, end: 1 }),
+            content: String::from("valid anchored note"),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(valid_resp.status(), StatusCode::OK);
+
+    // Same-commit anchorCommitId succeeds, omits `anchor_commit_id` on disk, and maps as New
+    // with `originated_commit_id: None`.
+    let head_change = run_jj_test(root, &["log", "-r", "@", "--no-graph", "-T", "change_id"]);
+    let same_anchor_resp = client
+        .post(format!("{}/api/jj/comments", server.url))
+        .json(&CreateCommentRequest {
+            commit_id: head_commit.clone(),
+            anchor_commit_id: Some(head_commit.clone()),
+            file_path: String::from("src/lib.rs"),
+            line_range: Some(LineRangeSpec { start: 1, end: 1 }),
+            content: String::from("same commit anchor"),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(same_anchor_resp.status(), StatusCode::OK);
+    let same_created: CreateCommentResponse = same_anchor_resp.json().await.unwrap();
+    let stored_same_json = fs::read_to_string(
+        root.join(".tellit")
+            .join(&head_change)
+            .join(&head_commit)
+            .join(format!("{}.json", same_created.thread_id)),
+    )
+    .unwrap();
+    assert!(!stored_same_json.contains("anchor_commit_id"));
+
+    let head_threads: JjCommentsResponse = client
+        .get(format!(
+            "{}/api/jj/comments?target={head_commit}",
+            server.url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let same_thread = head_threads
+        .threads
+        .iter()
+        .find(|t| t.id == same_created.thread_id)
+        .expect("same-commit anchored thread must be returned");
+    assert_eq!(same_thread.side, CommentSide::New);
+    assert_eq!(same_thread.commit_id, head_commit);
+    assert_eq!(same_thread.originated_commit_id, None);
+
+    // Amend head (B1 -> B2) so `head_commit` becomes a hidden historical evolog commit, then
+    // verify both anchoring B2 to hidden B1 and commenting directly on hidden B1 succeed.
+    fs::write(root.join("src/lib.rs"), "pub fn init_v2() {}\n").unwrap();
+    let head_commit_v2 = run_jj_test(root, &["log", "-r", "@", "--no-graph", "-T", "commit_id"]);
+    assert_ne!(head_commit_v2, head_commit);
+
+    let anchored_hidden_resp = client
+        .post(format!("{}/api/jj/comments", server.url))
+        .json(&CreateCommentRequest {
+            commit_id: head_commit_v2.clone(),
+            anchor_commit_id: Some(head_commit.clone()),
+            file_path: String::from("src/lib.rs"),
+            line_range: Some(LineRangeSpec { start: 1, end: 1 }),
+            content: String::from("anchored to hidden B1"),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anchored_hidden_resp.status(), StatusCode::OK);
+    let anchored_hidden: CreateCommentResponse = anchored_hidden_resp.json().await.unwrap();
+
+    let direct_hidden_resp = client
+        .post(format!("{}/api/jj/comments", server.url))
+        .json(&CreateCommentRequest {
+            commit_id: head_commit.clone(),
+            anchor_commit_id: None,
+            file_path: String::from("src/lib.rs"),
+            line_range: Some(LineRangeSpec { start: 1, end: 1 }),
+            content: String::from("direct on hidden B1"),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(direct_hidden_resp.status(), StatusCode::OK);
+    let direct_hidden: CreateCommentResponse = direct_hidden_resp.json().await.unwrap();
+
+    let evolog_threads: JjCommentsResponse = client
+        .get(format!(
+            "{}/api/jj/comments?target={head_commit_v2}&base={head_commit}",
+            server.url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let anchored_hidden_wire = evolog_threads
+        .threads
+        .iter()
+        .find(|t| t.id == anchored_hidden.thread_id)
+        .expect("B2 thread anchored to hidden B1 must appear in B1..B2 interdiff");
+    assert_eq!(anchored_hidden_wire.side, CommentSide::Old);
+    assert_eq!(anchored_hidden_wire.commit_id, head_commit);
+    assert_eq!(
+        anchored_hidden_wire.originated_commit_id.as_deref(),
+        Some(head_commit_v2.as_str())
+    );
+    let direct_hidden_wire = evolog_threads
+        .threads
+        .iter()
+        .find(|t| t.id == direct_hidden.thread_id)
+        .expect("direct hidden B1 thread must appear in B1..B2 interdiff");
+    assert_eq!(direct_hidden_wire.side, CommentSide::Old);
+    assert_eq!(direct_hidden_wire.commit_id, head_commit);
+    assert_eq!(direct_hidden_wire.originated_commit_id, None);
+
+    server.shutdown();
+    server.wait().await.unwrap();
+
+    // Non-jj repository failures must return HTTP 500 rather than HTTP 400.
+    let non_jj_dir = tempdir().unwrap();
+    let non_jj_server = start_server(
+        ServerConfig::new(non_jj_dir.path().to_path_buf())
+            .with_port(Some(0))
+            .with_keep_alive(true)
+            .with_quiet(true),
+    )
+    .await
+    .unwrap();
+    let non_jj_resp = client
+        .post(format!("{}/api/jj/comments", non_jj_server.url))
+        .json(&CreateCommentRequest {
+            commit_id: String::from("@"),
+            anchor_commit_id: None,
+            file_path: String::from("src/lib.rs"),
+            line_range: Some(LineRangeSpec { start: 1, end: 1 }),
+            content: String::from("should fail with 500"),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(non_jj_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    non_jj_server.shutdown();
+    non_jj_server.wait().await.unwrap();
+}

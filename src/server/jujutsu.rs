@@ -1461,7 +1461,9 @@ impl JujutsuService {
     ///
     /// # Errors
     ///
-    /// Returns [`JujutsuError`] if any field is invalid or writing to `.tellit/` fails.
+    /// Returns [`JujutsuError::InvalidInput`] if `commit_id`, `anchor_commit_id`, `file_path`,
+    /// `line_range`, or `content` is invalid or does not resolve to a unique commit, or another
+    /// [`JujutsuError`] if running `jj` or writing to `.tellit/` fails.
     pub async fn add_comment(
         &self,
         commit_id: &str,
@@ -1470,11 +1472,14 @@ impl JujutsuService {
         line_range: Option<LineRangeSpec>,
         content: &str,
     ) -> Result<String, JujutsuError> {
-        let trimmed_commit = commit_id.trim();
-        let trimmed_content = content.trim();
-        if trimmed_commit.is_empty() || trimmed_content.is_empty() {
+        let trimmed_commit = validate_comment_rev_syntax("commitId", commit_id)?;
+        let trimmed_anchor = match anchor_commit_id {
+            Some(raw) => Some(validate_comment_rev_syntax("anchorCommitId", raw)?),
+            None => None,
+        };
+        if content.trim().is_empty() {
             return Err(JujutsuError::InvalidInput(String::from(
-                "commitId and non-empty content are required",
+                "non-empty content is required",
             )));
         }
 
@@ -1494,21 +1499,33 @@ impl JujutsuService {
             None => None,
         };
 
+        let (target_ids, resolved_anchor) = match trimmed_anchor {
+            Some(anchor_rev) => {
+                let (target_ids, anchor_ids) = tokio::try_join!(
+                    self.resolve_unique_comment_rev("commitId", trimmed_commit),
+                    self.resolve_unique_comment_rev("anchorCommitId", anchor_rev),
+                )?;
+                (target_ids, Some(anchor_ids.commit_id))
+            }
+            None => (
+                self.resolve_unique_comment_rev("commitId", trimmed_commit)
+                    .await?,
+                None,
+            ),
+        };
+
         let store = self.store_dir();
         let repo_root = self.repo_path.clone();
-        let commit_owned = String::from(trimmed_commit);
-        let anchor_owned = anchor_commit_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from);
         let content_owned = String::from(content);
 
         tokio::task::spawn_blocking(move || {
-            crate::add_comment_anchored_in(
+            crate::write_comment_thread(
                 &store,
                 &repo_root,
-                &commit_owned,
-                anchor_owned.as_deref(),
+                &repo_root,
+                &target_ids.change_id,
+                &target_ids.commit_id,
+                resolved_anchor,
                 &clean_path,
                 range,
                 content_owned,
@@ -1517,6 +1534,47 @@ impl JujutsuService {
         })
         .await
         .map_err(|err| JujutsuError::Io(io::Error::other(err)))?
+    }
+
+    async fn resolve_unique_comment_rev(
+        &self,
+        field: &str,
+        trimmed_rev: &str,
+    ) -> Result<crate::RevisionIds, JujutsuError> {
+        let rev_arg = alloc::format!("--revision={trimmed_rev}");
+        let output = match self
+            .run_jj(&[
+                "log",
+                &rev_arg,
+                "--limit=2",
+                "--no-graph",
+                "-T",
+                crate::JJ_REV_INFO_TEMPLATE,
+            ])
+            .await
+        {
+            Ok(out) => out,
+            Err(JujutsuError::CommandFailed { stderr, .. })
+                if is_jj_revision_input_error(&stderr) =>
+            {
+                return Err(JujutsuError::InvalidInput(alloc::format!(
+                    "invalid {field} '{trimmed_rev}': {stderr}"
+                )));
+            }
+            Err(err) => return Err(err),
+        };
+
+        crate::parse_rev_info_output(&output).map_err(|err| match err {
+            crate::RevInfoParseError::Empty => JujutsuError::InvalidInput(alloc::format!(
+                "{field} '{trimmed_rev}' did not resolve to any commit"
+            )),
+            crate::RevInfoParseError::Multiple => JujutsuError::InvalidInput(alloc::format!(
+                "{field} '{trimmed_rev}' resolved to multiple commits; specify a single commit"
+            )),
+            crate::RevInfoParseError::Malformed => JujutsuError::Store(alloc::format!(
+                "unexpected jj log output for {field} '{trimmed_rev}'"
+            )),
+        })
     }
 
     /// Appends a reply to an existing `.tellit/` comment thread and returns the canonical UUID.
@@ -2605,6 +2663,14 @@ fn apply_threads_to_evolog_commits(commits: &mut Vec<JjCommit>, threads: &[Threa
     }
 }
 
+fn has_distinct_anchor_commit(thread: &ThreadInfo) -> bool {
+    thread
+        .anchor_commit_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|a| !a.is_empty() && !commit_id_matches(a, &thread.commit_id))
+}
+
 fn map_threads_for_diff(
     target_commit_id: &str,
     base_commit_id: Option<&str>,
@@ -2645,7 +2711,12 @@ fn map_threads_for_diff(
         }
     }
     for t in source_threads {
-        insert_thread(&mut ordered_ids, &mut by_id, t, CommentSide::New, false);
+        let fallback_side = if has_distinct_anchor_commit(&t) {
+            CommentSide::Old
+        } else {
+            CommentSide::New
+        };
+        insert_thread(&mut ordered_ids, &mut by_id, t, fallback_side, false);
     }
 
     ordered_ids
@@ -2656,12 +2727,7 @@ fn map_threads_for_diff(
 
 fn thread_info_to_wire(thread: ThreadInfo, side: CommentSide) -> JjCommentThread {
     let effective_anchor = String::from(thread.effective_anchor_commit_id());
-    let originated_commit_id = thread
-        .anchor_commit_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|a| !a.is_empty() && !commit_id_matches(a, &thread.commit_id))
-        .map(|_| thread.commit_id);
+    let originated_commit_id = has_distinct_anchor_commit(&thread).then_some(thread.commit_id);
     JjCommentThread {
         id: thread.thread_id,
         change_id: thread.change_id,
@@ -2731,6 +2797,60 @@ pub fn validate_repo_relative_path(raw: &str) -> Result<PathBuf, JujutsuError> {
         )));
     }
     Ok(clean)
+}
+
+const MAX_COMMENT_REV_LEN: usize = 256;
+
+fn validate_comment_rev_syntax<'a>(field: &str, raw: &'a str) -> Result<&'a str, JujutsuError> {
+    if raw.chars().any(char::is_control) {
+        return Err(JujutsuError::InvalidInput(alloc::format!(
+            "{field} contains invalid control characters"
+        )));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(JujutsuError::InvalidInput(alloc::format!(
+            "{field} cannot be empty"
+        )));
+    }
+    if trimmed.len() > MAX_COMMENT_REV_LEN {
+        return Err(JujutsuError::InvalidInput(alloc::format!(
+            "{field} exceeds maximum length of {MAX_COMMENT_REV_LEN} bytes"
+        )));
+    }
+    if trimmed.starts_with('-') {
+        return Err(JujutsuError::InvalidInput(alloc::format!(
+            "{field} cannot start with '-'"
+        )));
+    }
+    Ok(trimmed)
+}
+
+fn is_jj_revision_input_error(stderr: &str) -> bool {
+    let trimmed = stderr.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.lines().any(|line| {
+        let l = line.trim_start();
+        l.starts_with("config error:")
+            || l.starts_with("internal error:")
+            || l.starts_with("error: there is no jj repo")
+            || l.starts_with("there is no jj repo")
+    }) {
+        return false;
+    }
+    lower.contains("failed to parse revset")
+        || (lower.contains("revision ")
+            && (lower.contains("doesn't exist") || lower.contains("does not exist")))
+        || lower.contains("is ambiguous")
+        || lower.contains("not a valid revision")
+        || lower.contains("not a valid hexadecimal prefix")
+        || lower.contains("doesn't have a working-copy commit")
+        || lower.contains("resolved to more than one")
+        || lower.contains("invalid commit id")
+        || lower.contains("invalid change id")
 }
 
 fn normalize_blob_rev(raw_rev: Option<&str>) -> Result<String, JujutsuError> {
@@ -3039,21 +3159,86 @@ mod tests {
         assert_eq!(after_amend[0].side, CommentSide::Old);
         assert_eq!(after_amend[0].commit_id, "parent1111");
 
-        // 3. Amending parent A1 -> A2 and rebasing B onto A2 keeps B's ownership without
-        //    mis-anchoring the historical A1 thread onto A2's Old side.
+        // 3. Amending parent A1 -> A2 and rebasing B onto A2 keeps the anchored deletion thread
+        //    on Old (preserving Old-side line and renamed-file matching) while unanchored threads
+        //    stay on New.
         let after_parent_rebase = map_threads_for_diff(
             "child2222",
             Some("parent2222"),
-            alloc::vec![deletion_thread.clone()],
+            alloc::vec![deletion_thread.clone(), head_thread.clone()],
             Vec::new(),
         );
-        assert_eq!(after_parent_rebase.len(), 1);
+        assert_eq!(after_parent_rebase.len(), 2);
         assert_eq!(after_parent_rebase[0].id, "t-del");
         assert_eq!(after_parent_rebase[0].change_id, "chg-child");
         assert_eq!(after_parent_rebase[0].commit_id, "parent1111");
-        assert_eq!(after_parent_rebase[0].side, CommentSide::New);
+        assert_eq!(
+            after_parent_rebase[0].originated_commit_id.as_deref(),
+            Some("child1111")
+        );
+        assert_eq!(after_parent_rebase[0].side, CommentSide::Old);
+        assert_eq!(after_parent_rebase[1].id, "t-head");
+        assert_eq!(after_parent_rebase[1].side, CommentSide::New);
 
-        // 4. Evolog attribution counts both threads on `child1111` and never synthesizes `parent1111`.
+        // 4. Same-change evolog interdiff B1 -> B2 keeps the A1-anchored deletion thread on Old,
+        //    maps the unanchored B1 thread to Old (matching base B1), and keeps B2 threads on New.
+        let head_v2_thread = ThreadInfo {
+            thread_id: String::from("t-head-v2"),
+            change_id: String::from("chg-child"),
+            commit_id: String::from("child2222"),
+            git_commit_hash: String::from("child2222"),
+            anchor_commit_id: None,
+            filepath: String::from("docs/guide.md"),
+            line_range: Some(LineRange { start: 10, end: 10 }),
+            comments: alloc::vec![String::from("Latest note")],
+            resolved: false,
+        };
+        let evolog_interdiff = map_threads_for_diff(
+            "child2222",
+            Some("child1111"),
+            alloc::vec![deletion_thread.clone(), head_thread.clone(), head_v2_thread],
+            Vec::new(),
+        );
+        assert_eq!(evolog_interdiff.len(), 3);
+        let evolog_del = evolog_interdiff.iter().find(|t| t.id == "t-del").unwrap();
+        assert_eq!(evolog_del.side, CommentSide::Old);
+        assert_eq!(evolog_del.commit_id, "parent1111");
+        assert_eq!(
+            evolog_del.originated_commit_id.as_deref(),
+            Some("child1111")
+        );
+        let evolog_b1 = evolog_interdiff.iter().find(|t| t.id == "t-head").unwrap();
+        assert_eq!(evolog_b1.side, CommentSide::Old);
+        assert_eq!(evolog_b1.commit_id, "child1111");
+        assert_eq!(evolog_b1.originated_commit_id, None);
+        let evolog_b2 = evolog_interdiff
+            .iter()
+            .find(|t| t.id == "t-head-v2")
+            .unwrap();
+        assert_eq!(evolog_b2.side, CommentSide::New);
+
+        // 5. Explicit cross-change interdiff C1 -> B1 keeps the A1-anchored thread on Old while
+        //    unanchored B1 stays on New.
+        let cross_change_interdiff = map_threads_for_diff(
+            "child1111",
+            Some("other3333"),
+            alloc::vec![deletion_thread.clone(), head_thread.clone()],
+            Vec::new(),
+        );
+        assert_eq!(cross_change_interdiff.len(), 2);
+        let cross_del = cross_change_interdiff
+            .iter()
+            .find(|t| t.id == "t-del")
+            .unwrap();
+        assert_eq!(cross_del.side, CommentSide::Old);
+        assert_eq!(cross_del.commit_id, "parent1111");
+        let cross_head = cross_change_interdiff
+            .iter()
+            .find(|t| t.id == "t-head")
+            .unwrap();
+        assert_eq!(cross_head.side, CommentSide::New);
+
+        // 6. Evolog attribution counts both threads on `child1111` and never synthesizes `parent1111`.
         let mut evolog_commits = alloc::vec![JjCommit {
             commit_id: String::from("child1111"),
             short_commit_id: String::from("child111"),
@@ -3073,6 +3258,49 @@ mod tests {
         assert_eq!(evolog_commits[0].commit_id, "child1111");
         assert_eq!(evolog_commits[0].comment_count, 2);
         assert_eq!(evolog_commits[0].unresolved_comment_count, 2);
+    }
+
+    /// Verifies `is_jj_revision_input_error` classifies revset/revision failures as client input
+    /// errors while preserving repo, config, internal, store, and empty failures as server errors.
+    #[test]
+    fn classifies_jj_revision_input_vs_server_errors() {
+        for client_err in [
+            "Error: Failed to parse revset: Syntax error",
+            "Error: Failed to parse revset: Invalid commit ID prefix",
+            "Error: Revision `deadbeef` doesn't exist",
+            "Error: Revision `foo@origin` doesn't exist\nHint: Did you mean `main@origin`?",
+            "Error: Commit ID prefix `a` is ambiguous",
+            "Error: Change ID prefix `k` is ambiguous",
+            "Error: Workspace `missing` doesn't have a working-copy commit",
+            "Error: Revision `@` resolved to more than one revision",
+            "Error: `xyz` is not a valid revision",
+            "Error: `xyz` is not a valid hexadecimal prefix",
+            "Error: Invalid commit ID",
+            "Error: Invalid change ID",
+            "Error: Revision `\"config error:\"` doesn't exist",
+            "Error: Failed to parse revset: Syntax error\n1 | there is no jj repo",
+        ] {
+            assert!(
+                is_jj_revision_input_error(client_err),
+                "expected client input error for stderr: {client_err:?}"
+            );
+        }
+
+        for server_err in [
+            "",
+            "   ",
+            "Error: There is no jj repo in \".\"",
+            "Config error: Invalid type or value for user.name",
+            "Internal error: failed to load commit object",
+            "Error: Failed to read commit from git backend: object not found",
+            "Error: Store file doesn't exist",
+            "error: unexpected argument '--foo' found",
+        ] {
+            assert!(
+                !is_jj_revision_input_error(server_err),
+                "expected server error for stderr: {server_err:?}"
+            );
+        }
     }
 
     #[test]

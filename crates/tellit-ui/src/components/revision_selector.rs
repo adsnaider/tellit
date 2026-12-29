@@ -17,16 +17,23 @@ use web_sys::{HtmlInputElement, Node, SubmitEvent};
 use super::review_dot::ReviewDot;
 use super::revision_tree::JjRevisionTree;
 
-/// Returns `true` when two commit hashes match exactly or share a prefix of at least 6 characters.
+/// Returns `true` when two Jujutsu commit or change IDs match exactly or one is a prefix of the
+/// other of at least 6 characters (ASCII case-insensitive, ignoring surrounding whitespace).
 #[must_use]
 pub fn commit_ids_match(a: &str, b: &str) -> bool {
+    let a = a.trim();
+    let b = b.trim();
     if a.is_empty() || b.is_empty() {
         return false;
     }
-    if a == b {
+    if a.eq_ignore_ascii_case(b) {
         return true;
     }
-    a.len().min(b.len()) >= 6 && (a.starts_with(b) || b.starts_with(a))
+    let (shorter, longer) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    shorter.chars().count() >= 6
+        && longer
+            .get(..shorter.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(shorter))
 }
 
 /// Returns `true` when `change` is empty, has no description, and has zero comments.
@@ -854,5 +861,20 @@ mod tests {
         let filtered = filter_interesting_commits(&commits, Some("555555ee"), Some("111111aa"));
         let numbers: Vec<usize> = filtered.iter().map(|c| c.commit_number).collect();
         assert_eq!(numbers, vec![5, 4, 2, 1]);
+    }
+
+    /// Verifies `commit_ids_match` trims whitespace, matches case-insensitively, and requires at
+    /// least 6 characters for prefix matches.
+    #[test]
+    fn commit_ids_match_handles_case_whitespace_and_prefixes() {
+        assert!(commit_ids_match("klyvutpsqrvz", "KLYVUTPSQRVZ"));
+        assert!(commit_ids_match("  klyvutpsqrvz ", "klyvutps"));
+        assert!(commit_ids_match("KLYVUTPS", "klyvutpsqrvz"));
+        assert!(commit_ids_match("abc", "ABC"));
+        assert!(!commit_ids_match("klyvu", "klyvutpsqrvz"));
+        assert!(!commit_ids_match("abcdef111", "abcdef222"));
+        assert!(!commit_ids_match("", "klyvutpsqrvz"));
+        assert!(!commit_ids_match("   ", "klyvutpsqrvz"));
+        assert!(!commit_ids_match("   ", "   "));
     }
 }

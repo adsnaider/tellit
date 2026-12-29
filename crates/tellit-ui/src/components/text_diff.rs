@@ -387,27 +387,15 @@ pub fn comment_submit_path(file: &DiffFile, side: CommentSide) -> &str {
     }
 }
 
-/// Returns `true` when `thread` is a `CommentSide::Old` thread authored on a different Jujutsu
-/// change than `selected_change_id` (for example, a parent-commit thread from `main`).
-#[must_use]
-pub fn is_cross_change_old_thread(thread: &JjCommentThread, selected_change_id: &str) -> bool {
-    thread.side == CommentSide::Old
-        && !selected_change_id.is_empty()
-        && thread.change_id != selected_change_id
-}
-
 /// Filters `active_threads` to those that were not placed inline on any rendered code row in
-/// `placed_keys`, suppressing cross-change `Old` threads so unrelated base-change comments never
-/// spill into the unplaced header section.
+/// `placed_keys`.
 #[must_use]
 fn collect_unplaced_threads(
     active_threads: &[JjCommentThread],
     placed_keys: &HashSet<(CommentSide, u32)>,
-    selected_change_id: &str,
 ) -> Vec<JjCommentThread> {
     active_threads
         .iter()
-        .filter(|t| !is_cross_change_old_thread(t, selected_change_id))
         .filter(|t| {
             t.line_range
                 .is_none_or(|lr| !placed_keys.contains(&(t.side, lr.end)))
@@ -1330,7 +1318,6 @@ pub fn TextDiffCard(
     #[prop(into)] loading_chunks: Signal<bool>,
     #[prop(into)] load_error: Signal<Option<String>>,
     visible_line_limit: RwSignal<usize>,
-    #[prop(into)] change_id: Signal<String>,
     #[prop(into)] all_threads: Signal<Vec<JjCommentThread>>,
     #[prop(into)] reviewed_files: Signal<HashSet<String>>,
     #[prop(into)] collapsed_files: Signal<HashSet<String>>,
@@ -1620,11 +1607,9 @@ pub fn TextDiffCard(
         }
         let merged = merged_chunks_memo.get();
         if supports_expansion(&file_arc) {
-            let sel_cid = change_id.get();
             let plan = visible_threads.with(|threads| {
-                file_exp_memo.with(|exp| {
-                    compute_auto_expand_plan(&file_arc, &merged, exp.as_ref(), threads, &sel_cid)
-                })
+                file_exp_memo
+                    .with(|exp| compute_auto_expand_plan(&file_arc, &merged, exp.as_ref(), threads))
             });
             if let Some(plan) = plan {
                 on_expand_lines.run(ExpandLinesEvent {
@@ -2474,18 +2459,13 @@ pub fn TextDiffCard(
                                             if active_threads.is_empty() {
                                                 return Vec::new();
                                             }
-                                            let sel_cid = change_id.get();
-                                            let has_eligible_line_threads = active_threads
+                                            let has_line_threads = active_threads
                                                 .iter()
-                                                .any(|t| {
-                                                    !is_cross_change_old_thread(t, &sel_cid)
-                                                        && t.line_range.is_some()
-                                                });
-                                            if !has_eligible_line_threads {
+                                                .any(|t| t.line_range.is_some());
+                                            if !has_line_threads {
                                                 return collect_unplaced_threads(
                                                     &active_threads,
                                                     &HashSet::new(),
-                                                    &sel_cid,
                                                 );
                                             }
                                             let placed_keys = window_plan_memo.with(|plan| {
@@ -2496,11 +2476,7 @@ pub fn TextDiffCard(
                                                     mode,
                                                 )
                                             });
-                                            collect_unplaced_threads(
-                                                &active_threads,
-                                                &placed_keys,
-                                                &sel_cid,
-                                            )
+                                            collect_unplaced_threads(&active_threads, &placed_keys)
                                         });
 
                                         let chunk_count = merged_chunks.len();
@@ -5132,74 +5108,6 @@ mod tests {
             &mk_thread("docs/other.md", CommentSide::Old),
             &renamed,
         ));
-    }
-
-    #[test]
-    fn cross_change_old_threads_render_inline_without_polluting_unplaced_header() {
-        let mk_thread =
-            |id: &str, change_id: &str, side: CommentSide, line_range: Option<LineRangeSpec>| {
-                JjCommentThread {
-                    id: String::from(id),
-                    commit_id: String::from("0123456789abcdef0123456789abcdef01234567"),
-                    originated_commit_id: None,
-                    change_id: String::from(change_id),
-                    file_path: String::from("src/lib.rs"),
-                    side,
-                    line_range,
-                    resolved: false,
-                    comments: alloc::vec![String::from("note")],
-                }
-            };
-
-        let parent_in_hunk = mk_thread(
-            "t-parent-hunk",
-            "chg-parent",
-            CommentSide::Old,
-            Some(LineRangeSpec { start: 5, end: 5 }),
-        );
-        let parent_out_of_hunk = mk_thread(
-            "t-parent-untouched",
-            "chg-parent",
-            CommentSide::Old,
-            Some(LineRangeSpec { start: 90, end: 90 }),
-        );
-        let parent_whole_file = mk_thread("t-parent-file", "chg-parent", CommentSide::Old, None);
-        let same_change_old_unplaced = mk_thread(
-            "t-same-old",
-            "chg-head",
-            CommentSide::Old,
-            Some(LineRangeSpec { start: 70, end: 70 }),
-        );
-        let head_whole_file = mk_thread("t-head-file", "chg-head", CommentSide::New, None);
-
-        assert!(is_cross_change_old_thread(&parent_in_hunk, "chg-head"));
-        assert!(!is_cross_change_old_thread(
-            &same_change_old_unplaced,
-            "chg-head"
-        ));
-        assert!(!is_cross_change_old_thread(&head_whole_file, "chg-head"));
-
-        let active = alloc::vec![
-            parent_in_hunk.clone(),
-            parent_out_of_hunk,
-            parent_whole_file,
-            same_change_old_unplaced,
-            head_whole_file,
-        ];
-
-        // ThreadIndex still indexes the cross-change Old thread so it renders inline on row 5.
-        let index = ThreadIndex::from_threads(&active);
-        let inline_hits = index.unified_line_threads_for(DiffLineKind::Delete, Some(5), None);
-        assert_eq!(inline_hits.len(), 1);
-        assert_eq!(inline_hits[0].id, "t-parent-hunk");
-
-        // Unplaced fallback excludes all cross-change Old threads (out-of-hunk and whole-file),
-        // while keeping same-change Old and head whole-file threads.
-        let mut placed = HashSet::new();
-        placed.insert((CommentSide::Old, 5));
-        let unplaced = collect_unplaced_threads(&active, &placed, "chg-head");
-        let unplaced_ids: Vec<&str> = unplaced.iter().map(|t| t.id.as_str()).collect();
-        assert_eq!(unplaced_ids, alloc::vec!["t-same-old", "t-head-file"]);
     }
 
     /// Verifies `data-card-columns` constrains all cards in `Full` mode to `"1"` while letting

@@ -549,17 +549,12 @@ pub fn collapse_manual_expansions(map: &mut ExpandedLinesMap, file_path: &str) {
 
 /// Computes an [`AutoExpandPlan`] for any unresolved inline comment on `file` whose line falls
 /// outside `merged_chunks` and has not yet been attempted in `state`.
-///
-/// `CommentSide::Old` threads authored on a different Jujutsu change than `selected_change_id`
-/// (such as parent-commit threads from `main`) are skipped so untouched context is never expanded
-/// for unrelated base-change comments.
 #[must_use]
 pub fn compute_auto_expand_plan(
     file: &DiffFile,
     merged_chunks: &[MergedChunk],
     state: Option<&FileExpandedState>,
     threads: &[JjCommentThread],
-    selected_change_id: &str,
 ) -> Option<AutoExpandPlan> {
     if !file.chunks_loaded || !supports_expansion(file) {
         return None;
@@ -579,10 +574,7 @@ pub fn compute_auto_expand_plan(
     let mut max_old = 0u32;
 
     for thread in threads {
-        if thread.resolved
-            || !super::thread_matches_file(thread, file)
-            || super::is_cross_change_old_thread(thread, selected_change_id)
-        {
+        if thread.resolved || !super::thread_matches_file(thread, file) {
             continue;
         }
         let Some(lr) = thread.line_range else {
@@ -1408,14 +1400,8 @@ mod tests {
         ];
 
         let initial = merge_chunks_for_file(&file, map.get("src/drift.rs"));
-        let plan = compute_auto_expand_plan(
-            &file,
-            &initial,
-            map.get("src/drift.rs"),
-            &threads,
-            "klyvutpsqrvz",
-        )
-        .expect("should plan auto-expand for unresolved Old and New comments");
+        let plan = compute_auto_expand_plan(&file, &initial, map.get("src/drift.rs"), &threads)
+            .expect("should plan auto-expand for unresolved Old and New comments");
 
         assert_eq!(plan.attempt_keys.len(), 2);
         // Old 45..=55 maps to new 55..=65; New 125..=137 maps to old 115..=127.
@@ -1425,14 +1411,7 @@ mod tests {
         record_auto_expand_attempts(&mut map, "src/drift.rs", &plan.attempt_keys);
         // While fetch is in flight (before auto_slices are applied), planner deduplicates attempts.
         assert!(
-            compute_auto_expand_plan(
-                &file,
-                &initial,
-                map.get("src/drift.rs"),
-                &threads,
-                "klyvutpsqrvz",
-            )
-            .is_none()
+            compute_auto_expand_plan(&file, &initial, map.get("src/drift.rs"), &threads).is_none()
         );
 
         record_auto_slices(&mut map, "src/drift.rs", &plan.slices);
@@ -1447,33 +1426,22 @@ mod tests {
 
         // Re-running planner now returns None because both unresolved threads are placed.
         assert!(
-            compute_auto_expand_plan(
-                &file,
-                &after,
-                map.get("src/drift.rs"),
-                &threads,
-                "klyvutpsqrvz",
-            )
-            .is_none()
+            compute_auto_expand_plan(&file, &after, map.get("src/drift.rs"), &threads).is_none()
         );
 
         // Clearing expanded_lines (as Refresh / ignore_rebase toggle does) resets attempts so
         // unresolved threads re-plan and re-expand cleanly on the same commit pair.
         map.clear();
         let after_reset = merge_chunks_for_file(&file, map.get("src/drift.rs"));
-        let replanned = compute_auto_expand_plan(
-            &file,
-            &after_reset,
-            map.get("src/drift.rs"),
-            &threads,
-            "klyvutpsqrvz",
-        )
-        .expect("clearing expanded_lines must allow auto-expand to re-plan");
+        let replanned =
+            compute_auto_expand_plan(&file, &after_reset, map.get("src/drift.rs"), &threads)
+                .expect("clearing expanded_lines must allow auto-expand to re-plan");
         assert_eq!(replanned.attempt_keys.len(), 2);
     }
 
+    /// Verifies auto-expand matches Old-side threads anchored under a renamed file's `old_path`.
     #[test]
-    fn auto_expand_skips_cross_change_old_threads_and_matches_renamed_old_path() {
+    fn auto_expand_matches_renamed_old_path_threads() {
         let file = Arc::new(DiffFile {
             path: String::from("src/renamed.rs"),
             old_path: Some(String::from("src/original.rs")),
@@ -1497,24 +1465,7 @@ mod tests {
         let state = full_state(100);
         let merged = merge_chunks_for_file(&file, Some(&state));
 
-        let mut parent_old = sample_thread(
-            "t-parent-old",
-            "src/original.rs",
-            CommentSide::Old,
-            40,
-            40,
-            false,
-        );
-        parent_old.change_id = String::from("parent-change");
-
-        // Cross-change Old thread on untouched line must NOT trigger auto-expand.
-        assert!(
-            compute_auto_expand_plan(&file, &merged, Some(&state), &[parent_old], "klyvutpsqrvz",)
-                .is_none()
-        );
-
-        // Same-change Old thread stored under `old_path` (interdiff) DOES trigger auto-expand.
-        let same_change_old = sample_thread(
+        let old_path_thread = sample_thread(
             "t-same-old",
             "src/original.rs",
             CommentSide::Old,
@@ -1522,14 +1473,8 @@ mod tests {
             40,
             false,
         );
-        let plan = compute_auto_expand_plan(
-            &file,
-            &merged,
-            Some(&state),
-            &[same_change_old],
-            "klyvutpsqrvz",
-        )
-        .expect("same-change Old thread under old_path should plan auto-expand");
+        let plan = compute_auto_expand_plan(&file, &merged, Some(&state), &[old_path_thread])
+            .expect("Old-side thread under old_path should plan auto-expand");
         assert_eq!(plan.attempt_keys, alloc::vec![(CommentSide::Old, 40, 40)]);
     }
 

@@ -1301,4 +1301,82 @@ mod tests {
         let decoded: HighlightedLinesResponse = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, resp);
     }
+
+    /// Verifies `CreateCommentRequest` serializes `anchorCommitId` only when present and defaults
+    /// missing fields to `None` when decoding legacy payloads.
+    #[test]
+    fn create_comment_request_anchor_commit_id_serde_roundtrip_and_defaults() {
+        let with_anchor = CreateCommentRequest {
+            commit_id: String::from("bbbbbbbb"),
+            anchor_commit_id: Some(String::from("aaaaaaaa")),
+            file_path: String::from("src/lib.rs"),
+            line_range: Some(LineRangeSpec { start: 2, end: 4 }),
+            content: String::from("Why delete this?"),
+        };
+        let anchored_json = serde_json::to_string(&with_anchor).unwrap();
+        assert!(anchored_json.contains(r#""anchorCommitId":"aaaaaaaa""#));
+        assert_eq!(
+            serde_json::from_str::<CreateCommentRequest>(&anchored_json).unwrap(),
+            with_anchor
+        );
+
+        let without_anchor = CreateCommentRequest {
+            anchor_commit_id: None,
+            ..with_anchor
+        };
+        let plain_json = serde_json::to_string(&without_anchor).unwrap();
+        assert!(!plain_json.contains("anchorCommitId"));
+        assert_eq!(
+            serde_json::from_str::<CreateCommentRequest>(&plain_json).unwrap(),
+            without_anchor
+        );
+
+        let legacy: CreateCommentRequest = serde_json::from_str(
+            r#"{"commitId":"bbbbbbbb","filePath":"src/lib.rs","content":"Hello"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.anchor_commit_id, None);
+        assert_eq!(legacy.line_range, None);
+    }
+
+    /// Verifies `JjCommentThread` serializes `originatedCommitId` only when present and defaults
+    /// missing fields to `None` when decoding legacy payloads.
+    #[test]
+    fn jj_comment_thread_originated_commit_id_serde_roundtrip_and_defaults() {
+        let with_origin = JjCommentThread {
+            id: String::from("thread-1"),
+            change_id: String::from("chg-child"),
+            commit_id: String::from("aaaaaaaa"),
+            originated_commit_id: Some(String::from("bbbbbbbb")),
+            file_path: String::from("src/lib.rs"),
+            side: CommentSide::Old,
+            line_range: Some(LineRangeSpec { start: 3, end: 5 }),
+            comments: alloc::vec![String::from("Why remove this?")],
+            resolved: false,
+        };
+        let origin_json = serde_json::to_string(&with_origin).unwrap();
+        assert!(origin_json.contains(r#""originatedCommitId":"bbbbbbbb""#));
+        assert_eq!(
+            serde_json::from_str::<JjCommentThread>(&origin_json).unwrap(),
+            with_origin
+        );
+
+        let without_origin = JjCommentThread {
+            originated_commit_id: None,
+            ..with_origin
+        };
+        let plain_json = serde_json::to_string(&without_origin).unwrap();
+        assert!(!plain_json.contains("originatedCommitId"));
+        assert_eq!(
+            serde_json::from_str::<JjCommentThread>(&plain_json).unwrap(),
+            without_origin
+        );
+
+        let legacy: JjCommentThread = serde_json::from_str(
+            r#"{"id":"thread-2","changeId":"chg-1","commitId":"aaaaaaaa","filePath":"src/lib.rs","side":"new","comments":["ok"],"resolved":true}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.originated_commit_id, None);
+        assert_eq!(legacy.line_range, None);
+    }
 }

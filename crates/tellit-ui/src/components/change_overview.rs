@@ -490,7 +490,6 @@ pub fn ChangeOverview(
                                                     loading_chunks=card_slot.loading_chunks
                                                     load_error=card_slot.load_error
                                                     visible_line_limit=card_slot.visible_line_limit
-                                                    change_id=change_id
                                                     all_threads=all_threads
                                                     reviewed_files=reviewed_files
                                                     collapsed_files=empty_collapsed

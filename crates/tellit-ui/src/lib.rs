@@ -2396,6 +2396,7 @@ fn scope_threads_for_diff(
     threads: &[JjCommentThread],
     selected_change_id: &str,
 ) -> Vec<JjCommentThread> {
+    let selected_change_id = selected_change_id.trim();
     if selected_change_id.is_empty() {
         return threads.to_vec();
     }
@@ -5662,6 +5663,39 @@ mod tests {
             resolve_thread_card_path(&scoped[2], &files),
             "docs/new_name.md"
         );
+    }
+
+    /// Verifies `scope_threads_for_diff` trims whitespace, treats whitespace-only selection as
+    /// unscoped, matches change IDs case-insensitively, and supports legacy short prefixes.
+    #[test]
+    fn scope_threads_for_diff_normalizes_whitespace_case_and_legacy_prefixes() {
+        let mk_thread = |id: &str, change_id: &str| JjCommentThread {
+            id: String::from(id),
+            change_id: String::from(change_id),
+            commit_id: String::from("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+            originated_commit_id: None,
+            file_path: String::from("src/lib.rs"),
+            side: CommentSide::New,
+            line_range: Some(LineRangeSpec { start: 1, end: 1 }),
+            resolved: false,
+            comments: alloc::vec![String::from("note")],
+        };
+
+        let threads = alloc::vec![
+            mk_thread("t-full", "klyvutpsqrvz"),
+            mk_thread("t-short", "klyvutps"),
+            mk_thread("t-other", "mmmmmmmmmmmm"),
+        ];
+
+        // Blank or whitespace-only selection returns all threads unfiltered.
+        assert_eq!(scope_threads_for_diff(&threads, "   ").len(), 3);
+
+        // Trimmed, uppercase, and short-prefix queries all match both full and legacy-short IDs.
+        for query in ["  klyvutpsqrvz  ", "KLYVUTPSQRVZ", "  KLYVUTPS "] {
+            let scoped = scope_threads_for_diff(&threads, query);
+            let ids: Vec<&str> = scoped.iter().map(|t| t.id.as_str()).collect();
+            assert_eq!(ids, alloc::vec!["t-full", "t-short"], "query={query:?}");
+        }
     }
 
     /// Verifies repo-name extraction handles POSIX/Windows paths, trailing separators, root-only

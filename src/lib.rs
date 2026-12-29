@@ -630,24 +630,33 @@ pub struct RevisionIds {
     pub commit_id: String,
 }
 
+pub(crate) const JJ_REV_INFO_TEMPLATE: &str = r#"change_id ++ "\t" ++ commit_id ++ "\n""#;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RevInfoParseError {
+    Empty,
+    Multiple,
+    Malformed,
+}
+
 pub fn get_rev_info(rev: &str) -> Result<(String, String)> {
     let rev_arg = format!("--revision={rev}");
     let stdout = run_jj(&[
         "log",
         &rev_arg,
-        "--limit=1",
+        "--limit=2",
         "--no-graph",
         "-T",
-        "change_id ++ \"\n\" ++ commit_id ++ \"\n\"",
+        JJ_REV_INFO_TEMPLATE,
     ])?;
-    parse_rev_info_output(rev, &stdout).map(|ids| (ids.change_id, ids.commit_id))
+    parse_rev_info_anyhow(rev, &stdout).map(|ids| (ids.change_id, ids.commit_id))
 }
 
 /// Resolves `rev` inside `repo_dir` to its Jujutsu change ID and Git commit hash.
 ///
 /// # Errors
 ///
-/// Returns an error if `rev` cannot be resolved by `jj log`.
+/// Returns an error if `rev` cannot be resolved by `jj log` or matches multiple commits.
 ///
 /// # Examples
 ///
@@ -666,31 +675,50 @@ pub fn get_rev_info_in(repo_dir: &Path, rev: &str) -> Result<RevisionIds> {
         &[
             "log",
             &rev_arg,
-            "--limit=1",
+            "--limit=2",
             "--no-graph",
             "-T",
-            "change_id ++ \"\n\" ++ commit_id ++ \"\n\"",
+            JJ_REV_INFO_TEMPLATE,
         ],
     )?;
-    parse_rev_info_output(rev, &stdout)
+    parse_rev_info_anyhow(rev, &stdout)
 }
 
-fn parse_rev_info_output(rev: &str, stdout: &str) -> Result<RevisionIds> {
-    let lines: Vec<&str> = stdout
-        .lines()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    if lines.len() < 2 {
-        anyhow::bail!(
-            "Failed to get change ID and commit ID from jj for revision '{}'. Output was: {:?}",
-            rev,
-            stdout
-        );
+pub(crate) fn parse_rev_info_output(
+    stdout: &str,
+) -> core::result::Result<RevisionIds, RevInfoParseError> {
+    let mut rows = stdout.lines().map(str::trim).filter(|s| !s.is_empty());
+    let Some(first) = rows.next() else {
+        return Err(RevInfoParseError::Empty);
+    };
+    if rows.next().is_some() {
+        return Err(RevInfoParseError::Multiple);
+    }
+    let Some((change_id, commit_id)) = first.split_once('\t') else {
+        return Err(RevInfoParseError::Malformed);
+    };
+    let change_id = change_id.trim();
+    let commit_id = commit_id.trim();
+    if change_id.is_empty() || commit_id.is_empty() {
+        return Err(RevInfoParseError::Malformed);
     }
     Ok(RevisionIds {
-        change_id: lines[0].to_string(),
-        commit_id: lines[1].to_string(),
+        change_id: change_id.to_string(),
+        commit_id: commit_id.to_string(),
+    })
+}
+
+fn parse_rev_info_anyhow(rev: &str, stdout: &str) -> Result<RevisionIds> {
+    parse_rev_info_output(stdout).map_err(|err| match err {
+        RevInfoParseError::Empty => anyhow::anyhow!(
+            "Failed to get change ID and commit ID from jj for revision '{rev}'. Output was: {stdout:?}"
+        ),
+        RevInfoParseError::Multiple => anyhow::anyhow!(
+            "Revision '{rev}' resolved to multiple commits; specify a single commit"
+        ),
+        RevInfoParseError::Malformed => anyhow::anyhow!(
+            "Failed to parse change ID and commit ID from jj for revision '{rev}'. Output was: {stdout:?}"
+        ),
     })
 }
 
@@ -894,7 +922,7 @@ pub fn add_comment_anchored_in(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn write_comment_thread(
+pub(crate) fn write_comment_thread(
     store: &Path,
     workspace_root: &Path,
     base_dir: &Path,
@@ -2318,6 +2346,33 @@ esac
         assert_eq!(
             anchored_from_index.anchor_commit_id.as_deref(),
             Some(parent_commit)
+        );
+    }
+
+    /// Verifies `parse_rev_info_output` accepts a single commit row and classifies empty,
+    /// malformed, and multi-commit outputs.
+    #[test]
+    fn parse_rev_info_output_requires_unique_commit() {
+        let single = parse_rev_info_output("chg11111\tcommit1111\n").unwrap();
+        assert_eq!(single.change_id, "chg11111");
+        assert_eq!(single.commit_id, "commit1111");
+
+        assert_eq!(parse_rev_info_output(""), Err(RevInfoParseError::Empty));
+        assert_eq!(
+            parse_rev_info_output("chg11111\n"),
+            Err(RevInfoParseError::Malformed)
+        );
+        assert_eq!(
+            parse_rev_info_output("\tcommit1111\n"),
+            Err(RevInfoParseError::Malformed)
+        );
+        assert_eq!(
+            parse_rev_info_output("chg11111\t\n"),
+            Err(RevInfoParseError::Malformed)
+        );
+        assert_eq!(
+            parse_rev_info_output("chg11111\tcommit1111\nchg22222\tcommit2222\n"),
+            Err(RevInfoParseError::Multiple)
         );
     }
 }

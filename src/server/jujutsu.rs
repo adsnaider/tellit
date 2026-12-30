@@ -584,6 +584,7 @@ impl JujutsuService {
                     entry.first_line
                 },
                 is_working_copy: entry.is_working_copy,
+                is_conflict: entry.is_conflict,
                 comment_count: 0,
                 unresolved_comment_count: 0,
                 approved: false,
@@ -3017,6 +3018,7 @@ fn apply_threads_to_evolog_commits(commits: &mut Vec<JjCommit>, threads: &[Threa
                 timestamp: String::new(),
                 description: String::from("(historical revision)"),
                 is_working_copy: false,
+                is_conflict: false,
                 comment_count: 0,
                 unresolved_comment_count: 0,
                 approved: false,
@@ -3627,6 +3629,7 @@ mod tests {
             timestamp: String::from("2026-12-28 00:00:00"),
             description: String::from("child commit"),
             is_working_copy: true,
+            is_conflict: false,
             comment_count: 0,
             unresolved_comment_count: 0,
             approved: false,

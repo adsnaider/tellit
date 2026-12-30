@@ -466,6 +466,9 @@ pub struct JjCommit {
     pub description: String,
     /// Whether this commit is currently checked out as `@`.
     pub is_working_copy: bool,
+    /// Whether this commit tree contains unresolved merge conflicts (`×`).
+    #[serde(default)]
+    pub is_conflict: bool,
     /// Total `.tellit/` threads recorded directly against this commit hash.
     pub comment_count: usize,
     /// Unresolved `.tellit/` threads recorded against this commit hash.
@@ -497,6 +500,7 @@ impl JjCommit {
     ///     timestamp: String::from("2026-11-16 12:00:00"),
     ///     description: String::from("refactor"),
     ///     is_working_copy: false,
+    ///     is_conflict: false,
     ///     comment_count: 1,
     ///     unresolved_comment_count: 0,
     ///     approved: false,
@@ -1460,5 +1464,35 @@ mod tests {
         .unwrap();
         assert_eq!(legacy.conflict_state, None);
         assert!(legacy.chunks_loaded);
+    }
+
+    /// Verifies `JjCommit::is_conflict` serializes as `isConflict` and defaults to `false` when
+    /// omitted from legacy payloads.
+    #[test]
+    fn jj_commit_is_conflict_serde_roundtrip_and_default() {
+        let commit = JjCommit {
+            commit_id: String::from("abcdef123456"),
+            short_commit_id: String::from("abcdef12"),
+            parent_commit_ids: alloc::vec![String::from("111111111111")],
+            timestamp: String::from("2026-12-30 00:00:00"),
+            description: String::from("rebased with conflict"),
+            is_working_copy: false,
+            is_conflict: true,
+            comment_count: 0,
+            unresolved_comment_count: 0,
+            approved: false,
+            clean_rebase_approved: false,
+            clean_rebase_source_commit_id: None,
+            clean_rebase_source_commit_number: None,
+        };
+        let encoded = serde_json::to_string(&commit).unwrap();
+        assert!(encoded.contains(r#""isConflict":true"#));
+        assert_eq!(serde_json::from_str::<JjCommit>(&encoded).unwrap(), commit);
+
+        let legacy: JjCommit = serde_json::from_str(
+            r#"{"commitId":"abcdef123456","shortCommitId":"abcdef12","timestamp":"2026-12-30 00:00:00","description":"old","isWorkingCopy":false,"commentCount":0,"unresolvedCommentCount":0,"approved":false,"cleanRebaseApproved":false}"#,
+        )
+        .unwrap();
+        assert!(!legacy.is_conflict);
     }
 }

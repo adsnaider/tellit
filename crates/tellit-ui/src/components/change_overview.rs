@@ -11,7 +11,9 @@ use tellit_types::{DiffFile, DiffLineKind, JjChange, JjCommentThread};
 use wasm_bindgen::JsCast;
 use web_sys::{HtmlInputElement, MouseEvent};
 
-use crate::components::file_list::status_badge_class;
+use crate::components::file_list::{
+    conflict_state_pill, effective_conflicts_only, status_badge_class,
+};
 use crate::components::is_plain_primary_click;
 use crate::components::text_diff::expanded::ExpandedLinesMap;
 use crate::components::text_diff::{TextDiffCard, thread_matches_file};
@@ -96,7 +98,31 @@ pub fn ChangeOverview(
     on_collapse_all_inline: Callback<()>,
 ) -> impl IntoView {
     let filter_text = RwSignal::new(String::new());
+    let conflicts_only = RwSignal::new(false);
     let empty_collapsed = Signal::derive(HashSet::<String>::new);
+
+    let conflict_count = Memo::new(move |_| {
+        ordered_file_slots.with(|slots| {
+            slots
+                .iter()
+                .filter(|slot| slot.file.with(|f| f.conflict_state.is_some()))
+                .count()
+        })
+    });
+    let has_conflicts = Memo::new(move |_| conflict_count.get() > 0);
+
+    Effect::new(move |_| {
+        change_id.with(|_| ());
+        if conflicts_only.get_untracked() {
+            conflicts_only.set(false);
+        }
+    });
+
+    Effect::new(move |_| {
+        if conflict_count.get() == 0 && conflicts_only.get_untracked() {
+            conflicts_only.set(false);
+        }
+    });
 
     let thread_summaries = Memo::new(move |_| {
         ordered_file_slots.with(|slots| {
@@ -128,13 +154,20 @@ pub fn ChangeOverview(
 
     let filtered_slots = Memo::new(move |_| {
         let query = filter_text.with(|s| s.trim().to_ascii_lowercase());
+        let only_conflicts = effective_conflicts_only(conflict_count.get(), conflicts_only.get());
         ordered_file_slots.with(|slots| {
-            if query.is_empty() {
+            if query.is_empty() && !only_conflicts {
                 return slots.clone();
             }
             slots
                 .iter()
                 .filter(|slot| {
+                    if only_conflicts && slot.file.with(|f| f.conflict_state.is_none()) {
+                        return false;
+                    }
+                    if query.is_empty() {
+                        return true;
+                    }
                     slot.path.to_ascii_lowercase().contains(&query)
                         || slot.file.with(|f| {
                             f.old_path
@@ -251,6 +284,21 @@ pub fn ChangeOverview(
                                 on:click=move |_| filter_text.set(String::new())
                             >
                                 "Clear"
+                            </button>
+                        })}
+                        {move || has_conflicts.get().then(|| view! {
+                            <button
+                                type="button"
+                                class=move || if conflicts_only.get() {
+                                    "conflict-filter-btn conflict-filter-btn--active"
+                                } else {
+                                    "conflict-filter-btn"
+                                }
+                                aria-pressed=move || conflicts_only.get()
+                                title="Show only files with conflicts"
+                                on:click=move |_| conflicts_only.update(|v| *v = !*v)
+                            >
+                                {move || alloc::format!("Conflicts ({})", conflict_count.get())}
                             </button>
                         })}
                         <span class="overview-toolbar__stats">
@@ -434,6 +482,10 @@ pub fn ChangeOverview(
                                                     None => path_for_title.clone(),
                                                 })}
                                             </a>
+                                            {move || slot.file.with(|f| f.conflict_state).map(|state| {
+                                                let pill = conflict_state_pill(state);
+                                                view! { <span class=pill.class_name>{pill.label}</span> }
+                                            })}
                                             {move || slot.file.with(|f| state::auto_collapse_reason(f)).map(|reason| {
                                                 let cls = if reason == AutoCollapseReason::Deleted {
                                                     "pill-tag pill-tag--del"

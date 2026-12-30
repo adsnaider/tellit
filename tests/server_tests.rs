@@ -2902,6 +2902,10 @@ async fn jj_conflicted_rebase_interdiff_isolates_upstream_and_preserves_conflict
     // Rebase feature onto upstream (producing V2_conflicted), then resolve and update the
     // commit description in V3_resolved so `jj interdiff --git` emits `JJ-COMMIT-DESCRIPTION`.
     run_jj_test(root, &["rebase", "-r", &change_id, "-d", &upstream_commit]);
+    let v2_conflicted = run_jj_test(
+        root,
+        &["log", "-r", &change_id, "--no-graph", "-T", "commit_id"],
+    );
     run_jj_test(root, &["edit", &change_id]);
     fs::write(
         root.join("src/shared.txt"),
@@ -2941,6 +2945,49 @@ async fn jj_conflicted_rebase_interdiff_isolates_upstream_and_preserves_conflict
     .await
     .unwrap();
     let client = reqwest::Client::new();
+
+    // 0. Evolog exposes `isConflict: true` on `V2_conflicted` and `false` on `V1` and `V3_resolved`.
+    let commits_raw: serde_json::Value = client
+        .get(format!("{}/api/jj/changes/{change_id}/commits", server.url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let commits_json = commits_raw["commits"]
+        .as_array()
+        .expect("evolog payload must include commits array");
+    let v2_json = commits_json
+        .iter()
+        .find(|c| c["commitId"].as_str() == Some(v2_conflicted.as_str()))
+        .expect("conflicted rebase revision must appear in evolog");
+    assert_eq!(v2_json["isConflict"].as_bool(), Some(true));
+    let v3_json = commits_json
+        .iter()
+        .find(|c| c["commitId"].as_str() == Some(v3_resolved.as_str()))
+        .expect("resolved head must appear in evolog");
+    assert_eq!(v3_json["isConflict"].as_bool(), Some(false));
+
+    let commits_resp: JjCommitsResponse = serde_json::from_value(commits_raw).unwrap();
+    let v1_evolog = commits_resp
+        .commits
+        .iter()
+        .find(|c| c.commit_id == v1_commit)
+        .expect("pre-rebase commit must appear in evolog");
+    let v2_evolog = commits_resp
+        .commits
+        .iter()
+        .find(|c| c.commit_id == v2_conflicted)
+        .expect("conflicted rebase commit must appear in evolog");
+    let v3_evolog = commits_resp
+        .commits
+        .iter()
+        .find(|c| c.commit_id == v3_resolved)
+        .expect("resolved head must appear in evolog");
+    assert!(!v1_evolog.is_conflict);
+    assert!(v2_evolog.is_conflict);
+    assert!(!v3_evolog.is_conflict);
 
     // 1. Summary mode on `V1 -> V3_resolved` (`ignoreRebase=true`) isolates upstream-only files,
     //    strips `jj interdiff`'s synthetic `JJ-COMMIT-DESCRIPTION` block, and marks
@@ -3175,6 +3222,7 @@ async fn jj_unresolved_conflicted_rebase_blocks_clean_approval_and_marks_unresol
         .iter()
         .find(|c| c.commit_id == v2_conflicted)
         .expect("conflicted rebased commit must appear in evolog");
+    assert!(v2_entry.is_conflict);
     assert!(!v2_entry.approved);
     assert!(
         !v2_entry.clean_rebase_approved,

@@ -609,11 +609,33 @@ button {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 8px 12px;
   padding: 6px 16px;
   font-size: 12px;
   border-bottom: 1px solid var(--color-border);
   flex-shrink: 0;
+}
+
+.banner__text {
+  min-width: 0;
+}
+
+.banner__action {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.btn--banner {
+  background-color: transparent;
+  border-color: currentColor;
+  color: inherit;
+  font-weight: 600;
+}
+
+.btn--banner:hover {
+  background-color: var(--color-hover-bg);
+  border-color: currentColor;
 }
 
 .banner--error {
@@ -626,6 +648,12 @@ button {
   background-color: var(--tint-warning-bg);
   border-bottom-color: var(--tint-warning-border);
   color: var(--color-warning-bright);
+}
+
+.banner--info {
+  background-color: var(--tint-info-bg);
+  border-bottom-color: var(--tint-info-border);
+  color: var(--color-info);
 }
 
 .banner--emerald {
@@ -691,6 +719,14 @@ button {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.selector-btn__conflict {
+  color: var(--color-danger-bright);
+  font-weight: 700;
+  font-size: 12px;
+  line-height: 1;
+  flex-shrink: 0;
 }
 
 .chevron {
@@ -800,12 +836,38 @@ button {
   color: var(--color-accent-bright);
 }
 
+.commit-option--shortcut {
+  border-bottom: 1px solid var(--color-border-subtle);
+}
+
 .commit-option__left {
   display: flex;
   align-items: center;
   gap: 6px;
   min-width: 0;
   flex: 1;
+}
+
+.commit-option__right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.commit-option__conflict {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--tint-danger-border);
+  background-color: var(--tint-danger-bg);
+  color: var(--color-danger-bright);
+  font-family: var(--font-sans);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
 }
 
 .commit-option__num,
@@ -1155,6 +1217,12 @@ button {
   color: var(--color-danger-bright);
 }
 
+.file-list-filter-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
 .file-filter-input {
   width: 100%;
   padding: 5px 8px;
@@ -1168,6 +1236,37 @@ button {
 
 .file-filter-input:focus {
   border-color: var(--color-accent-bright);
+}
+
+.conflict-filter-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--tint-danger-border);
+  background-color: var(--color-bg-secondary);
+  color: var(--color-danger-bright);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.file-list-filter-row .conflict-filter-btn {
+  align-self: flex-start;
+}
+
+.conflict-filter-btn:hover {
+  background-color: var(--tint-danger-bg);
+}
+
+.conflict-filter-btn--active {
+  background-color: var(--tint-danger-bg);
+  border-color: var(--color-danger-bright);
+  color: var(--color-danger-bright);
+  box-shadow: inset 0 0 0 1px var(--tint-danger-border);
 }
 
 .file-list-scroll {
@@ -1334,6 +1433,34 @@ button.viewed-toggle:focus-visible .viewed-check__circle--partial {
 .file-status--renamed {
   background-color: var(--tint-warning-bg);
   color: var(--color-warning-bright);
+}
+
+.file-conflict-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 3px;
+  border: 1px solid transparent;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.file-conflict-badge--unresolved {
+  background-color: var(--tint-danger-bg);
+  border-color: var(--tint-danger-border);
+  color: var(--color-danger-bright);
+}
+
+.file-conflict-badge--resolved {
+  background-color: var(--tint-accent-bg);
+  border-color: var(--tint-accent-border);
+  color: var(--color-accent-bright);
 }
 
 .file-comment-count {
@@ -3327,6 +3454,7 @@ tr:hover > .diff-gutter--actions .diff-line-actions,
   font-weight: 600;
   border: 1px solid transparent;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .conflict-pill--upstream {
@@ -3351,6 +3479,12 @@ tr:hover > .diff-gutter--actions .diff-line-actions,
   background-color: var(--tint-danger-bg);
   border-color: var(--tint-danger-border);
   color: var(--color-danger-bright);
+}
+
+.conflict-pill--partial {
+  background-color: var(--tint-warning-bg);
+  border-color: var(--tint-warning-border);
+  color: var(--color-warning-bright);
 }
 
 .conflict-tag {

@@ -25,7 +25,7 @@ use wasm_bindgen_futures::JsFuture;
 use crate::components::comments::{
     CommentComposer, CommentReplyEvent, CommentSubmitEvent, CommentThreadCard,
 };
-use crate::components::file_list::status_badge_class;
+use crate::components::file_list::{conflict_state_pill, status_badge_class};
 use crate::components::image_diff::ImageDiffBody;
 use crate::components::is_plain_primary_click;
 use crate::components::markdown_diff::scroll_anchor::{
@@ -2001,6 +2001,10 @@ pub fn TextDiffCard(
                             <span class="stat-add">{move || alloc::format!("+{}", file.with(|f| f.additions))}</span>
                             <span class="stat-del">{move || alloc::format!("-{}", file.with(|f| f.deletions))}</span>
                         </span>
+                    })}
+                    {move || file.with(|f| f.conflict_state).map(|state| {
+                        let pill = conflict_state_pill(state);
+                        view! { <span class=pill.class_name>{pill.label}</span> }
                     })}
                     {move || file.with(|f| state::auto_collapse_reason(f)).map(|reason| {
                         let cls = if reason == AutoCollapseReason::Deleted {

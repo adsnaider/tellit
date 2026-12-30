@@ -119,7 +119,7 @@ fn is_interesting_commit(
     target_commit_id: Option<&str>,
     base_commit_id: Option<&str>,
 ) -> bool {
-    if is_latest || commit.approved || commit.comment_count > 0 {
+    if is_latest || commit.approved || commit.comment_count > 0 || commit.is_conflict {
         return true;
     }
     if target_commit_id.is_some_and(|tid| commit_ids_match(&commit.commit_id, tid)) {
@@ -130,7 +130,8 @@ fn is_interesting_commit(
         .is_some_and(|bid| commit_ids_match(&commit.commit_id, bid))
 }
 
-/// Filters evolog commits to reviewed, approved, selected, or latest revisions in reverse order.
+/// Filters evolog commits to reviewed, approved, conflicted, selected, or latest revisions in
+/// reverse order.
 #[must_use]
 pub fn filter_interesting_commits(
     commits: &[JjCommit],
@@ -150,6 +151,60 @@ pub fn filter_interesting_commits(
         })
         .rev()
         .collect()
+}
+
+/// Earliest conflicted ancestor and resolved target revision pair on the same parent set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConflictResolutionPair {
+    /// Full commit hash of the earliest conflicted revision in the most recent conflicted run.
+    pub conflicted_commit_id: String,
+    /// 1-based causal evolog revision number of the conflicted revision.
+    pub conflicted_commit_number: usize,
+    /// Full commit hash of the resolved target revision.
+    pub resolved_commit_id: String,
+    /// 1-based causal evolog revision number of the resolved target revision.
+    pub resolved_commit_number: usize,
+}
+
+/// Finds the earliest conflicted revision in the most recent contiguous conflicted run on the
+/// same parent set preceding `target_commit_id`.
+///
+/// Returns `None` when `target_commit_id` is absent, still conflicted, has no recorded parents, or
+/// has no conflicted predecessor sharing its `parent_commit_ids`.
+#[must_use]
+pub fn find_conflict_resolution_pair(
+    commits: &[JjCommit],
+    target_commit_id: &str,
+) -> Option<ConflictResolutionPair> {
+    let target_idx = commits
+        .iter()
+        .position(|c| commit_ids_match(&c.commit_id, target_commit_id))?;
+    let target = &commits[target_idx];
+    if target.is_conflict || target.parent_commit_ids.is_empty() {
+        return None;
+    }
+
+    let mut earliest_conflicted_idx: Option<usize> = None;
+    for idx in (0..target_idx).rev() {
+        let commit = &commits[idx];
+        if commit.parent_commit_ids != target.parent_commit_ids {
+            break;
+        }
+        if commit.is_conflict {
+            earliest_conflicted_idx = Some(idx);
+        } else if earliest_conflicted_idx.is_some() {
+            break;
+        }
+    }
+
+    let conflicted_idx = earliest_conflicted_idx?;
+    let conflicted = &commits[conflicted_idx];
+    Some(ConflictResolutionPair {
+        conflicted_commit_id: conflicted.commit_id.clone(),
+        conflicted_commit_number: conflicted_idx + 1,
+        resolved_commit_id: target.commit_id.clone(),
+        resolved_commit_number: target_idx + 1,
+    })
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -357,6 +412,7 @@ fn CommitOptionRow(
     let comment_count = commit.comment_count;
     let unresolved_count = commit.unresolved_comment_count;
     let clean_source = commit.clean_rebase_source_commit_number;
+    let is_conflict = commit.is_conflict;
 
     view! {
         <button
@@ -379,12 +435,22 @@ fn CommitOptionRow(
                     <span class="commit-option__head">"(head)"</span>
                 })}
             </div>
-            <ReviewDot
-                status=status
-                comment_count=comment_count
-                unresolved_count=unresolved_count
-                clean_rebase_source_number=clean_source
-            />
+            <div class="commit-option__right">
+                {is_conflict.then(|| view! {
+                    <span
+                        class="commit-option__conflict"
+                        title="Commit has unresolved conflicts"
+                    >
+                        "× conflict"
+                    </span>
+                })}
+                <ReviewDot
+                    status=status
+                    comment_count=comment_count
+                    unresolved_count=unresolved_count
+                    clean_rebase_source_number=clean_source
+                />
+            </div>
         </button>
     }
 }
@@ -469,6 +535,11 @@ pub fn JjCommitComparisonSelector(
             .find(|(_, c)| commit_ids_match(&c.commit_id, &base))
     });
 
+    let resolution_pair = Memo::new(move |_| {
+        let target = target_commit_id.get();
+        commits.with(|list| find_conflict_resolution_pair(list, &target))
+    });
+
     view! {
         {move || {
             let list = commits.get();
@@ -512,13 +583,25 @@ pub fn JjCommitComparisonSelector(
                             {move || active_base.get().map(|(_, c)| {
                                 let review = c.review_status();
                                 let status = Signal::derive(move || review);
+                                let is_conflict = c.is_conflict;
                                 view! {
-                                    <ReviewDot
-                                        status=status
-                                        comment_count=c.comment_count
-                                        unresolved_count=c.unresolved_comment_count
-                                        clean_rebase_source_number=c.clean_rebase_source_commit_number
-                                    />
+                                    <>
+                                        {is_conflict.then(|| view! {
+                                            <span
+                                                class="selector-btn__conflict"
+                                                title="Selected base revision has unresolved conflicts"
+                                                aria-label="Conflicted base revision"
+                                            >
+                                                "×"
+                                            </span>
+                                        })}
+                                        <ReviewDot
+                                            status=status
+                                            comment_count=c.comment_count
+                                            unresolved_count=c.unresolved_comment_count
+                                            clean_rebase_source_number=c.clean_rebase_source_commit_number
+                                        />
+                                    </>
                                 }
                             })}
                             <span class="chevron">"▾"</span>
@@ -533,6 +616,7 @@ pub fn JjCommitComparisonSelector(
                             let cur_base = base_commit_id.get();
                             let cur_target = target_commit_id.get();
                             let base_is_parent = cur_base == "parent" || cur_base.is_empty();
+                            let pair_opt = resolution_pair.get();
 
                             view! {
                                 <div class="dropdown-popover dropdown-popover--wide">
@@ -556,6 +640,36 @@ pub fn JjCommitComparisonSelector(
                                                 <span class="commit-option__desc">"(Entire Change)"</span>
                                             </div>
                                         </button>
+
+                                        {pair_opt.map(|pair| {
+                                            let is_pair_selected = !base_is_parent
+                                                && commit_ids_match(&pair.conflicted_commit_id, &cur_base);
+                                            let pair_base_id = pair.conflicted_commit_id.clone();
+                                            let label = alloc::format!(
+                                                "Conflict resolution (#{} → #{})",
+                                                pair.conflicted_commit_number,
+                                                pair.resolved_commit_number
+                                            );
+                                            view! {
+                                                <button
+                                                    type="button"
+                                                    class={if is_pair_selected {
+                                                        "commit-option commit-option--shortcut commit-option--selected"
+                                                    } else {
+                                                        "commit-option commit-option--shortcut"
+                                                    }}
+                                                    on:click=move |_| {
+                                                        on_select_base.run(pair_base_id.clone());
+                                                        is_from_open.set(false);
+                                                        show_all_from.set(false);
+                                                    }
+                                                >
+                                                    <div class="commit-option__left">
+                                                        <span class="commit-option__id">{label}</span>
+                                                    </div>
+                                                </button>
+                                            }
+                                        })}
 
                                         {visible.into_iter().map(|entry| {
                                             let selected = !base_is_parent
@@ -625,13 +739,25 @@ pub fn JjCommitComparisonSelector(
                             {move || active_target.get().map(|(_, c)| {
                                 let review = c.review_status();
                                 let status = Signal::derive(move || review);
+                                let is_conflict = c.is_conflict;
                                 view! {
-                                    <ReviewDot
-                                        status=status
-                                        comment_count=c.comment_count
-                                        unresolved_count=c.unresolved_comment_count
-                                        clean_rebase_source_number=c.clean_rebase_source_commit_number
-                                    />
+                                    <>
+                                        {is_conflict.then(|| view! {
+                                            <span
+                                                class="selector-btn__conflict"
+                                                title="Selected target revision has unresolved conflicts"
+                                                aria-label="Conflicted target revision"
+                                            >
+                                                "×"
+                                            </span>
+                                        })}
+                                        <ReviewDot
+                                            status=status
+                                            comment_count=c.comment_count
+                                            unresolved_count=c.unresolved_comment_count
+                                            clean_rebase_source_number=c.clean_rebase_source_commit_number
+                                        />
+                                    </>
                                 }
                             })}
                             <span class="chevron">"▾"</span>
@@ -837,34 +963,154 @@ mod tests {
         assert_eq!(picked.change_id, "par22222");
     }
 
-    #[test]
-    fn filter_interesting_commits_keeps_latest_approved_commented_and_selected() {
-        let make_commit = |id: &str, approved: bool, comments: usize| JjCommit {
+    fn make_commit_with(
+        id: &str,
+        parents: &[&str],
+        is_conflict: bool,
+        approved: bool,
+        comments: usize,
+    ) -> JjCommit {
+        JjCommit {
             commit_id: String::from(id),
             short_commit_id: id.chars().take(8).collect(),
-            parent_commit_ids: Vec::new(),
+            parent_commit_ids: parents.iter().map(|p| String::from(*p)).collect(),
             timestamp: String::from("2026-11-17 10:00:00"),
             description: String::from("msg"),
             is_working_copy: false,
+            is_conflict,
             comment_count: comments,
             unresolved_comment_count: 0,
             approved,
             clean_rebase_approved: false,
             clean_rebase_source_commit_id: None,
             clean_rebase_source_commit_number: None,
-        };
+        }
+    }
 
+    /// Verifies `filter_interesting_commits` retains latest, approved, commented, conflicted, and
+    /// selected revisions while hiding plain unreviewed ones.
+    #[test]
+    fn filter_interesting_commits_keeps_latest_approved_commented_conflicted_and_selected() {
         let commits = vec![
-            make_commit("111111aa", false, 0),
-            make_commit("222222bb", true, 0),
-            make_commit("333333cc", false, 0),
-            make_commit("444444dd", false, 2),
-            make_commit("555555ee", false, 0),
+            make_commit_with("111111aa", &["p0"], false, false, 0),
+            make_commit_with("222222bb", &["p0"], false, true, 0),
+            make_commit_with("333333cc", &["p1"], true, false, 0),
+            make_commit_with("444444dd", &["p1"], false, false, 0),
+            make_commit_with("555555ee", &["p1"], false, false, 2),
+            make_commit_with("666666ff", &["p1"], false, false, 0),
         ];
 
-        let filtered = filter_interesting_commits(&commits, Some("555555ee"), Some("111111aa"));
+        let filtered = filter_interesting_commits(&commits, Some("666666ff"), Some("111111aa"));
         let numbers: Vec<usize> = filtered.iter().map(|c| c.commit_number).collect();
-        assert_eq!(numbers, vec![5, 4, 2, 1]);
+        assert_eq!(numbers, vec![6, 5, 3, 2, 1]);
+    }
+
+    /// Verifies `find_conflict_resolution_pair` selects the earliest commit in the most recent
+    /// same-parent conflicted run and stops at parent or prior-resolution boundaries.
+    #[test]
+    fn find_conflict_resolution_pair_covers_linear_multi_step_runs_and_boundaries() {
+        // 1. Linear rebase: #1(p0) -> #2(p1, conf) -> #3(p1, res) => #2 -> #3.
+        let linear = vec![
+            make_commit_with("11111111aaaa", &["p0"], false, false, 0),
+            make_commit_with("22222222bbbb", &["p1"], true, false, 0),
+            make_commit_with("33333333cccc", &["p1"], false, false, 0),
+        ];
+        assert_eq!(
+            find_conflict_resolution_pair(&linear, "33333333cccc"),
+            Some(ConflictResolutionPair {
+                conflicted_commit_id: String::from("22222222bbbb"),
+                conflicted_commit_number: 2,
+                resolved_commit_id: String::from("33333333cccc"),
+                resolved_commit_number: 3,
+            })
+        );
+        // Short-prefix target matches the same pair with full commit IDs.
+        assert_eq!(
+            find_conflict_resolution_pair(&linear, "33333333"),
+            Some(ConflictResolutionPair {
+                conflicted_commit_id: String::from("22222222bbbb"),
+                conflicted_commit_number: 2,
+                resolved_commit_id: String::from("33333333cccc"),
+                resolved_commit_number: 3,
+            })
+        );
+        // Unresolved or empty target returns None.
+        assert_eq!(find_conflict_resolution_pair(&linear, "22222222bbbb"), None);
+        assert_eq!(find_conflict_resolution_pair(&linear, ""), None);
+
+        // 2. Multi-step partial resolution: #1(p0) -> #2(p1, conf) -> #3(p1, conf) -> #4(p1, res)
+        //    returns earliest conflicted commit #2 -> #4.
+        let multi_step = vec![
+            make_commit_with("11111111aaaa", &["p0"], false, false, 0),
+            make_commit_with("22222222bbbb", &["p1"], true, false, 0),
+            make_commit_with("33333333cccc", &["p1"], true, false, 0),
+            make_commit_with("44444444dddd", &["p1"], false, false, 0),
+        ];
+        assert_eq!(
+            find_conflict_resolution_pair(&multi_step, "44444444dddd"),
+            Some(ConflictResolutionPair {
+                conflicted_commit_id: String::from("22222222bbbb"),
+                conflicted_commit_number: 2,
+                resolved_commit_id: String::from("44444444dddd"),
+                resolved_commit_number: 4,
+            })
+        );
+
+        // 3. Two separate conflicted runs on the same parent:
+        //    #1(p1, conf) -> #2(p1, res) -> #3(p1, conf) -> #4(p1, res) => #3 -> #4 (not #1 -> #4).
+        let two_runs = vec![
+            make_commit_with("11111111aaaa", &["p1"], true, false, 0),
+            make_commit_with("22222222bbbb", &["p1"], false, false, 0),
+            make_commit_with("33333333cccc", &["p1"], true, false, 0),
+            make_commit_with("44444444dddd", &["p1"], false, false, 0),
+        ];
+        assert_eq!(
+            find_conflict_resolution_pair(&two_runs, "44444444dddd"),
+            Some(ConflictResolutionPair {
+                conflicted_commit_id: String::from("33333333cccc"),
+                conflicted_commit_number: 3,
+                resolved_commit_id: String::from("44444444dddd"),
+                resolved_commit_number: 4,
+            })
+        );
+
+        // 4. Post-resolution follow-up edit on the same parent:
+        //    #1(p0) -> #2(p1, conf) -> #3(p1, res) -> #4(p1, res) => #2 -> #4.
+        let follow_up = vec![
+            make_commit_with("11111111aaaa", &["p0"], false, false, 0),
+            make_commit_with("22222222bbbb", &["p1"], true, false, 0),
+            make_commit_with("33333333cccc", &["p1"], false, false, 0),
+            make_commit_with("44444444dddd", &["p1"], false, false, 0),
+        ];
+        assert_eq!(
+            find_conflict_resolution_pair(&follow_up, "44444444dddd"),
+            Some(ConflictResolutionPair {
+                conflicted_commit_id: String::from("22222222bbbb"),
+                conflicted_commit_number: 2,
+                resolved_commit_id: String::from("44444444dddd"),
+                resolved_commit_number: 4,
+            })
+        );
+
+        // 5. Older conflict on a different parent returns None.
+        let different_parent = vec![
+            make_commit_with("11111111aaaa", &["p0"], true, false, 0),
+            make_commit_with("22222222bbbb", &["p1"], false, false, 0),
+        ];
+        assert_eq!(
+            find_conflict_resolution_pair(&different_parent, "22222222bbbb"),
+            None
+        );
+
+        // 6. Synthetic historical commit with empty parents never matches.
+        let synthetic_empty_parents = vec![
+            make_commit_with("11111111aaaa", &[], true, false, 0),
+            make_commit_with("22222222bbbb", &[], false, false, 0),
+        ];
+        assert_eq!(
+            find_conflict_resolution_pair(&synthetic_empty_parents, "22222222bbbb"),
+            None
+        );
     }
 
     /// Verifies `commit_ids_match` trims whitespace, matches case-insensitively, and requires at

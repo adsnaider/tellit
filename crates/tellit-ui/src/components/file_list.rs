@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use std::collections::{HashMap, HashSet};
 
 use leptos::prelude::*;
-use tellit_types::{DiffFile, FileStatus};
+use tellit_types::{DiffFile, FileConflictState, FileStatus};
 use wasm_bindgen::JsCast;
 use web_sys::HtmlInputElement;
 
@@ -28,6 +28,8 @@ pub struct FileTreeEntry {
     pub deletions: u32,
     /// Whether the file was classified as generated.
     pub is_generated: bool,
+    /// Per-file conflict transition state when either side of the diff is conflicted.
+    pub conflict_state: Option<FileConflictState>,
 }
 
 impl From<&DiffFile> for FileTreeEntry {
@@ -39,8 +41,71 @@ impl From<&DiffFile> for FileTreeEntry {
             additions: file.additions,
             deletions: file.deletions,
             is_generated: file.is_generated,
+            conflict_state: file.conflict_state,
         }
     }
+}
+
+/// Display label and CSS class list for a file's conflict state pill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConflictStatePill {
+    /// Human-readable pill label shown in card headers and change overview rows.
+    pub label: &'static str,
+    /// CSS classes styling the pill.
+    pub class_name: &'static str,
+}
+
+/// Maps a [`FileConflictState`] to its header/overview pill label and CSS classes.
+#[must_use]
+pub const fn conflict_state_pill(state: FileConflictState) -> ConflictStatePill {
+    match state {
+        FileConflictState::Unresolved => ConflictStatePill {
+            label: "Unresolved conflict",
+            class_name: "conflict-pill conflict-pill--unresolved",
+        },
+        FileConflictState::BothConflicted => ConflictStatePill {
+            label: "Partially resolved",
+            class_name: "conflict-pill conflict-pill--partial",
+        },
+        FileConflictState::Resolved => ConflictStatePill {
+            label: "Conflict resolved",
+            class_name: "conflict-pill conflict-pill--merged",
+        },
+    }
+}
+
+/// Display glyph, tooltip, and CSS class list for a compact sidebar conflict badge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileConflictBadge {
+    glyph: &'static str,
+    class_name: &'static str,
+    label: &'static str,
+}
+
+const fn file_conflict_badge(state: FileConflictState) -> FileConflictBadge {
+    match state {
+        FileConflictState::Unresolved => FileConflictBadge {
+            glyph: "×",
+            class_name: "file-conflict-badge file-conflict-badge--unresolved",
+            label: "Unresolved conflict",
+        },
+        FileConflictState::BothConflicted => FileConflictBadge {
+            glyph: "×",
+            class_name: "file-conflict-badge file-conflict-badge--unresolved",
+            label: "Partially resolved conflict",
+        },
+        FileConflictState::Resolved => FileConflictBadge {
+            glyph: "C",
+            class_name: "file-conflict-badge file-conflict-badge--resolved",
+            label: "Conflict resolved",
+        },
+    }
+}
+
+/// Returns whether conflict-only filtering should apply given the current conflicted file count.
+#[must_use]
+pub const fn effective_conflicts_only(conflict_count: usize, requested: bool) -> bool {
+    conflict_count > 0 && requested
 }
 
 /// Node inside the collapsed hierarchical changed-file tree.
@@ -133,6 +198,24 @@ fn collapse_single_child_dirs(mut node: FileTreeNode) -> FileTreeNode {
     node
 }
 
+/// Collects every file leaf path under `node` in tree order.
+#[must_use]
+pub fn collect_file_paths(node: &FileTreeNode) -> Vec<String> {
+    let mut paths = Vec::new();
+    collect_file_paths_inner(node, &mut paths);
+    paths
+}
+
+fn collect_file_paths_inner(node: &FileTreeNode, out: &mut Vec<String>) {
+    if let Some(ref file) = node.file {
+        out.push(file.path.clone());
+        return;
+    }
+    for child in &node.children {
+        collect_file_paths_inner(child, out);
+    }
+}
+
 /// Collects every directory path in `node`.
 #[must_use]
 pub fn get_all_directory_paths(node: &FileTreeNode) -> Vec<String> {
@@ -213,14 +296,15 @@ fn count_reviewed_files(
     counts
 }
 
-/// Filters `node` by case-insensitive substring match against `query`.
+/// Filters `node` by case-insensitive substring match against `query`, optionally retaining only
+/// files with a non-`None` [`FileConflictState`] and pruning empty directories.
 #[must_use]
-pub fn filter_file_tree(node: &FileTreeNode, query: &str) -> FileTreeNode {
+pub fn filter_file_tree(node: &FileTreeNode, query: &str, conflicts_only: bool) -> FileTreeNode {
     let normalized = query.trim().to_ascii_lowercase();
-    if normalized.is_empty() {
+    if normalized.is_empty() && !conflicts_only {
         return node.clone();
     }
-    filter_tree_inner(node, &normalized).unwrap_or_else(|| FileTreeNode {
+    filter_tree_inner(node, &normalized, conflicts_only).unwrap_or_else(|| FileTreeNode {
         name: node.name.clone(),
         path: node.path.clone(),
         is_directory: true,
@@ -229,12 +313,16 @@ pub fn filter_file_tree(node: &FileTreeNode, query: &str) -> FileTreeNode {
     })
 }
 
-fn filter_tree_inner(node: &FileTreeNode, query_lower: &str) -> Option<FileTreeNode> {
+fn filter_tree_inner(
+    node: &FileTreeNode,
+    query_lower: &str,
+    conflicts_only: bool,
+) -> Option<FileTreeNode> {
     if node.is_directory {
         let children: Vec<FileTreeNode> = node
             .children
             .iter()
-            .filter_map(|child| filter_tree_inner(child, query_lower))
+            .filter_map(|child| filter_tree_inner(child, query_lower, conflicts_only))
             .collect();
         if children.is_empty() {
             return None;
@@ -246,10 +334,11 @@ fn filter_tree_inner(node: &FileTreeNode, query_lower: &str) -> Option<FileTreeN
             children,
             file: None,
         })
-    } else if let Some(ref file) = node.file
-        && file.path.to_ascii_lowercase().contains(query_lower)
-    {
-        Some(node.clone())
+    } else if let Some(ref file) = node.file {
+        let matches_conflict = !conflicts_only || file.conflict_state.is_some();
+        let matches_query =
+            query_lower.is_empty() || file.path.to_ascii_lowercase().contains(query_lower);
+        (matches_conflict && matches_query).then(|| node.clone())
     } else {
         None
     }
@@ -274,14 +363,14 @@ struct TreeRenderCtx<'a> {
     selected_file_path: Option<&'a str>,
     on_select_file: Callback<String>,
     on_toggle_reviewed: Callback<String>,
-    on_toggle_folder_reviewed: Callback<(String, bool)>,
+    on_toggle_folder_reviewed: Callback<(Vec<String>, bool)>,
 }
 
 fn render_tree_node(node: FileTreeNode, depth: usize, ctx: &TreeRenderCtx<'_>) -> AnyView {
     if node.is_directory {
         let dir_path = node.path.clone();
         let dir_path_toggle = dir_path.clone();
-        let dir_path_check = dir_path.clone();
+        let visible_file_paths = (!node.name.is_empty()).then(|| collect_file_paths(&node));
         let expanded_dirs = ctx.expanded_dirs;
         let on_toggle_folder_reviewed = ctx.on_toggle_folder_reviewed;
         let is_expanded = dir_path.is_empty() || expanded_dirs.with(|set| set.contains(&dir_path));
@@ -309,7 +398,7 @@ fn render_tree_node(node: FileTreeNode, depth: usize, ctx: &TreeRenderCtx<'_>) -
 
         return view! {
             <div class="file-tree-dir-group">
-                {(!node.name.is_empty()).then(|| {
+                {visible_file_paths.map(|folder_files| {
                     let dir_name = node.name.clone();
                     let dir_title = dir_name.clone();
                     let label_text = if is_reviewed {
@@ -341,7 +430,7 @@ fn render_tree_node(node: FileTreeNode, depth: usize, ctx: &TreeRenderCtx<'_>) -
                             title=label_text
                             stop_propagation=true
                             on_toggle=Callback::new(move |()| {
-                                on_toggle_folder_reviewed.run((dir_path_check.clone(), next_viewed));
+                                on_toggle_folder_reviewed.run((folder_files.clone(), next_viewed));
                             })
                         />
                         <span class="file-tree-dir__name" title=dir_title>{dir_name}</span>
@@ -397,6 +486,18 @@ fn render_tree_node(node: FileTreeNode, depth: usize, ctx: &TreeRenderCtx<'_>) -
             />
             <span class=status_badge_class(file.status)>{file.status.short_code()}</span>
             <span class="file-tree-row__name">{node.name}</span>
+            {file.conflict_state.map(|state| {
+                let badge = file_conflict_badge(state);
+                view! {
+                    <span
+                        class=badge.class_name
+                        title=badge.label
+                        aria-label=badge.label
+                    >
+                        {badge.glyph}
+                    </span>
+                }
+            })}
             <span class="file-tree-row__stats">
                 {(file.additions > 0).then(|| view! {
                     <span class="stat-add">{alloc::format!("+{}", file.additions)}</span>
@@ -416,17 +517,37 @@ fn render_tree_node(node: FileTreeNode, depth: usize, ctx: &TreeRenderCtx<'_>) -
 /// Hierarchical changed-files sidebar with filter, status badges, `+N -M`, viewed state, and generated collapse.
 #[component]
 pub fn FileList(
+    #[prop(into)] change_id: Signal<String>,
     #[prop(into)] files: Signal<Vec<FileTreeEntry>>,
     #[prop(into)] comment_counts: Signal<std::collections::HashMap<String, usize>>,
     #[prop(into)] reviewed_files: Signal<HashSet<String>>,
     #[prop(into)] selected_file_path: Signal<Option<String>>,
     on_select_file: Callback<String>,
     on_toggle_reviewed: Callback<String>,
-    on_toggle_folder_reviewed: Callback<(String, bool)>,
+    on_toggle_folder_reviewed: Callback<(Vec<String>, bool)>,
 ) -> impl IntoView {
     let filter_text = RwSignal::new(String::new());
+    let conflicts_only = RwSignal::new(false);
     let show_generated = RwSignal::new(false);
     let expanded_dirs = RwSignal::new(HashSet::<String>::new());
+
+    let conflict_count = Memo::new(move |_| {
+        files.with(|list| list.iter().filter(|f| f.conflict_state.is_some()).count())
+    });
+    let has_conflicts = Memo::new(move |_| conflict_count.get() > 0);
+
+    Effect::new(move |_| {
+        change_id.with(|_| ());
+        if conflicts_only.get_untracked() {
+            conflicts_only.set(false);
+        }
+    });
+
+    Effect::new(move |_| {
+        if conflict_count.get() == 0 && conflicts_only.get_untracked() {
+            conflicts_only.set(false);
+        }
+    });
 
     let primary_files = Memo::new(move |_| {
         files.with(|list| {
@@ -501,29 +622,49 @@ pub fn FileList(
                         </button>
                     </div>
                 </div>
-                <input
-                    type="text"
-                    class="file-filter-input"
-                    placeholder="Filter files..."
-                    prop:value=move || filter_text.get()
-                    on:input=move |ev| {
-                        if let Some(target) = ev.target()
-                            && let Ok(input) = target.dyn_into::<HtmlInputElement>()
-                        {
-                            filter_text.set(input.value());
+                <div class="file-list-filter-row">
+                    <input
+                        type="text"
+                        class="file-filter-input"
+                        placeholder="Filter files..."
+                        prop:value=move || filter_text.get()
+                        on:input=move |ev| {
+                            if let Some(target) = ev.target()
+                                && let Ok(input) = target.dyn_into::<HtmlInputElement>()
+                            {
+                                filter_text.set(input.value());
+                            }
                         }
-                    }
-                />
+                    />
+                    {move || has_conflicts.get().then(|| view! {
+                        <button
+                            type="button"
+                            class=move || if conflicts_only.get() {
+                                "conflict-filter-btn conflict-filter-btn--active"
+                            } else {
+                                "conflict-filter-btn"
+                            }
+                            aria-pressed=move || conflicts_only.get()
+                            title="Show only files with conflicts"
+                            on:click=move |_| conflicts_only.update(|v| *v = !*v)
+                        >
+                            {move || alloc::format!("Conflicts ({})", conflict_count.get())}
+                        </button>
+                    })}
+                </div>
             </div>
 
             <div class="file-list-scroll">
                 {move || {
                     let query = filter_text.get();
+                    let active_conflicts_only =
+                        effective_conflicts_only(conflict_count.get(), conflicts_only.get());
                     let reviewed = reviewed_files.get();
                     let counts = comment_counts.get();
                     let selected = selected_file_path.get();
 
-                    let p_tree = primary_tree.with(|tree| filter_file_tree(tree, &query));
+                    let p_tree = primary_tree
+                        .with(|tree| filter_file_tree(tree, &query, active_conflicts_only));
                     let p_dir_states = get_directory_viewed_states(&p_tree, &reviewed);
                     let p_ctx = TreeRenderCtx {
                         expanded_dirs,
@@ -542,7 +683,8 @@ pub fn FileList(
                         .collect::<Vec<_>>();
 
                     let g_count = generated_files.with(Vec::len);
-                    let g_tree = generated_tree.with(|tree| filter_file_tree(tree, &query));
+                    let g_tree = generated_tree
+                        .with(|tree| filter_file_tree(tree, &query, active_conflicts_only));
                     let g_dir_states = get_directory_viewed_states(&g_tree, &reviewed);
                     let g_ctx = TreeRenderCtx {
                         expanded_dirs,
@@ -554,10 +696,12 @@ pub fn FileList(
                         on_toggle_reviewed,
                         on_toggle_folder_reviewed,
                     };
-                    let has_filter = !query.trim().is_empty();
+                    let show_gen_group =
+                        g_count > 0 && (!active_conflicts_only || !g_tree.children.is_empty());
+                    let has_filter = !query.trim().is_empty() || active_conflicts_only;
                     let show_gen_children = show_generated.get() || (has_filter && !g_tree.children.is_empty());
 
-                    let generated_section = (g_count > 0).then(|| {
+                    let generated_section = show_gen_group.then(|| {
                         let gen_children = if show_gen_children {
                             g_tree
                                 .children
@@ -610,6 +754,14 @@ mod tests {
             additions: 1,
             deletions: 0,
             is_generated: false,
+            conflict_state: None,
+        }
+    }
+
+    fn sample_conflicted_file(path: &str, state: FileConflictState) -> FileTreeEntry {
+        FileTreeEntry {
+            conflict_state: Some(state),
+            ..sample_file(path)
         }
     }
 
@@ -624,7 +776,7 @@ mod tests {
             is_generated: true,
             chunks: Vec::new(),
             chunks_loaded: true,
-            conflict_state: None,
+            conflict_state: Some(FileConflictState::Resolved),
         };
         let entry = FileTreeEntry::from(&diff_file);
         assert_eq!(entry.path, "src/main.rs");
@@ -633,6 +785,7 @@ mod tests {
         assert_eq!(entry.additions, 12);
         assert_eq!(entry.deletions, 4);
         assert!(entry.is_generated);
+        assert_eq!(entry.conflict_state, Some(FileConflictState::Resolved));
     }
 
     #[test]
@@ -703,8 +856,98 @@ mod tests {
             sample_file("crates/tellit-ui/src/lib.rs"),
         ];
         let tree = build_file_tree(&files);
-        let filtered = filter_file_tree(&tree, "watch");
+        let filtered = filter_file_tree(&tree, "watch", false);
         assert_eq!(filtered.children.len(), 1);
         assert_eq!(filtered.children[0].path, "src/server");
+    }
+
+    /// Verifies conflict-only filtering prunes clean folders, preserves conflicted files across
+    /// all conflict states, restricts `collect_file_paths` to visible filtered files, and stays
+    /// disabled when `conflict_count == 0`.
+    #[test]
+    fn filter_file_tree_prunes_clean_dirs_for_conflicts_only_and_ignores_when_zero_conflicts() {
+        let mut generated_in_same_dir = sample_file("src/mixed/generated.lock");
+        generated_in_same_dir.is_generated = true;
+
+        let primary_files = vec![
+            sample_file("src/clean/a.rs"),
+            sample_file("src/mixed/clean.rs"),
+            sample_conflicted_file("src/mixed/resolved.rs", FileConflictState::Resolved),
+            sample_conflicted_file("src/mixed/partial.rs", FileConflictState::BothConflicted),
+            sample_conflicted_file("crates/ui/unresolved.rs", FileConflictState::Unresolved),
+        ];
+        let tree = build_file_tree(&primary_files);
+
+        let conflicts_only = filter_file_tree(&tree, "", true);
+        assert_eq!(conflicts_only.children.len(), 2);
+        let src_dir = conflicts_only
+            .children
+            .iter()
+            .find(|c| c.path == "src")
+            .expect("src dir must remain because src/mixed has conflicted files");
+        assert_eq!(src_dir.children.len(), 1);
+        assert_eq!(src_dir.children[0].path, "src/mixed");
+        assert_eq!(
+            collect_file_paths(src_dir),
+            vec![
+                String::from("src/mixed/resolved.rs"),
+                String::from("src/mixed/partial.rs"),
+            ],
+            "folder toggle paths must exclude hidden clean and generated files"
+        );
+        assert!(!collect_file_paths(src_dir).contains(&generated_in_same_dir.path));
+        assert!(
+            get_all_directory_paths(&conflicts_only)
+                .iter()
+                .all(|p| p != "src/clean"),
+            "clean directory with no conflicted descendants must be pruned"
+        );
+
+        // Combining text query and conflict filter intersects both predicates.
+        let combined = filter_file_tree(&tree, "unresolved", true);
+        assert_eq!(combined.children.len(), 1);
+        assert_eq!(combined.children[0].path, "crates/ui");
+
+        // When a change has zero conflicted files, `effective_conflicts_only` disables the filter
+        // so the tree never gets stuck empty.
+        let clean_files = vec![sample_file("src/a.rs"), sample_file("src/b.rs")];
+        let clean_tree = build_file_tree(&clean_files);
+        let clean_conflict_count = clean_files
+            .iter()
+            .filter(|f| f.conflict_state.is_some())
+            .count();
+        assert!(!effective_conflicts_only(clean_conflict_count, true));
+        let unfiltered = filter_file_tree(
+            &clean_tree,
+            "",
+            effective_conflicts_only(clean_conflict_count, true),
+        );
+        assert_eq!(unfiltered, clean_tree);
+    }
+
+    /// Verifies `conflict_state_pill` maps each `FileConflictState` to its expected label and CSS class.
+    #[test]
+    fn conflict_state_pill_maps_all_variants() {
+        assert_eq!(
+            conflict_state_pill(FileConflictState::Unresolved),
+            ConflictStatePill {
+                label: "Unresolved conflict",
+                class_name: "conflict-pill conflict-pill--unresolved",
+            }
+        );
+        assert_eq!(
+            conflict_state_pill(FileConflictState::BothConflicted),
+            ConflictStatePill {
+                label: "Partially resolved",
+                class_name: "conflict-pill conflict-pill--partial",
+            }
+        );
+        assert_eq!(
+            conflict_state_pill(FileConflictState::Resolved),
+            ConflictStatePill {
+                label: "Conflict resolved",
+                class_name: "conflict-pill conflict-pill--merged",
+            }
+        );
     }
 }

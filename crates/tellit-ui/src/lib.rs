@@ -62,7 +62,8 @@ use components::markdown_diff::scroll_anchor::{
 };
 use components::review_dot::ReviewDot;
 use components::revision_selector::{
-    JjChangeSelector, JjCommitComparisonSelector, commit_ids_match, pick_initial_change,
+    ConflictResolutionPair, JjChangeSelector, JjCommitComparisonSelector, commit_ids_match,
+    find_conflict_resolution_pair, pick_initial_change,
 };
 use components::revision_tree::JjRevisionTreePanel;
 pub use components::revision_tree::{
@@ -227,6 +228,136 @@ enum DiffPaneState {
     Loading,
     Idle,
     Ready,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConflictBannerTone {
+    Warning,
+    Info,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConflictBannerAction {
+    label: String,
+    target_base: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConflictBanner {
+    tone: ConflictBannerTone,
+    message: String,
+    action: Option<ConflictBannerAction>,
+}
+
+struct ConflictBannerInput<'a> {
+    is_rebase_diff: bool,
+    rebase_ignored: bool,
+    rebase_conflict: bool,
+    is_empty_diff: bool,
+    has_conflicted_files: bool,
+    base_commit_id: &'a str,
+    active_commit_number: Option<usize>,
+    active_commit_is_conflict: Option<bool>,
+    resolution_pair: Option<&'a ConflictResolutionPair>,
+}
+
+fn compute_conflict_banner(input: &ConflictBannerInput<'_>) -> Option<ConflictBanner> {
+    let trimmed_base = input.base_commit_id.trim();
+    let base_is_parent = trimmed_base.is_empty() || trimmed_base == "parent";
+    let pending_resolution = input.resolution_pair.filter(|pair| {
+        base_is_parent || !commit_ids_match(trimmed_base, &pair.conflicted_commit_id)
+    });
+    let resolution_action = |pair: &ConflictResolutionPair| ConflictBannerAction {
+        label: alloc::format!(
+            "Review conflict resolution (#{} → #{})",
+            pair.conflicted_commit_number,
+            pair.resolved_commit_number
+        ),
+        target_base: pair.conflicted_commit_id.clone(),
+    };
+    let parent_conflicts_action = || {
+        let label = match input.active_commit_number {
+            Some(n) => alloc::format!("View unresolved conflicts (Parent → #{n})"),
+            None => String::from("View unresolved conflicts (Parent)"),
+        };
+        ConflictBannerAction {
+            label,
+            target_base: String::from("parent"),
+        }
+    };
+
+    if input.rebase_conflict {
+        if !input.rebase_ignored {
+            return Some(ConflictBanner {
+                tone: ConflictBannerTone::Warning,
+                message: String::from(
+                    "Rebase isolation failed: displaying full diff including upstream changes.",
+                ),
+                action: pending_resolution.map(resolution_action),
+            });
+        }
+        if input.has_conflicted_files {
+            if input.is_rebase_diff
+                && !base_is_parent
+                && input.active_commit_is_conflict == Some(true)
+            {
+                return Some(ConflictBanner {
+                    tone: ConflictBannerTone::Warning,
+                    message: String::from(
+                        "Rebase conflicts isolated: upstream-only changes are hidden, but this revision still has unresolved conflicts.",
+                    ),
+                    action: Some(parent_conflicts_action()),
+                });
+            }
+            return Some(ConflictBanner {
+                tone: ConflictBannerTone::Warning,
+                message: String::from(
+                    "Rebase conflicts isolated: upstream-only changes are hidden; conflicted hunks show the conflict sides and any resolution.",
+                ),
+                action: pending_resolution.map(resolution_action),
+            });
+        }
+        if input.is_rebase_diff && input.active_commit_is_conflict.unwrap_or(true) {
+            let message = if input.is_empty_diff {
+                String::from("This revision is a conflicted rebase with no manual edits yet.")
+            } else {
+                String::from(
+                    "This revision still has unresolved rebase conflicts untouched in this diff.",
+                )
+            };
+            return Some(ConflictBanner {
+                tone: ConflictBannerTone::Warning,
+                message,
+                action: (!base_is_parent).then(parent_conflicts_action),
+            });
+        }
+        if let Some(pair) = pending_resolution {
+            return Some(ConflictBanner {
+                tone: ConflictBannerTone::Warning,
+                message: alloc::format!(
+                    "Conflicts from #{} were resolved by #{}.",
+                    pair.conflicted_commit_number,
+                    pair.resolved_commit_number
+                ),
+                action: Some(resolution_action(pair)),
+            });
+        }
+        return Some(ConflictBanner {
+            tone: ConflictBannerTone::Warning,
+            message: String::from("Rebase conflicts isolated: upstream-only changes are hidden."),
+            action: None,
+        });
+    }
+
+    pending_resolution.map(|pair| ConflictBanner {
+        tone: ConflictBannerTone::Info,
+        message: alloc::format!(
+            "Conflicts from #{} were resolved by #{}.",
+            pair.conflicted_commit_number,
+            pair.resolved_commit_number
+        ),
+        action: Some(resolution_action(pair)),
+    })
 }
 
 /// Duration (ms) after a self-initiated reload or comment mutation finishes during which matching
@@ -3580,17 +3711,10 @@ pub fn App() -> impl IntoView {
     });
 
     let on_toggle_folder_reviewed =
-        Callback::new(move |(folder_path, mark_reviewed): (String, bool)| {
+        Callback::new(move |(affected, mark_reviewed): (Vec<String>, bool)| {
             let Some(diff) = ctx.current_diff() else {
                 return;
             };
-            let prefix = alloc::format!("{folder_path}/");
-            let affected: Vec<String> = diff
-                .files
-                .iter()
-                .filter(|f| f.path.starts_with(&prefix))
-                .map(|f| f.path.clone())
-                .collect();
             if affected.is_empty() {
                 return;
             }
@@ -3913,6 +4037,12 @@ pub fn App() -> impl IntoView {
         ctx.diff_data
             .with(|d| d.as_ref().is_some_and(|d| d.rebase_conflict))
     });
+    let has_conflicted_files = Memo::new(move |_| {
+        ctx.diff_data.with(|d| {
+            d.as_ref()
+                .is_some_and(|d| d.files.iter().any(|f| f.conflict_state.is_some()))
+        })
+    });
 
     let active_change = Memo::new(move |_| {
         let sel = ctx.selected_change_id.get();
@@ -3928,6 +4058,12 @@ pub fn App() -> impl IntoView {
                 .find(|(_, c)| commit_ids_match(&c.commit_id, &target))
                 .map(|(i, c)| (i, c.clone()))
         })
+    });
+
+    let conflict_resolution_pair = Memo::new(move |_| {
+        let target = ctx.target_commit_id.get();
+        ctx.commits
+            .with(|list| find_conflict_resolution_pair(list, &target))
     });
 
     let active_commit_description = Memo::new(move |_| {
@@ -4228,22 +4364,45 @@ pub fn App() -> impl IntoView {
                 </div>
             })}
 
-            {move || rebase_conflict.get().then(|| {
-                let msg = if rebase_ignored.get() {
-                    if is_empty_diff.get() {
-                        "This revision is a conflicted rebase with no manual edits yet. Switch the diff base to Parent or show the full diff to view unresolved conflicts."
-                    } else {
-                        "Rebase conflicts isolated: upstream-only changes are hidden; conflicted hunks show the conflict sides and any resolution."
+            {move || {
+                let base_id = ctx.base_commit_id.get();
+                let active = active_commit.get();
+                let pair = conflict_resolution_pair.get();
+                let banner = compute_conflict_banner(&ConflictBannerInput {
+                    is_rebase_diff: is_rebase_diff.get(),
+                    rebase_ignored: rebase_ignored.get(),
+                    rebase_conflict: rebase_conflict.get(),
+                    is_empty_diff: is_empty_diff.get(),
+                    has_conflicted_files: has_conflicted_files.get(),
+                    base_commit_id: &base_id,
+                    active_commit_number: active.as_ref().map(|(idx, _)| idx + 1),
+                    active_commit_is_conflict: active.as_ref().map(|(_, c)| c.is_conflict),
+                    resolution_pair: pair.as_ref(),
+                });
+                banner.map(|b| {
+                    let cls = match b.tone {
+                        ConflictBannerTone::Warning => "banner banner--warning",
+                        ConflictBannerTone::Info => "banner banner--info",
+                    };
+                    view! {
+                        <div class=cls>
+                            <span class="banner__text">{b.message}</span>
+                            {b.action.map(|act| {
+                                let target_base = act.target_base;
+                                view! {
+                                    <button
+                                        type="button"
+                                        class="btn btn--xs btn--banner banner__action"
+                                        on:click=move |_| on_select_base.run(target_base.clone())
+                                    >
+                                        {act.label}
+                                    </button>
+                                }
+                            })}
+                        </div>
                     }
-                } else {
-                    "Rebase isolation failed: displaying full diff including upstream changes."
-                };
-                view! {
-                    <div class="banner banner--warning">
-                        {msg}
-                    </div>
-                }
-            })}
+                })
+            }}
 
             {move || active_commit.get().and_then(|(idx, c)| {
                 (c.clean_rebase_approved && !c.approved).then(|| {
@@ -4284,6 +4443,7 @@ pub fn App() -> impl IntoView {
                                         loading=ctx.loading_changes
                                     />
                                     <FileList
+                                        change_id=ctx.selected_change_id
                                         files=diff_files
                                         comment_counts=comment_counts_by_file
                                         reviewed_files=ctx.reviewed_files
@@ -6102,5 +6262,209 @@ mod tests {
                 md_mode: Some(MarkdownRenderMode::Preview),
             }
         );
+    }
+
+    /// Verifies `compute_conflict_banner` distinguishes untouched conflicted rebases (empty vs
+    /// clean-only edits), isolated conflicted hunks, fallback diffs, and resolution shortcuts
+    /// without duplicating banners.
+    #[test]
+    fn compute_conflict_banner_handles_rebase_conflict_and_resolution_shortcuts() {
+        let pair = ConflictResolutionPair {
+            conflicted_commit_id: String::from("22222222bbbb"),
+            conflicted_commit_number: 2,
+            resolved_commit_id: String::from("33333333cccc"),
+            resolved_commit_number: 3,
+        };
+
+        // 1. Parent -> resolved commit offers conflict resolution shortcut.
+        let parent_resolved = compute_conflict_banner(&ConflictBannerInput {
+            is_rebase_diff: false,
+            rebase_ignored: false,
+            rebase_conflict: false,
+            is_empty_diff: false,
+            has_conflicted_files: false,
+            base_commit_id: "parent",
+            active_commit_number: Some(3),
+            active_commit_is_conflict: Some(false),
+            resolution_pair: Some(&pair),
+        })
+        .unwrap();
+        assert_eq!(parent_resolved.tone, ConflictBannerTone::Info);
+        assert_eq!(
+            parent_resolved.message,
+            "Conflicts from #2 were resolved by #3."
+        );
+        assert_eq!(
+            parent_resolved.action,
+            Some(ConflictBannerAction {
+                label: String::from("Review conflict resolution (#2 → #3)"),
+                target_base: String::from("22222222bbbb"),
+            })
+        );
+
+        // 2. Already comparing `#2 -> #3` hides the shortcut banner.
+        assert_eq!(
+            compute_conflict_banner(&ConflictBannerInput {
+                is_rebase_diff: false,
+                rebase_ignored: false,
+                rebase_conflict: false,
+                is_empty_diff: false,
+                has_conflicted_files: true,
+                base_commit_id: "22222222",
+                active_commit_number: Some(3),
+                active_commit_is_conflict: Some(false),
+                resolution_pair: Some(&pair),
+            }),
+            None
+        );
+
+        // 3. Rebase interdiff `V1 -> V3` with conflicted files renders one warning banner with
+        //    the inline `#2 -> #3` shortcut.
+        let isolated = compute_conflict_banner(&ConflictBannerInput {
+            is_rebase_diff: true,
+            rebase_ignored: true,
+            rebase_conflict: true,
+            is_empty_diff: false,
+            has_conflicted_files: true,
+            base_commit_id: "11111111aaaa",
+            active_commit_number: Some(3),
+            active_commit_is_conflict: Some(false),
+            resolution_pair: Some(&pair),
+        })
+        .unwrap();
+        assert_eq!(isolated.tone, ConflictBannerTone::Warning);
+        assert!(isolated.message.contains("Rebase conflicts isolated"));
+        assert_eq!(
+            isolated.action.as_ref().map(|a| a.target_base.as_str()),
+            Some("22222222bbbb")
+        );
+
+        // 4. Untouched conflicted rebase with empty diff offers `Parent -> #2` shortcut.
+        let untouched_empty = compute_conflict_banner(&ConflictBannerInput {
+            is_rebase_diff: true,
+            rebase_ignored: true,
+            rebase_conflict: true,
+            is_empty_diff: true,
+            has_conflicted_files: false,
+            base_commit_id: "11111111aaaa",
+            active_commit_number: Some(2),
+            active_commit_is_conflict: Some(true),
+            resolution_pair: None,
+        })
+        .unwrap();
+        assert_eq!(
+            untouched_empty.message,
+            "This revision is a conflicted rebase with no manual edits yet."
+        );
+        assert_eq!(
+            untouched_empty.action,
+            Some(ConflictBannerAction {
+                label: String::from("View unresolved conflicts (Parent → #2)"),
+                target_base: String::from("parent"),
+            })
+        );
+
+        // 5. Conflicted rebase that edited only commit message or a clean file (`!is_empty_diff`
+        //    but `!has_conflicted_files`) does not falsely claim conflicted hunks are shown.
+        let untouched_clean_edit = compute_conflict_banner(&ConflictBannerInput {
+            is_rebase_diff: true,
+            rebase_ignored: true,
+            rebase_conflict: true,
+            is_empty_diff: false,
+            has_conflicted_files: false,
+            base_commit_id: "11111111aaaa",
+            active_commit_number: None,
+            active_commit_is_conflict: None,
+            resolution_pair: None,
+        })
+        .unwrap();
+        assert_eq!(
+            untouched_clean_edit.message,
+            "This revision still has unresolved rebase conflicts untouched in this diff."
+        );
+        assert_eq!(
+            untouched_clean_edit.action,
+            Some(ConflictBannerAction {
+                label: String::from("View unresolved conflicts (Parent)"),
+                target_base: String::from("parent"),
+            })
+        );
+
+        // 6. Multi-file partial resolution (`has_conflicted_files` while target still has
+        //    unresolved conflicts) offers the `Parent -> #N` action to view untouched conflicts.
+        let partial_resolution = compute_conflict_banner(&ConflictBannerInput {
+            is_rebase_diff: true,
+            rebase_ignored: true,
+            rebase_conflict: true,
+            is_empty_diff: false,
+            has_conflicted_files: true,
+            base_commit_id: "11111111aaaa",
+            active_commit_number: Some(2),
+            active_commit_is_conflict: Some(true),
+            resolution_pair: None,
+        })
+        .unwrap();
+        assert_eq!(partial_resolution.tone, ConflictBannerTone::Warning);
+        assert!(
+            partial_resolution
+                .message
+                .contains("still has unresolved conflicts")
+        );
+        assert_eq!(
+            partial_resolution.action,
+            Some(ConflictBannerAction {
+                label: String::from("View unresolved conflicts (Parent → #2)"),
+                target_base: String::from("parent"),
+            })
+        );
+
+        // 7. When `base_commit_id` is already parent (even with whitespace), never emit a
+        //    redundant `target_base: "parent"` button.
+        let already_parent_untouched = compute_conflict_banner(&ConflictBannerInput {
+            is_rebase_diff: true,
+            rebase_ignored: true,
+            rebase_conflict: true,
+            is_empty_diff: true,
+            has_conflicted_files: false,
+            base_commit_id: "  parent  ",
+            active_commit_number: Some(2),
+            active_commit_is_conflict: Some(true),
+            resolution_pair: None,
+        })
+        .unwrap();
+        assert_eq!(already_parent_untouched.action, None);
+
+        let already_parent_partial = compute_conflict_banner(&ConflictBannerInput {
+            is_rebase_diff: true,
+            rebase_ignored: true,
+            rebase_conflict: true,
+            is_empty_diff: false,
+            has_conflicted_files: true,
+            base_commit_id: "  parent  ",
+            active_commit_number: Some(2),
+            active_commit_is_conflict: Some(true),
+            resolution_pair: None,
+        })
+        .unwrap();
+        assert_eq!(already_parent_partial.action, None);
+
+        // 8. Fallback when rebase isolation failed.
+        let fallback = compute_conflict_banner(&ConflictBannerInput {
+            is_rebase_diff: true,
+            rebase_ignored: false,
+            rebase_conflict: true,
+            is_empty_diff: false,
+            has_conflicted_files: false,
+            base_commit_id: "11111111aaaa",
+            active_commit_number: Some(2),
+            active_commit_is_conflict: Some(true),
+            resolution_pair: None,
+        })
+        .unwrap();
+        assert_eq!(
+            fallback.message,
+            "Rebase isolation failed: displaying full diff including upstream changes."
+        );
+        assert_eq!(fallback.action, None);
     }
 }

@@ -1400,6 +1400,7 @@ mod tests {
         let diff = JjDiffResponse {
             commit: String::from(oid2),
             base_commit: String::from(oid1),
+            commit_description: None,
             files: alloc::vec![],
             is_empty: true,
             is_rebase_diff: false,

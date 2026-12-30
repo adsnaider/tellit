@@ -4037,3 +4037,140 @@ async fn jj_diff_handles_renamed_and_deleted_conflicted_files_during_split_hunk_
     summary_server.shutdown();
     summary_server.wait().await.unwrap();
 }
+
+/// Verifies `GET /api/jj/diff` returns the full untruncated `commitDescription` in single-commit
+/// diffs, summary responses, eager upgrades from `raw_diff_cache`, long hunked interdiffs, and
+/// empty commit descriptions.
+#[tokio::test]
+async fn jj_diff_preserves_full_commit_description_across_modes() {
+    let dir = setup_jj_test_repo();
+    let root = dir.path();
+
+    // Base commit with a 12-line description and a small file change.
+    let base_lines: Vec<String> = (1..=12).map(|n| format!("line {n}")).collect();
+    let base_desc = base_lines.join("\n");
+    fs::write(root.join("file.txt"), "one\ntwo\nthree\n").unwrap();
+    run_jj_test(root, &["describe", "-m", &base_desc]);
+    let base_oid = run_jj_test(root, &["log", "-r", "@", "--no-graph", "-T", "commit_id"]);
+
+    // Target commit edits only line 1 and line 12 so `grouped_ops(3)` omits middle lines.
+    run_jj_test(root, &["new"]);
+    let mut target_lines = base_lines;
+    target_lines[0] = String::from("updated title");
+    target_lines[11] = String::from("updated line 12");
+    let target_desc = target_lines.join("\n");
+    fs::write(root.join("file.txt"), "one\ntwo\nthree\nfour\n").unwrap();
+    run_jj_test(root, &["describe", "-m", &target_desc]);
+    let target_oid = run_jj_test(root, &["log", "-r", "@", "--no-graph", "-T", "commit_id"]);
+
+    // Empty-description commit on top.
+    run_jj_test(root, &["new"]);
+    let empty_oid = run_jj_test(root, &["log", "-r", "@", "--no-graph", "-T", "commit_id"]);
+
+    let server = start_server(
+        ServerConfig::new(root.to_path_buf())
+            .with_port(Some(0))
+            .with_keep_alive(true)
+            .with_quiet(true),
+    )
+    .await
+    .unwrap();
+    let client = reqwest::Client::new();
+
+    // 1. Summary mode returns full `commit_description` while deferring real file chunks.
+    let summary_diff: JjDiffResponse = client
+        .get(format!(
+            "{}/api/jj/diff?target={target_oid}&summaryThreshold=0",
+            server.url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let expected_desc = format!("{target_desc}\n");
+    assert_eq!(
+        summary_diff.commit_description.as_deref(),
+        Some(expected_desc.as_str())
+    );
+    assert_eq!(summary_diff.files[0].path, "Commit Message");
+    assert!(summary_diff.files[0].chunks_loaded);
+    let real_file = summary_diff
+        .files
+        .iter()
+        .find(|f| f.path == "file.txt")
+        .unwrap();
+    assert!(!real_file.chunks_loaded);
+
+    // 2. Eager upgrade from `raw_diff_cache` preserves `commit_description`.
+    let eager_diff: JjDiffResponse = client
+        .get(format!(
+            "{}/api/jj/diff?target={target_oid}&eager=true",
+            server.url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        eager_diff.commit_description.as_deref(),
+        Some(expected_desc.as_str())
+    );
+    let eager_file = eager_diff
+        .files
+        .iter()
+        .find(|f| f.path == "file.txt")
+        .unwrap();
+    assert!(eager_file.chunks_loaded);
+    let single_cm_lines: Vec<&str> = eager_diff.files[0]
+        .chunks
+        .iter()
+        .flat_map(|c| c.lines.iter())
+        .map(|l| l.content.as_str())
+        .collect();
+    assert_eq!(
+        single_cm_lines,
+        target_lines.iter().map(String::as_str).collect::<Vec<_>>()
+    );
+
+    // 3. Interdiff omits middle lines from `files[0].chunks`, but `commit_description` stays full.
+    let interdiff: JjDiffResponse = client
+        .get(format!(
+            "{}/api/jj/diff?target={target_oid}&base={base_oid}",
+            server.url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        interdiff.commit_description.as_deref(),
+        Some(expected_desc.as_str())
+    );
+    assert!(interdiff.files[0].chunks.len() > 1);
+    let interdiff_has_middle_line = interdiff.files[0]
+        .chunks
+        .iter()
+        .flat_map(|c| c.lines.iter())
+        .any(|l| l.content == "line 6");
+    assert!(!interdiff_has_middle_line);
+
+    // 4. Empty commit description serializes as `Some("")` rather than `None`.
+    let empty_diff: JjDiffResponse = client
+        .get(format!("{}/api/jj/diff?target={empty_oid}", server.url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(empty_diff.commit_description.as_deref(), Some(""));
+
+    server.shutdown();
+    server.wait().await.unwrap();
+}

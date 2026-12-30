@@ -99,6 +99,7 @@ const FULL_FILE_HIGHLIGHT_PREFETCH_LIMIT: u32 = 1_500;
 struct LoadedDiff {
     commit: String,
     base_commit: String,
+    commit_description: Option<String>,
     is_empty: bool,
     is_rebase_diff: bool,
     rebase_ignored: bool,
@@ -111,6 +112,7 @@ impl From<JjDiffResponse> for LoadedDiff {
         Self {
             commit: diff.commit,
             base_commit: diff.base_commit,
+            commit_description: diff.commit_description,
             is_empty: diff.is_empty,
             is_rebase_diff: diff.is_rebase_diff,
             rebase_ignored: diff.rebase_ignored,
@@ -2921,12 +2923,8 @@ fn ensure_slot_window_for_thread_jump(
 }
 
 fn active_commit_description_untracked(ctx: AppCtx) -> Option<String> {
-    let target = ctx.target_commit_id.get_untracked();
-    ctx.commits.with_untracked(|list| {
-        list.iter()
-            .find(|c| commit_ids_match(&c.commit_id, &target))
-            .map(|c| c.description.clone())
-    })
+    ctx.diff_data
+        .with_untracked(|opt| opt.as_ref().and_then(|d| d.commit_description.clone()))
 }
 
 fn schedule_scroll_to_thread(ctx: AppCtx, req: ThreadScrollRequest) {
@@ -4067,7 +4065,8 @@ pub fn App() -> impl IntoView {
     });
 
     let active_commit_description = Memo::new(move |_| {
-        active_commit.with(|opt| opt.as_ref().map(|(_, c)| c.description.clone()))
+        ctx.diff_data
+            .with(|opt| opt.as_ref().and_then(|d| d.commit_description.clone()))
     });
 
     let is_empty_diff = Memo::new(move |_| {
@@ -4889,15 +4888,12 @@ fn extract_snippet_for_selection(
     side: CommentSide,
     range: LineRangeSpec,
 ) -> String {
-    if file.path == route::COMMIT_MESSAGE_PATH && side == CommentSide::New {
-        let target = ctx.target_commit_id.get_untracked();
-        let desc = ctx.commits.with_untracked(|list| {
-            list.iter()
-                .find(|c| commit_ids_match(&c.commit_id, &target))
-                .map(|c| c.description.clone())
-        });
-        if let Some(desc) = desc {
-            let lines = build_commit_message_lines(file, Some(&desc));
+    if file.path == route::COMMIT_MESSAGE_PATH
+        && side == CommentSide::New
+        && let Some(desc) = active_commit_description_untracked(ctx)
+    {
+        let lines = build_commit_message_lines(file, Some(&desc));
+        if !lines.is_empty() {
             return extract_highlighted_slice_snippet(&lines, range);
         }
     }

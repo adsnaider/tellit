@@ -27,13 +27,15 @@ fn select_commit_message_body(
     commit_desc: Option<&str>,
     change_desc: Option<&str>,
 ) -> String {
-    let trimmed_commit_desc = commit_desc.filter(|s| !s.trim().is_empty());
-    if let Some(file) = cm_file {
-        let is_partial_hunk =
-            file.chunks.len() > 1 || file.chunks.first().is_some_and(|c| c.new_start > 1);
-        if is_partial_hunk && let Some(full) = trimmed_commit_desc {
-            return String::from(full.trim_end());
+    if let Some(desc) = commit_desc {
+        let normalized = desc.replace("\r\n", "\n");
+        let trimmed = normalized.trim_end();
+        if trimmed.is_empty() {
+            return String::from("(no description set)");
         }
+        return String::from(trimmed);
+    }
+    if let Some(file) = cm_file {
         let mut lines = Vec::new();
         for chunk in &file.chunks {
             for line in &chunk.lines {
@@ -47,9 +49,9 @@ fn select_commit_message_body(
             return extracted;
         }
     }
-    trimmed_commit_desc
-        .map(str::trim_end)
-        .or_else(|| change_desc.map(str::trim).filter(|s| !s.is_empty()))
+    change_desc
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map_or_else(|| String::from("(no description set)"), String::from)
 }
 
@@ -655,6 +657,8 @@ mod tests {
         }
     }
 
+    /// Verifies `select_commit_message_body` prefers the full description over hunked interdiffs,
+    /// normalizes CRLF, treats empty explicit descriptions as unset, and preserves legacy fallbacks.
     #[test]
     fn commit_message_panel_prefers_full_description_over_partial_interdiff_hunk() {
         let partial_cm = DiffFile {
@@ -679,7 +683,8 @@ mod tests {
             chunks_loaded: true,
             conflict_state: None,
         };
-        let full_desc = "feat: full title\n\nBody paragraph\n\ntail context\nupdated footer\n";
+        let full_desc =
+            "feat: full title\r\n\r\nBody paragraph\r\n\r\ntail context\nupdated footer\r\n\n";
         assert_eq!(
             select_commit_message_body(
                 Some(&partial_cm),
@@ -689,7 +694,43 @@ mod tests {
             "feat: full title\n\nBody paragraph\n\ntail context\nupdated footer"
         );
 
-        // Full single-commit diff starting at line 1 uses the chunk text directly.
+        // Single interdiff hunk starting at line 1 omits lines beyond diff context, so the full
+        // description must override it even when `new_start == 1`.
+        let head_hunk_cm = DiffFile {
+            chunks: alloc::vec![DiffChunk {
+                old_start: 1,
+                old_lines: 2,
+                new_start: 1,
+                new_lines: 2,
+                header: String::from("@@ -1,2 +1,2 @@"),
+                lines: alloc::vec![
+                    mk_line(DiffLineKind::Add, "new title", Some(1)),
+                    mk_line(DiffLineKind::Context, "line 2", Some(2)),
+                ],
+                conflicts: Vec::new(),
+            }],
+            ..partial_cm.clone()
+        };
+        assert_eq!(
+            select_commit_message_body(
+                Some(&head_hunk_cm),
+                Some("new title\nline 2\nline 3\nline 4\nline 5\n"),
+                Some("stale change title")
+            ),
+            "new title\nline 2\nline 3\nline 4\nline 5"
+        );
+
+        // Explicit empty/whitespace description means unset; do not fall back to `change_desc`.
+        assert_eq!(
+            select_commit_message_body(Some(&head_hunk_cm), Some(""), Some("stale change title")),
+            "(no description set)"
+        );
+        assert_eq!(
+            select_commit_message_body(Some(&head_hunk_cm), Some("  \r\n\t "), Some("stale")),
+            "(no description set)"
+        );
+
+        // Legacy `None` falls back to chunk lines, then `change_desc`, then placeholder.
         let full_cm = DiffFile {
             chunks: alloc::vec![DiffChunk {
                 old_start: 0,
@@ -708,6 +749,14 @@ mod tests {
         assert_eq!(
             select_commit_message_body(Some(&full_cm), None, Some("title line")),
             "title line\nsecond line"
+        );
+        assert_eq!(
+            select_commit_message_body(None, None, Some("  fallback title  ")),
+            "fallback title"
+        );
+        assert_eq!(
+            select_commit_message_body(None, None, Some("   ")),
+            "(no description set)"
         );
     }
 

@@ -1079,8 +1079,13 @@ pub fn FullCodeView(
                     })}
 
                     {if total_lines == 0 {
+                        let empty_label = if is_commit_msg {
+                            "(no description set)"
+                        } else {
+                            "Empty file (0 lines)."
+                        };
                         view! {
-                            <div class="diff-card__summary">"Empty file (0 lines)."</div>
+                            <div class="diff-card__summary">{empty_label}</div>
                         }
                         .into_any()
                     } else {
@@ -1428,6 +1433,85 @@ mod tests {
                 .map(|l| l.content.as_str())
                 .collect::<Vec<_>>(),
             alloc::vec!["new title", "body line"]
+        );
+    }
+
+    /// Verifies `build_commit_message_lines` preserves all lines and 1-based positions from a
+    /// long multi-line description even when the interdiff `DiffFile` omits middle lines.
+    #[test]
+    fn commit_message_lines_preserve_full_description_over_partial_interdiff() {
+        let partial_interdiff = DiffFile {
+            path: String::from(COMMIT_MESSAGE_PATH),
+            old_path: None,
+            status: FileStatus::Modified,
+            additions: 1,
+            deletions: 1,
+            is_generated: false,
+            chunks: alloc::vec![DiffChunk {
+                old_start: 1,
+                old_lines: 4,
+                new_start: 1,
+                new_lines: 4,
+                header: String::from("@@ -1,4 +1,4 @@"),
+                lines: alloc::vec![
+                    DiffLine {
+                        kind: DiffLineKind::Delete,
+                        content: String::from("old title"),
+                        old_line_number: Some(1),
+                        new_line_number: None,
+                        syntax_spans: Vec::new(),
+                        word_diff: Vec::new(),
+                    },
+                    DiffLine {
+                        kind: DiffLineKind::Add,
+                        content: String::from("new title"),
+                        old_line_number: None,
+                        new_line_number: Some(1),
+                        syntax_spans: Vec::new(),
+                        word_diff: Vec::new(),
+                    },
+                    DiffLine {
+                        kind: DiffLineKind::Context,
+                        content: String::new(),
+                        old_line_number: Some(2),
+                        new_line_number: Some(2),
+                        syntax_spans: Vec::new(),
+                        word_diff: Vec::new(),
+                    },
+                    DiffLine {
+                        kind: DiffLineKind::Context,
+                        content: String::from("line 3"),
+                        old_line_number: Some(3),
+                        new_line_number: Some(3),
+                        syntax_spans: Vec::new(),
+                        word_diff: Vec::new(),
+                    },
+                    DiffLine {
+                        kind: DiffLineKind::Context,
+                        content: String::from("line 4"),
+                        old_line_number: Some(4),
+                        new_line_number: Some(4),
+                        syntax_spans: Vec::new(),
+                        word_diff: Vec::new(),
+                    },
+                ],
+                conflicts: Vec::new(),
+            }],
+            chunks_loaded: true,
+            conflict_state: None,
+        };
+        let expected: Vec<String> = core::iter::once(String::from("new title"))
+            .chain(core::iter::once(String::new()))
+            .chain((3..=12).map(|n| alloc::format!("line {n}")))
+            .collect();
+        let full_desc = alloc::format!("{}\n", expected.join("\n"));
+
+        let built = build_commit_message_lines(&partial_interdiff, Some(&full_desc));
+        let contents: Vec<&str> = built.iter().map(|l| l.content.as_str()).collect();
+        assert_eq!(contents.len(), 12);
+        assert_eq!(
+            contents,
+            expected.iter().map(String::as_str).collect::<Vec<_>>()
         );
     }
 

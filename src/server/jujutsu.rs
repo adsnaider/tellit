@@ -295,7 +295,10 @@ fn estimate_cached_diff_file_bytes(cached: &CachedDiffFile) -> usize {
 }
 
 fn estimate_diff_bytes(diff: &JjDiffResponse) -> usize {
-    let mut total = size_of::<JjDiffResponse>() + diff.commit.len() + diff.base_commit.len();
+    let mut total = size_of::<JjDiffResponse>()
+        .saturating_add(diff.commit.len())
+        .saturating_add(diff.base_commit.len())
+        .saturating_add(diff.commit_description.as_ref().map_or(0, String::len));
     for file in &diff.files {
         total = total.saturating_add(estimate_diff_file_bytes(file));
     }
@@ -833,6 +836,7 @@ impl JujutsuService {
                 let response = Arc::new(JjDiffResponse {
                     commit: cached_raw.summary.commit.clone(),
                     base_commit: cached_raw.summary.base_commit.clone(),
+                    commit_description: cached_raw.summary.commit_description.clone(),
                     files,
                     is_empty: cached_raw.summary.is_empty,
                     is_rebase_diff: cached_raw.summary.is_rebase_diff,
@@ -915,6 +919,7 @@ impl JujutsuService {
         };
 
         let (target_desc, base_desc) = self.resolve_commit_descriptions(&resolved).await;
+        let commit_description = Some(target_desc.clone());
         let is_inter_diff = resolved.is_inter_diff;
 
         enum ParsedDiffKind {
@@ -974,6 +979,7 @@ impl JujutsuService {
                 let response = Arc::new(JjDiffResponse {
                     commit: resolved.resolved_target,
                     base_commit: resolved.effective_base,
+                    commit_description,
                     files,
                     is_empty,
                     is_rebase_diff,
@@ -1007,6 +1013,7 @@ impl JujutsuService {
                 let response = Arc::new(JjDiffResponse {
                     commit: resolved.resolved_target,
                     base_commit: resolved.effective_base,
+                    commit_description,
                     files,
                     is_empty,
                     is_rebase_diff,
@@ -3801,6 +3808,7 @@ mod tests {
         Arc::new(JjDiffResponse {
             commit: String::from(commit),
             base_commit: String::from(base),
+            commit_description: None,
             files: alloc::vec![DiffFile {
                 path: String::from("src/lib.rs"),
                 old_path: None,
@@ -3982,6 +3990,7 @@ mod tests {
         let summary_resp = Arc::new(JjDiffResponse {
             commit: String::from(oid),
             base_commit: String::from(base),
+            commit_description: None,
             files: summary.files,
             is_empty: false,
             is_rebase_diff: false,

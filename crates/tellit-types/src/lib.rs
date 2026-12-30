@@ -728,6 +728,9 @@ pub struct JjDiffResponse {
     pub commit: String,
     /// Effective base revision label (resolved parent commit ID, `"{commit}-"`, or compared commit ID).
     pub base_commit: String,
+    /// Full untruncated target commit description from Jujutsu.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_description: Option<String>,
     /// Ordered changed files, beginning with `"Commit Message"`.
     pub files: Vec<DiffFile>,
     /// `true` when `files` has no non-empty changes.
@@ -1494,5 +1497,55 @@ mod tests {
         )
         .unwrap();
         assert!(!legacy.is_conflict);
+    }
+
+    /// Verifies `JjDiffResponse::commit_description` round-trips full and empty strings while
+    /// omitting `None` and defaulting missing legacy fields to `None`.
+    #[test]
+    fn jj_diff_response_commit_description_serde_roundtrip() {
+        let with_desc = JjDiffResponse {
+            commit: String::from("abcdef123456"),
+            base_commit: String::from("111111111111"),
+            commit_description: Some(String::from("title\n\nbody\n")),
+            files: Vec::new(),
+            is_empty: true,
+            is_rebase_diff: false,
+            rebase_ignored: false,
+            rebase_conflict: false,
+        };
+        let encoded = serde_json::to_string(&with_desc).unwrap();
+        assert!(encoded.contains(r#""commitDescription":"title\n\nbody\n""#));
+        assert_eq!(
+            serde_json::from_str::<JjDiffResponse>(&encoded).unwrap(),
+            with_desc
+        );
+
+        let empty_desc = JjDiffResponse {
+            commit_description: Some(String::new()),
+            ..with_desc.clone()
+        };
+        let encoded_empty = serde_json::to_string(&empty_desc).unwrap();
+        assert!(encoded_empty.contains(r#""commitDescription":"""#));
+        assert_eq!(
+            serde_json::from_str::<JjDiffResponse>(&encoded_empty).unwrap(),
+            empty_desc
+        );
+
+        let without_desc = JjDiffResponse {
+            commit_description: None,
+            ..with_desc
+        };
+        let encoded_none = serde_json::to_string(&without_desc).unwrap();
+        assert!(!encoded_none.contains("commitDescription"));
+        assert_eq!(
+            serde_json::from_str::<JjDiffResponse>(&encoded_none).unwrap(),
+            without_desc
+        );
+
+        let legacy: JjDiffResponse = serde_json::from_str(
+            r#"{"commit":"abcdef123456","baseCommit":"111111111111","files":[],"isEmpty":true,"isRebaseDiff":false,"rebaseIgnored":false,"rebaseConflict":false}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.commit_description, None);
     }
 }

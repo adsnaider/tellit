@@ -15,14 +15,14 @@ use std::collections::HashMap;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use tellit_md_render::{
-    AnnotatedTableRender, AnnotationSide, BelowRenderer, FrontmatterDiffStatus,
-    FrontmatterDiffTable, FrontmatterSnapshotTable, LeafDecoration, LeafDecorator, LeafTarget,
-    MarkdownDocument, MarkdownLeafKind, MermaidDiagramBlock, MermaidDiffBlock, MermaidDiffLine,
-    MermaidDiffLineKind, MermaidDiffStatus, RenderOptions, SourceLineAttrs, SourceLineRange,
-    TableDiffBlock, TableSplitLayout, compute_frontmatter_diff, extract_frontmatter,
-    is_mermaid_lang, range_from_line_numbers, reconstruct_mermaid_diff_sources,
-    render_markdown_annotated, render_markdown_with_table_annotated, render_tokens_view,
-    tokenize_code_line,
+    AnnotatedTableRender, AnnotationSide, BelowRenderer, CodeHighlighter, DiffCodeHighlighter,
+    FrontmatterDiffStatus, FrontmatterDiffTable, FrontmatterSnapshotTable, LeafDecoration,
+    LeafDecorator, LeafTarget, MarkdownDocument, MarkdownLeafKind, MermaidDiagramBlock,
+    MermaidDiffBlock, MermaidDiffLine, MermaidDiffLineKind, MermaidDiffStatus, RenderOptions,
+    SourceLineAttrs, SourceLineRange, TableDiffBlock, TableSplitLayout, compute_frontmatter_diff,
+    extract_frontmatter, is_mermaid_lang, range_from_line_numbers,
+    reconstruct_mermaid_diff_sources, render_markdown_annotated,
+    render_markdown_with_table_annotated, render_tokens_view,
 };
 use tellit_types::{CommentSide, DiffFile, FileStatus, JjCommentThread, LineRangeSpec};
 use web_sys::MouseEvent;
@@ -556,7 +556,6 @@ fn render_frontmatter_for_diff(
 }
 
 struct SplitCodeCellParams<'a> {
-    lang: Option<&'a str>,
     side: AnnotationSide,
     emit_line_attrs: bool,
     dec: &'a LeafDecorator,
@@ -565,12 +564,10 @@ struct SplitCodeCellParams<'a> {
 
 fn render_split_code_cell(
     line: PreviewCodeLine,
-    in_block_comment: &mut bool,
+    highlighter: &mut CodeHighlighter,
     params: &SplitCodeCellParams<'_>,
 ) -> AnyView {
-    let tokenized = tokenize_code_line(&line.content, params.lang, *in_block_comment);
-    *in_block_comment = tokenized.in_block_comment;
-    let tokens_view = render_tokens_view(tokenized.tokens);
+    let tokens_view = render_tokens_view(highlighter.highlight_line(&line.content));
 
     let line_num = match params.side {
         AnnotationSide::Old => line.old_line,
@@ -784,8 +781,8 @@ fn render_split_preview(
                 line_range,
             } => {
                 let block_attrs = SourceLineAttrs::from_range(line_range);
-                let mut old_in_block_comment = false;
-                let mut new_in_block_comment = false;
+                let mut old_highlighter = CodeHighlighter::new(lang.as_deref());
+                let mut new_highlighter = CodeHighlighter::new(lang.as_deref());
                 let rendered_code_rows = code_rows
                     .into_iter()
                     .map(|pair| {
@@ -793,7 +790,6 @@ fn render_split_preview(
                         let left_cell = match pair.left {
                             Some(line) => {
                                 let params = SplitCodeCellParams {
-                                    lang: lang.as_deref(),
                                     side: AnnotationSide::Old,
                                     emit_line_attrs: !has_right,
                                     dec,
@@ -801,7 +797,7 @@ fn render_split_preview(
                                 };
                                 let inner = render_split_code_cell(
                                     line,
-                                    &mut old_in_block_comment,
+                                    &mut old_highlighter,
                                     &params,
                                 );
                                 view! {
@@ -819,7 +815,6 @@ fn render_split_preview(
                         let right_cell = match pair.right {
                             Some(line) => {
                                 let params = SplitCodeCellParams {
-                                    lang: lang.as_deref(),
                                     side: AnnotationSide::New,
                                     emit_line_attrs: true,
                                     dec,
@@ -827,7 +822,7 @@ fn render_split_preview(
                                 };
                                 let inner = render_split_code_cell(
                                     line,
-                                    &mut new_in_block_comment,
+                                    &mut new_highlighter,
                                     &params,
                                 );
                                 view! {
@@ -1343,18 +1338,23 @@ pub fn MarkdownPreviewBody(
 
                                 let block_attrs =
                                     SourceLineAttrs::from_range(new_line_range.or(old_line_range));
-                                let mut in_block_comment = false;
+                                let mut highlighter = DiffCodeHighlighter::new(lang.as_deref());
                                 let rendered_lines = lines
                                     .into_iter()
                                     .map(|line| {
                                         let line_attr = line.display_line().map(|n| n.to_string());
-                                        let tokenized = tokenize_code_line(
-                                            &line.content,
-                                            lang.as_deref(),
-                                            in_block_comment,
-                                        );
-                                        in_block_comment = tokenized.in_block_comment;
-                                        let tokens_view = render_tokens_view(tokenized.tokens);
+                                        let tokens = match line.kind {
+                                            PreviewBlockKind::Delete => {
+                                                highlighter.highlight_delete(&line.content)
+                                            }
+                                            PreviewBlockKind::Add | PreviewBlockKind::Change => {
+                                                highlighter.highlight_add(&line.content)
+                                            }
+                                            PreviewBlockKind::Context => {
+                                                highlighter.highlight_context(&line.content)
+                                            }
+                                        };
+                                        let tokens_view = render_tokens_view(tokens);
 
                                         let (side, range, old_range) = match line.kind {
                                             PreviewBlockKind::Delete => (

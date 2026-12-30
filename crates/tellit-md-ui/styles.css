@@ -19,11 +19,6 @@
   --diff-add-border: #3fb950;
   --diff-del-bg: rgba(248, 81, 73, 0.13);
   --diff-del-border: #f85149;
-  --tok-kw: #ff7b72;
-  --tok-str: #a5d6ff;
-  --tok-cmt: #95a4b2;
-  --tok-num: #79c0ff;
-  --tok-typ: #ffa657;
   --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial,
     sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono",
@@ -53,11 +48,6 @@
     --diff-add-border: #1a7f37;
     --diff-del-bg: rgba(207, 34, 46, 0.1);
     --diff-del-border: #cf222e;
-    --tok-kw: #b81d28;
-    --tok-str: #0a3069;
-    --tok-cmt: #525c66;
-    --tok-num: #0550ae;
-    --tok-typ: #953800;
     color-scheme: light;
   }
 }
@@ -83,11 +73,6 @@
   --diff-add-border: #1a7f37;
   --diff-del-bg: rgba(207, 34, 46, 0.1);
   --diff-del-border: #cf222e;
-  --tok-kw: #b81d28;
-  --tok-str: #0a3069;
-  --tok-cmt: #525c66;
-  --tok-num: #0550ae;
-  --tok-typ: #953800;
   color-scheme: light;
 }
 

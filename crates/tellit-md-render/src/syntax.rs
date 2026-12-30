@@ -130,13 +130,9 @@ pub struct CodeToken {
     pub style: TokenStyle,
 }
 
-/// Result of tokenizing one line of fenced code with the lightweight fallback scanner.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TokenizedCodeLine {
-    /// Highlighted tokens across the line in source order.
-    pub tokens: Vec<CodeToken>,
-    /// Whether a `/* ... */` block comment remains open after this line.
-    pub in_block_comment: bool,
+struct FallbackLine {
+    tokens: Vec<CodeToken>,
+    in_block_comment: bool,
 }
 
 struct HighlightEngine {
@@ -413,7 +409,7 @@ impl CodeHighlighter {
                         style: TokenStyle::Plain,
                     }];
                 }
-                let tokenized = tokenize_code_line(line, lang.as_deref(), *in_block_comment);
+                let tokenized = tokenize_fallback_line(line, lang.as_deref(), *in_block_comment);
                 *in_block_comment = tokenized.in_block_comment;
                 tokenized.tokens
             }
@@ -442,7 +438,8 @@ impl CodeHighlighter {
                     return;
                 }
                 *in_block_comment =
-                    tokenize_code_line(line, lang.as_deref(), *in_block_comment).in_block_comment;
+                    tokenize_fallback_line(line, lang.as_deref(), *in_block_comment)
+                        .in_block_comment;
             }
             HighlighterBackend::Plain => {}
         }
@@ -572,16 +569,11 @@ pub fn highlight_code_block(code: &str, lang: Option<&str>) -> Vec<Vec<CodeToken
         .collect()
 }
 
-/// Tokenizes one code line with the lightweight fallback scanner and reports block-comment state.
-///
-/// Retained temporarily for `markdown_diff.rs` until it migrates to [`CodeHighlighter`] and
-/// [`DiffCodeHighlighter`].
-#[must_use]
-pub fn tokenize_code_line(
+fn tokenize_fallback_line(
     line: &str,
     lang: Option<&str>,
     mut in_block_comment: bool,
-) -> TokenizedCodeLine {
+) -> FallbackLine {
     let bytes = line.as_bytes();
     let mut tokens: Vec<CodeToken> = Vec::new();
     let mut i = 0usize;
@@ -713,7 +705,7 @@ pub fn tokenize_code_line(
         i += ch_len;
     }
 
-    TokenizedCodeLine {
+    FallbackLine {
         tokens,
         in_block_comment,
     }
@@ -1122,22 +1114,23 @@ mod tests {
         );
     }
 
-    /// Keeps legacy `tokenize_code_line` single-quoted, lifetime, hash, and SQL behavior working.
+    /// Preserves single-quoted, Rust lifetime, hash, and SQL rules in the fallback tokenizer.
     #[test]
-    fn fallback_tokenize_code_line_preserves_language_rules() {
+    fn fallback_tokenizer_preserves_language_rules() {
         for lang in [Some("python"), Some("js"), Some("sql"), None] {
-            let tokenized = tokenize_code_line("x = 'hello'", lang, false);
+            let tokenized = tokenize_fallback_line("x = 'hello'", lang, false);
             assert!(tokenized.tokens.iter().any(|t| {
                 t.text == "'hello'" && t.style == TokenStyle::Palette(PaletteColor::STRING)
             }));
         }
 
-        let rust_life = tokenize_code_line("const S: &'static str = \"ok\";", Some("rs"), false);
+        let rust_life =
+            tokenize_fallback_line("const S: &'static str = \"ok\";", Some("rs"), false);
         assert!(!rust_life.tokens.iter().any(|t| {
             t.text.contains("static") && t.style == TokenStyle::Palette(PaletteColor::STRING)
         }));
 
-        let sql = tokenize_code_line("select id from users -- filter", Some("sql"), false);
+        let sql = tokenize_fallback_line("select id from users -- filter", Some("sql"), false);
         assert!(sql.tokens.iter().any(|t| {
             t.text == "select" && t.style == TokenStyle::Palette(PaletteColor::KEYWORD)
         }));

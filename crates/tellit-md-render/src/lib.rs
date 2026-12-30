@@ -75,7 +75,7 @@ pub use render::{
 };
 pub use syntax::{
     CodeHighlighter, CodeToken, DiffCodeHighlighter, MAX_HIGHLIGHT_LINE_BYTES, PaletteColor,
-    TokenStyle, TokenizedCodeLine, highlight_code_block, render_tokens_view, tokenize_code_line,
+    TokenStyle, highlight_code_block, render_tokens_view,
 };
 pub use table_diff::{
     TableDiffBlock, TableDiffMode, TableDiffRow, TableDiffRowKind, TableDiffSection,

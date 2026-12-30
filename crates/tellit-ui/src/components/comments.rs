@@ -7,10 +7,11 @@ use alloc::vec::Vec;
 
 use leptos::ev;
 use leptos::prelude::*;
+use tellit_md_render::{LineMapper, MdNode, RenderOptions, parse_markdown, render_markdown_nodes};
 use tellit_types::JjCommentThread;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
-use web_sys::{HtmlInputElement, HtmlTextAreaElement, KeyboardEvent, Node};
+use web_sys::{Element, HtmlInputElement, HtmlTextAreaElement, KeyboardEvent, Node};
 
 use crate::api;
 use crate::state::{self, BodySegment};
@@ -35,6 +36,42 @@ pub struct CommentReplyEvent {
     pub on_done: Callback<Result<(), String>>,
 }
 
+const INTERACTIVE_DESCENDANT_SELECTOR: &str = "a, button, input, summary, label, select, textarea";
+
+/// Parses comment prose as GFM Markdown without frontmatter stripping, line attributes, or heading IDs.
+fn parse_comment_markdown(text: &str) -> Vec<MdNode> {
+    parse_markdown(text, LineMapper::Table(&[]), false)
+}
+
+fn should_ignore_card_jump(
+    has_interactive_ancestor: bool,
+    has_non_collapsed_selection: bool,
+) -> bool {
+    has_interactive_ancestor || has_non_collapsed_selection
+}
+
+fn event_targets_interactive_descendant(ev: &ev::MouseEvent) -> bool {
+    let Some(target) = ev.target() else {
+        return false;
+    };
+    let element = target
+        .dyn_ref::<Element>()
+        .cloned()
+        .or_else(|| target.dyn_ref::<Node>().and_then(Node::parent_element));
+    element.is_some_and(|el| {
+        el.closest(INTERACTIVE_DESCENDANT_SELECTOR)
+            .ok()
+            .flatten()
+            .is_some()
+    })
+}
+
+fn window_has_non_collapsed_selection() -> bool {
+    web_sys::window()
+        .and_then(|w| w.get_selection().ok().flatten())
+        .is_some_and(|sel| !sel.is_collapsed())
+}
+
 #[component]
 fn CommentBodyView(
     body: String,
@@ -50,9 +87,15 @@ fn CommentBodyView(
     view! {
         <div class="comment-body">
             {segments.into_iter().map(|seg| match seg {
-                BodySegment::Text(text) => view! {
-                    <p class="comment-body__text">{text}</p>
-                }.into_any(),
+                BodySegment::Text(text) => {
+                    let rendered = render_markdown_nodes(
+                        parse_comment_markdown(&text),
+                        &RenderOptions::default(),
+                    );
+                    view! {
+                        <div class="comment-body__md">{rendered}</div>
+                    }.into_any()
+                }
                 BodySegment::Suggestion(suggested) => {
                     let orig = orig_lines.clone();
                     let sugg_lines: Vec<String> = suggested.lines().map(str::to_owned).collect();
@@ -292,8 +335,14 @@ pub fn CommentThreadCard(
             } else {
                 String::from(card_class)
             }}
-            on:click=move |_| {
+            on:click=move |ev| {
                 if let Some(ref jump) = on_jump {
+                    if should_ignore_card_jump(
+                        event_targets_interactive_descendant(&ev),
+                        window_has_non_collapsed_selection(),
+                    ) {
+                        return;
+                    }
                     jump.run(thread_for_jump.clone());
                 }
             }
@@ -999,5 +1048,188 @@ mod tests {
         assert_eq!(narrow.width, 296.0);
         assert_eq!(150.0 + narrow.left_offset, 12.0);
         assert_eq!(150.0 + narrow.left_offset + narrow.width, 308.0);
+    }
+
+    /// Asserts that no node carries source line coordinates or a heading anchor ID.
+    fn assert_no_line_coords_or_heading_ids(nodes: &[MdNode]) {
+        for node in nodes {
+            assert_eq!(node.line_range(), None, "unexpected line_range on {node:?}");
+            match node {
+                MdNode::Heading { id, children, .. } => {
+                    assert_eq!(*id, None, "unexpected heading id on {node:?}");
+                    assert_no_line_coords_or_heading_ids(children);
+                }
+                MdNode::Paragraph { children, .. }
+                | MdNode::BlockQuote { children, .. }
+                | MdNode::ListItem { children, .. }
+                | MdNode::TableCell { children, .. }
+                | MdNode::FootnoteDef { children, .. }
+                | MdNode::Strong(children)
+                | MdNode::Emphasis(children)
+                | MdNode::Strikethrough(children)
+                | MdNode::Link { children, .. } => {
+                    assert_no_line_coords_or_heading_ids(children);
+                }
+                MdNode::List { items, .. } => {
+                    assert_no_line_coords_or_heading_ids(items);
+                }
+                MdNode::CodeBlock {
+                    code_line_numbers, ..
+                } => {
+                    assert!(
+                        code_line_numbers.iter().all(Option::is_none),
+                        "unexpected code_line_numbers on {node:?}"
+                    );
+                }
+                MdNode::Table {
+                    head,
+                    head_line_range,
+                    body,
+                    ..
+                } => {
+                    assert_eq!(*head_line_range, None);
+                    assert_no_line_coords_or_heading_ids(head);
+                    for row in body {
+                        assert_eq!(row.line_range, None);
+                        assert_no_line_coords_or_heading_ids(&row.cells);
+                    }
+                }
+                MdNode::Rule { .. }
+                | MdNode::Text(_)
+                | MdNode::InlineCode(_)
+                | MdNode::Image { .. }
+                | MdNode::FootnoteRef(_)
+                | MdNode::SoftBreak
+                | MdNode::HardBreak => {}
+            }
+        }
+    }
+
+    /// Appends all literal `MdNode::Text` runs in `nodes` into `out`.
+    fn collect_text(nodes: &[MdNode], out: &mut String) {
+        for node in nodes {
+            match node {
+                MdNode::Text(text) => out.push_str(text),
+                MdNode::Heading { children, .. }
+                | MdNode::Paragraph { children, .. }
+                | MdNode::BlockQuote { children, .. }
+                | MdNode::ListItem { children, .. }
+                | MdNode::TableCell { children, .. }
+                | MdNode::FootnoteDef { children, .. }
+                | MdNode::Strong(children)
+                | MdNode::Emphasis(children)
+                | MdNode::Strikethrough(children)
+                | MdNode::Link { children, .. } => collect_text(children, out),
+                MdNode::List { items, .. } => collect_text(items, out),
+                MdNode::Table { head, body, .. } => {
+                    collect_text(head, out);
+                    for row in body {
+                        collect_text(&row.cells, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Keeps a leading thematic break as `MdNode::Rule` instead of stripping YAML frontmatter.
+    #[test]
+    fn parse_comment_markdown_keeps_leading_rule_instead_of_frontmatter() {
+        let nodes = parse_comment_markdown("---\ntitle: Not frontmatter\n---\nBody");
+        assert!(matches!(nodes.first(), Some(MdNode::Rule { .. })));
+        assert_no_line_coords_or_heading_ids(&nodes);
+    }
+
+    /// Parses inline code and fenced code blocks with language tags without line metadata.
+    #[test]
+    fn parse_comment_markdown_parses_inline_and_fenced_code() {
+        let nodes = parse_comment_markdown("Use `foo()`:\n\n```rust\nlet x = 1;\n```");
+        assert_eq!(nodes.len(), 2);
+        match &nodes[0] {
+            MdNode::Paragraph { children, .. } => {
+                assert!(
+                    children
+                        .iter()
+                        .any(|n| matches!(n, MdNode::InlineCode(code) if code == "foo()"))
+                );
+            }
+            other => panic!("expected paragraph, got {other:?}"),
+        }
+        match &nodes[1] {
+            MdNode::CodeBlock {
+                is_fenced,
+                lang,
+                code,
+                ..
+            } => {
+                assert!(*is_fenced);
+                assert_eq!(lang.as_deref(), Some("rust"));
+                assert_eq!(code, "let x = 1;\n");
+            }
+            other => panic!("expected code block, got {other:?}"),
+        }
+        assert_no_line_coords_or_heading_ids(&nodes);
+    }
+
+    /// Omits line coordinates and heading IDs across nested GFM constructs.
+    #[test]
+    fn parse_comment_markdown_omits_line_coords_and_heading_ids_across_gfm() {
+        let md = "\
+# Heading
+
+Paragraph with ~~strike~~ and note[^1].
+
+- item
+  - nested
+- [x] done
+
+> Quote with `code`
+
+```python
+print(1)
+```
+
+| Col | Val |
+| --- | --- |
+| a   | b   |
+
+---
+
+[^1]: Footnote body
+";
+        let nodes = parse_comment_markdown(md);
+        assert!(nodes.iter().any(|n| matches!(n, MdNode::Heading { .. })));
+        assert!(nodes.iter().any(|n| matches!(n, MdNode::List { .. })));
+        assert!(nodes.iter().any(|n| matches!(n, MdNode::BlockQuote { .. })));
+        assert!(nodes.iter().any(|n| matches!(n, MdNode::CodeBlock { .. })));
+        assert!(nodes.iter().any(|n| matches!(n, MdNode::Table { .. })));
+        assert!(nodes.iter().any(|n| matches!(n, MdNode::Rule { .. })));
+        assert!(
+            nodes
+                .iter()
+                .any(|n| matches!(n, MdNode::FootnoteDef { .. }))
+        );
+        assert_no_line_coords_or_heading_ids(&nodes);
+    }
+
+    /// Keeps raw inline and block HTML as literal text nodes instead of executable markup.
+    #[test]
+    fn parse_comment_markdown_keeps_raw_html_as_text() {
+        let nodes = parse_comment_markdown("Hi <script>alert(1)</script>\n\n<div>raw</div>");
+        let mut text = String::new();
+        collect_text(&nodes, &mut text);
+        assert!(text.contains("<script>"));
+        assert!(text.contains("</script>"));
+        assert!(text.contains("<div>raw</div>"));
+        assert_no_line_coords_or_heading_ids(&nodes);
+    }
+
+    /// Guards clickable card jumps when targeting interactive descendants or active selections.
+    #[test]
+    fn should_ignore_card_jump_handles_interactive_targets_and_selections() {
+        assert!(!should_ignore_card_jump(false, false));
+        assert!(should_ignore_card_jump(true, false));
+        assert!(should_ignore_card_jump(false, true));
+        assert!(should_ignore_card_jump(true, true));
     }
 }

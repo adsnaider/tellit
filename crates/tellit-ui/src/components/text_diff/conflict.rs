@@ -174,7 +174,7 @@ pub fn format_conflict_section_label(label: &str) -> String {
 
 const fn outcome_pill_meta(outcome: ConflictOutcome) -> (&'static str, &'static str) {
     match outcome {
-        ConflictOutcome::KeptUpstream => ("conflict-pill conflict-pill--upstream", "Kept upstream"),
+        ConflictOutcome::KeptUpstream => ("conflict-pill conflict-pill--upstream", "Kept parent"),
         ConflictOutcome::KeptPrevious => ("conflict-pill conflict-pill--previous", "Kept previous"),
         ConflictOutcome::ManualMerge => ("conflict-pill conflict-pill--merged", "Manual merge"),
         ConflictOutcome::Unresolved => ("conflict-pill conflict-pill--unresolved", "Unresolved"),
@@ -491,10 +491,10 @@ pub(super) fn ConflictBlockView(
         .map(|sec| {
             added_pos += 1;
             let role_name = match sec.kind {
-                ConflictSideKind::Upstream => String::from("Upstream"),
+                ConflictSideKind::Upstream => String::from("Parent"),
                 ConflictSideKind::Previous => String::from("Previous"),
                 ConflictSideKind::ExtraSide => alloc::format!("Side {added_pos}"),
-                ConflictSideKind::Base => String::from("Base"),
+                ConflictSideKind::Base => String::from("Previous Parent"),
             };
             render_synthetic_section_band(role_name, sec)
         })
@@ -511,9 +511,9 @@ pub(super) fn ConflictBlockView(
                 .enumerate()
                 .map(|(idx, sec)| {
                     let role = if multi_base {
-                        alloc::format!("Base {}", idx + 1)
+                        alloc::format!("Previous Parent {}", idx + 1)
                     } else {
-                        String::from("Base")
+                        String::from("Previous Parent")
                     };
                     render_synthetic_section_band(role, sec)
                 })
@@ -555,9 +555,9 @@ pub(super) fn ConflictBlockView(
                             on:click=move |_| show_base.update(|v| *v = !*v)
                         >
                             {move || if show_base.get() {
-                                String::from("Hide base")
+                                String::from("Hide previous parent")
                             } else {
-                                alloc::format!("Show base ({base_line_count})")
+                                alloc::format!("Show previous parent ({base_line_count})")
                             }}
                         </button>
                     })}

@@ -23,6 +23,25 @@
   --tok-cmt: #95a4b2;
   --tok-num: #79c0ff;
   --tok-typ: #ffa657;
+  --syn-1: #ff9aa2;
+  --syn-2: #b4bfc9;
+  --syn-3: #aebec9;
+  --syn-4: #91a2b1;
+  --syn-5: #b4bcc9;
+  --syn-6: #dfe1e8;
+  --syn-7: #eff1f5;
+  --syn-8: #f89aa2;
+  --syn-9: #f0aa8b;
+  --syn-10: #ebcb8b;
+  --syn-11: #b4d399;
+  --syn-12: #96c7c5;
+  --syn-13: #9dbce0;
+  --syn-14: #d4a9ce;
+  --syn-15: #ebac96;
+  --syn-16: #b3bcc4;
+  --syn-17: #c2b1ff;
+  --syn-18: #b5e853;
+  --syn-19: #ff94ba;
   --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial,
     sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono",
@@ -53,6 +72,49 @@
   --tok-cmt: #525c66;
   --tok-num: #0550ae;
   --tok-typ: #953800;
+  --syn-1: #8f1d2c;
+  --syn-2: #343d46;
+  --syn-3: #434e58;
+  --syn-4: #54606b;
+  --syn-5: #4b515a;
+  --syn-6: #484b52;
+  --syn-7: #44474e;
+  --syn-8: #982332;
+  --syn-9: #8c3c0e;
+  --syn-10: #6e4e06;
+  --syn-11: #225c2c;
+  --syn-12: #115b58;
+  --syn-13: #1f5182;
+  --syn-14: #6e347a;
+  --syn-15: #7e3d28;
+  --syn-16: #484848;
+  --syn-17: #4d389e;
+  --syn-18: #355b0b;
+  --syn-19: #a3124c;
+}
+
+@media (prefers-color-scheme: light) {
+  :where(:root:not([data-theme])) {
+    --syn-1: #8f1d2c;
+    --syn-2: #343d46;
+    --syn-3: #434e58;
+    --syn-4: #54606b;
+    --syn-5: #4b515a;
+    --syn-6: #484b52;
+    --syn-7: #44474e;
+    --syn-8: #982332;
+    --syn-9: #8c3c0e;
+    --syn-10: #6e4e06;
+    --syn-11: #225c2c;
+    --syn-12: #115b58;
+    --syn-13: #1f5182;
+    --syn-14: #6e347a;
+    --syn-15: #7e3d28;
+    --syn-16: #484848;
+    --syn-17: #4d389e;
+    --syn-18: #355b0b;
+    --syn-19: #a3124c;
+  }
 }
 
 /* Markdown document layout, diff blocks, Mermaid diagrams, and YAML frontmatter */
@@ -650,6 +712,26 @@
 .md-tok--typ {
   color: var(--tok-typ);
 }
+
+.md-syn-1 { color: var(--syn-1); }
+.md-syn-2 { color: var(--syn-2); }
+.md-syn-3 { color: var(--syn-3); }
+.md-syn-4 { color: var(--syn-4); }
+.md-syn-5 { color: var(--syn-5); }
+.md-syn-6 { color: var(--syn-6); }
+.md-syn-7 { color: var(--syn-7); }
+.md-syn-8 { color: var(--syn-8); }
+.md-syn-9 { color: var(--syn-9); }
+.md-syn-10 { color: var(--syn-10); }
+.md-syn-11 { color: var(--syn-11); }
+.md-syn-12 { color: var(--syn-12); }
+.md-syn-13 { color: var(--syn-13); }
+.md-syn-14 { color: var(--syn-14); }
+.md-syn-15 { color: var(--syn-15); }
+.md-syn-16 { color: var(--syn-16); }
+.md-syn-17 { color: var(--syn-17); }
+.md-syn-18 { color: var(--syn-18); }
+.md-syn-19 { color: var(--syn-19); }
 
 /* Structural leaf decoration hooks (used when host supplies a LeafDecorator) */
 .md-leaf-wrap {

@@ -8,5 +8,6 @@ license.workspace = true
 leptos = { version = "0.8", features = ["csr"] }
 mermaid-svg = "0.7"
 pulldown-cmark = { version = "0.13", default-features = false }
+syntect.workspace = true
 thiserror.workspace = true
 yaml-rust = "0.4"

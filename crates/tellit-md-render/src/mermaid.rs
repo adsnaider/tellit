@@ -13,7 +13,7 @@ use thiserror::Error;
 
 use crate::reactive_class::merge_reactive_class;
 use crate::render::{AnnotationSide, LeafDecoration, LeafDecorator, LeafTarget, MarkdownLeafKind};
-use crate::syntax::{render_tokens_view, tokenize_code_block, tokenize_code_line};
+use crate::syntax::{DiffCodeHighlighter, highlight_code_block, render_tokens_view};
 use crate::url::is_external_http_url;
 use crate::{MarkdownTheme, SourceLineAttrs, SourceLineRange};
 
@@ -836,7 +836,7 @@ fn format_kb(bytes: usize) -> String {
 
 fn render_mermaid_source_view(source: &str) -> AnyView {
     let normalized = source.strip_suffix('\n').unwrap_or(source);
-    let lines = tokenize_code_block(normalized, Some("mermaid"));
+    let lines = highlight_code_block(normalized, Some("mermaid"));
     view! {
         <pre class="md-pre md-mermaid__source">
             <code class="md-pre-code">
@@ -853,7 +853,7 @@ fn render_mermaid_diff_source_view(
     lines: &[MermaidDiffLine],
     decorator: Option<&LeafDecorator>,
 ) -> AnyView {
-    let mut in_block_comment = false;
+    let mut highlighter = DiffCodeHighlighter::new(Some("mermaid"));
     let rendered_lines = lines
         .iter()
         .map(|line| {
@@ -863,9 +863,12 @@ fn render_mermaid_diff_source_view(
                 MermaidDiffLineKind::Context => "md-diff-code-line",
             };
             let line_attr = line.display_line().map(|n| n.to_string());
-            let tokenized = tokenize_code_line(&line.content, Some("mermaid"), in_block_comment);
-            in_block_comment = tokenized.in_block_comment;
-            let tokens_view = render_tokens_view(tokenized.tokens);
+            let tokens = match line.kind {
+                MermaidDiffLineKind::Delete => highlighter.highlight_delete(&line.content),
+                MermaidDiffLineKind::Add => highlighter.highlight_add(&line.content),
+                MermaidDiffLineKind::Context => highlighter.highlight_context(&line.content),
+            };
+            let tokens_view = render_tokens_view(tokens);
 
             let decoration = decorator.and_then(|dec| {
                 let (side, range, old_range) = match line.kind {

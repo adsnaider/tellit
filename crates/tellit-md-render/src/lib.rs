@@ -74,8 +74,8 @@ pub use render::{
     render_markdown_with_table_annotated,
 };
 pub use syntax::{
-    CodeToken, TokenKind, TokenizedCodeLine, render_tokens_view, tokenize_code_block,
-    tokenize_code_line,
+    CodeHighlighter, CodeToken, DiffCodeHighlighter, MAX_HIGHLIGHT_LINE_BYTES, PaletteColor,
+    TokenStyle, TokenizedCodeLine, highlight_code_block, render_tokens_view, tokenize_code_line,
 };
 pub use table_diff::{
     TableDiffBlock, TableDiffMode, TableDiffRow, TableDiffRowKind, TableDiffSection,
@@ -293,5 +293,10 @@ mod tests {
         assert!(MARKDOWN_CSS.contains(".md-diff-table__notice"));
         assert!(MARKDOWN_CSS.contains(".md-diff-table__pane"));
         assert!(MARKDOWN_CSS.contains(".md-diff-table__grid"));
+        assert!(MARKDOWN_CSS.contains("@media (prefers-color-scheme: light)"));
+        for idx in 1..=19 {
+            assert!(MARKDOWN_CSS.contains(&alloc::format!("--syn-{idx}:")));
+            assert!(MARKDOWN_CSS.contains(&alloc::format!(".md-syn-{idx}")));
+        }
     }
 }

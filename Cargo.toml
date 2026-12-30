@@ -25,6 +25,7 @@ license = "MIT"
 [workspace.dependencies]
 serde = { version = "1.0", default-features = false, features = ["alloc", "derive"] }
 serde_json = "1.0"
+syntect = { version = "5.3", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
 tellit-md-render = { path = "crates/tellit-md-render" }
 tellit-md-types = { path = "crates/tellit-md-types" }
 tellit-types = { path = "crates/tellit-types" }
@@ -53,7 +54,7 @@ rust-embed = { version = "8.14", features = ["debug-embed"] }
 serde = { workspace = true, features = ["std"] }
 serde_json.workspace = true
 similar = { version = "3.2", features = ["inline"] }
-syntect = { version = "5.3", default-features = false, features = ["default-fancy"] }
+syntect.workspace = true
 tellit-types.workspace = true
 thiserror = { workspace = true, features = ["std"] }
 tokio = { version = "1.44", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }

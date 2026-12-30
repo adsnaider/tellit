@@ -22,7 +22,7 @@ use crate::parser::{
     tight_list_item_leading_range,
 };
 use crate::reactive_class::merge_reactive_class;
-use crate::syntax::{render_tokens_view, tokenize_code_block};
+use crate::syntax::{highlight_code_block, render_tokens_view};
 use crate::table_cell::render_table_cell;
 use crate::url::{UrlKind, is_external_http_url, resolve_url};
 use crate::{SourceLineAttrs, SourceLineRange};
@@ -450,7 +450,7 @@ fn render_single_node(node: MdNode, ctx: RenderContext<'_>) -> AnyView {
                 }
                 .into_any();
             }
-            let lines = tokenize_code_block(normalized, lang.as_deref());
+            let lines = highlight_code_block(normalized, lang.as_deref());
             let attrs = ctx.line_attrs(line_range);
             let rendered_lines = lines
                 .into_iter()

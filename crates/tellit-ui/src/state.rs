@@ -584,57 +584,240 @@ pub enum BodySegment {
     Suggestion(String),
 }
 
-/// Splits a comment body into alternating prose and fenced ```` ```suggestion ```` segments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FenceMarker {
+    ch: u8,
+    len: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OpenSuggestion {
+    marker: FenceMarker,
+    open_start: usize,
+    content_start: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FenceState {
+    Normal,
+    Outer(FenceMarker),
+    Suggestion(OpenSuggestion),
+}
+
+struct LineSpan<'a> {
+    start: usize,
+    next_start: usize,
+    content: &'a str,
+}
+
+fn next_line(input: &str, pos: usize) -> Option<LineSpan<'_>> {
+    if pos >= input.len() {
+        return None;
+    }
+    let rest = &input[pos..];
+    let (line_end, next_start) = match rest.find('\n') {
+        Some(idx) => (pos + idx, pos + idx + 1),
+        None => (input.len(), input.len()),
+    };
+    let content = input[pos..line_end]
+        .strip_suffix('\r')
+        .unwrap_or(&input[pos..line_end]);
+    Some(LineSpan {
+        start: pos,
+        next_start,
+        content,
+    })
+}
+
+fn count_leading_spaces(bytes: &[u8]) -> usize {
+    bytes.iter().take_while(|&&b| b == b' ').count()
+}
+
+/// Parses a CommonMark opening code fence (0..=3 leading spaces and 3+ backticks or tildes).
+fn parse_opening_fence(line: &str) -> Option<(FenceMarker, &str)> {
+    let bytes = line.as_bytes();
+    let indent = count_leading_spaces(bytes);
+    if indent > 3 {
+        return None;
+    }
+    let after_indent = &bytes[indent..];
+    let &ch = after_indent.first()?;
+    if ch != b'`' && ch != b'~' {
+        return None;
+    }
+    let len = after_indent.iter().take_while(|&&b| b == ch).count();
+    if len < 3 {
+        return None;
+    }
+    let info = &line[indent + len..];
+    // Per CommonMark, backtick fence info strings cannot contain backticks.
+    if ch == b'`' && info.contains('`') {
+        return None;
+    }
+    Some((FenceMarker { ch, len }, info))
+}
+
+/// Returns `true` when `line` closes `open` per CommonMark fenced code block rules.
+fn is_closing_fence(line: &str, open: FenceMarker) -> bool {
+    let bytes = line.as_bytes();
+    let indent = count_leading_spaces(bytes);
+    if indent > 3 {
+        return false;
+    }
+    let after_indent = &bytes[indent..];
+    let len = after_indent.iter().take_while(|&&b| b == open.ch).count();
+    if len < open.len {
+        return false;
+    }
+    after_indent[len..]
+        .iter()
+        .all(|&b| matches!(b, b' ' | b'\t'))
+}
+
+fn strip_single_trailing_line_break(s: &str) -> &str {
+    s.strip_suffix("\r\n")
+        .or_else(|| s.strip_suffix('\n'))
+        .unwrap_or(s)
+}
+
+fn trim_trailing_blank_lines(mut s: &str) -> &str {
+    loop {
+        let without_nl = strip_single_trailing_line_break(s);
+        let line_start = without_nl.rfind('\n').map_or(0, |idx| idx + 1);
+        let last_line = &without_nl[line_start..];
+        if last_line.bytes().all(|b| matches!(b, b' ' | b'\t')) {
+            if line_start == 0 {
+                return "";
+            }
+            s = &without_nl[..line_start];
+        } else {
+            return without_nl;
+        }
+    }
+}
+
+fn trim_leading_blank_lines(mut s: &str) -> &str {
+    loop {
+        let (line_end, next_start) = match s.find('\n') {
+            Some(idx) => (idx, idx + 1),
+            None => (s.len(), s.len()),
+        };
+        let line = s[..line_end].strip_suffix('\r').unwrap_or(&s[..line_end]);
+        if !line.bytes().all(|b| matches!(b, b' ' | b'\t')) {
+            return s;
+        }
+        if next_start == s.len() {
+            return "";
+        }
+        s = &s[next_start..];
+    }
+}
+
+fn push_text_segment(
+    segments: &mut Vec<BodySegment>,
+    raw: &str,
+    trim_start_blanks: bool,
+    trim_end_blanks: bool,
+) {
+    let mut slice = raw;
+    if trim_start_blanks {
+        slice = trim_leading_blank_lines(slice);
+    }
+    if trim_end_blanks {
+        slice = trim_trailing_blank_lines(slice);
+    }
+    if !slice.trim().is_empty() {
+        segments.push(BodySegment::Text(String::from(slice)));
+    }
+}
+
+/// Splits a comment body into alternating prose and fenced `suggestion` segments.
+///
+/// Follows CommonMark line-boundary fence rules so inline mentions, prefix collisions, and
+/// suggestion fences nested inside outer code blocks stay literal text.
 #[must_use]
 pub fn parse_body_segments(body: &str) -> Vec<BodySegment> {
-    if !body.contains("```suggestion") {
+    let mut segments = Vec::new();
+    let mut text_start = 0;
+    let mut after_suggestion = false;
+    let mut state = FenceState::Normal;
+    let mut pos = 0;
+
+    while let Some(line) = next_line(body, pos) {
+        pos = line.next_start;
+
+        match state {
+            FenceState::Suggestion(open) => {
+                if is_closing_fence(line.content, open.marker) {
+                    push_text_segment(
+                        &mut segments,
+                        &body[text_start..open.open_start],
+                        after_suggestion,
+                        true,
+                    );
+                    let suggested =
+                        strip_single_trailing_line_break(&body[open.content_start..line.start]);
+                    segments.push(BodySegment::Suggestion(String::from(suggested)));
+                    text_start = line.next_start;
+                    after_suggestion = true;
+                    state = FenceState::Normal;
+                }
+            }
+            FenceState::Outer(marker) => {
+                if is_closing_fence(line.content, marker) {
+                    state = FenceState::Normal;
+                }
+            }
+            FenceState::Normal => {
+                if let Some((marker, info)) = parse_opening_fence(line.content) {
+                    if info.trim_matches([' ', '\t']) == "suggestion" {
+                        state = FenceState::Suggestion(OpenSuggestion {
+                            marker,
+                            open_start: line.start,
+                            content_start: line.next_start,
+                        });
+                    } else {
+                        state = FenceState::Outer(marker);
+                    }
+                }
+            }
+        }
+    }
+
+    if segments.is_empty() {
         return alloc::vec![BodySegment::Text(String::from(body))];
     }
 
-    let mut segments = Vec::new();
-    let mut rest = body;
-
-    while let Some(start) = rest.find("```suggestion") {
-        let before = &rest[..start];
-        if !before.trim().is_empty() {
-            segments.push(BodySegment::Text(String::from(before.trim_end())));
-        }
-
-        let after_tag = &rest[start + "```suggestion".len()..];
-        let content_start = after_tag.find('\n').map_or(0, |idx| idx + 1);
-        let candidate = &after_tag[content_start..];
-        let Some(end) = candidate.find("\n```").or_else(|| candidate.find("```")) else {
-            segments.push(BodySegment::Text(String::from(&rest[start..])));
-            return segments;
-        };
-
-        let suggested = candidate[..end].trim_end_matches('\r');
-        segments.push(BodySegment::Suggestion(String::from(suggested)));
-
-        let close_len = if candidate[end..].starts_with("\n```") {
-            4
-        } else {
-            3
-        };
-        rest = &candidate[end + close_len..];
-    }
-
-    if !rest.trim().is_empty() {
-        segments.push(BodySegment::Text(String::from(rest.trim_start())));
-    }
-    if segments.is_empty() {
-        segments.push(BodySegment::Text(String::from(body)));
-    }
+    push_text_segment(&mut segments, &body[text_start..], after_suggestion, false);
     segments
 }
 
+fn format_fenced_block(label: &str, content: &str) -> String {
+    let mut max_run = 0usize;
+    let mut current_run = 0usize;
+    for b in content.bytes() {
+        if b == b'`' {
+            current_run += 1;
+            max_run = max_run.max(current_run);
+        } else {
+            current_run = 0;
+        }
+    }
+    let fence = "`".repeat(max_run.saturating_add(1).max(3));
+    alloc::format!("{label}:\n{fence}\n{content}\n{fence}")
+}
+
 fn format_comment_body_for_prompt(body: &str, code_snippet: Option<&str>) -> String {
-    if !body.contains("```suggestion") {
+    let segments = parse_body_segments(body);
+    if !segments
+        .iter()
+        .any(|seg| matches!(seg, BodySegment::Suggestion(_)))
+    {
         return String::from(body);
     }
 
     let mut parts = Vec::new();
-    for segment in parse_body_segments(body) {
+    for segment in segments {
         match segment {
             BodySegment::Text(text) => {
                 let trimmed = text.trim();
@@ -644,9 +827,9 @@ fn format_comment_body_for_prompt(body: &str, code_snippet: Option<&str>) -> Str
             }
             BodySegment::Suggestion(suggested) => {
                 if let Some(orig) = code_snippet.filter(|s| !s.is_empty()) {
-                    parts.push(alloc::format!("ORIGINAL:\n```\n{orig}\n```"));
+                    parts.push(format_fenced_block("ORIGINAL", orig));
                 }
-                parts.push(alloc::format!("SUGGESTED:\n```\n{suggested}\n```"));
+                parts.push(format_fenced_block("SUGGESTED", &suggested));
             }
         }
     }
@@ -1067,6 +1250,274 @@ mod tests {
         assert_eq!(
             conflict_block_element_id("src/main.rs", 2, 1),
             "conflict-src_main_rs-2-1"
+        );
+    }
+
+    /// Keeps inline backtick mentions of `suggestion` as plain text.
+    #[test]
+    fn parse_body_segments_ignores_inline_suggestion_mentions() {
+        let body = "Use ```` ```suggestion ```` to propose a patch.";
+        assert_eq!(
+            parse_body_segments(body),
+            alloc::vec![BodySegment::Text(String::from(body))]
+        );
+
+        let same_line_fence = "```suggestion```";
+        assert_eq!(
+            parse_body_segments(same_line_fence),
+            alloc::vec![BodySegment::Text(String::from(same_line_fence))]
+        );
+    }
+
+    /// Keeps suggestion fences nested inside outer backtick or tilde fences as text.
+    #[test]
+    fn parse_body_segments_ignores_suggestion_inside_outer_fences() {
+        let four_backticks = "````markdown\n```suggestion\nlet x = 1;\n```\n````";
+        assert_eq!(
+            parse_body_segments(four_backticks),
+            alloc::vec![BodySegment::Text(String::from(four_backticks))]
+        );
+
+        let tildes = "~~~\n```suggestion\nlet x = 1;\n```\n~~~";
+        assert_eq!(
+            parse_body_segments(tildes),
+            alloc::vec![BodySegment::Text(String::from(tildes))]
+        );
+    }
+
+    /// Ignores prefix collisions like `suggestions`, extra info tokens, and 4-space indents.
+    #[test]
+    fn parse_body_segments_requires_exact_suggestion_info_string_and_indent() {
+        let prefix = "```suggestions\nlet x = 1;\n```";
+        assert_eq!(
+            parse_body_segments(prefix),
+            alloc::vec![BodySegment::Text(String::from(prefix))]
+        );
+
+        let extra_token = "```suggestion rust\nlet x = 1;\n```";
+        assert_eq!(
+            parse_body_segments(extra_token),
+            alloc::vec![BodySegment::Text(String::from(extra_token))]
+        );
+
+        let indented = "    ```suggestion\nlet x = 1;\n    ```";
+        assert_eq!(
+            parse_body_segments(indented),
+            alloc::vec![BodySegment::Text(String::from(indented))]
+        );
+    }
+
+    /// Does not let mid-line triple backticks close an open suggestion fence.
+    #[test]
+    fn parse_body_segments_ignores_midline_backticks_inside_suggestion() {
+        let body = "```suggestion\nlet s = \"```\";\n```";
+        assert_eq!(
+            parse_body_segments(body),
+            alloc::vec![BodySegment::Suggestion(String::from("let s = \"```\";"))]
+        );
+    }
+
+    /// Parses empty suggestion blocks and tilde/longer suggestion fences.
+    #[test]
+    fn parse_body_segments_handles_empty_tilde_and_longer_fences() {
+        assert_eq!(
+            parse_body_segments("```suggestion\n```"),
+            alloc::vec![BodySegment::Suggestion(String::new())]
+        );
+
+        assert_eq!(
+            parse_body_segments("~~~suggestion\nlet y = 2;\n~~~"),
+            alloc::vec![BodySegment::Suggestion(String::from("let y = 2;"))]
+        );
+
+        let longer = "````suggestion\n```\ninner\n```\n````";
+        assert_eq!(
+            parse_body_segments(longer),
+            alloc::vec![BodySegment::Suggestion(String::from("```\ninner\n```"))]
+        );
+    }
+
+    /// Falls back to literal text when a suggestion fence is unclosed.
+    #[test]
+    fn parse_body_segments_keeps_unclosed_suggestion_as_text() {
+        let body = "Before\n```suggestion\nlet x = 1;\n";
+        assert_eq!(
+            parse_body_segments(body),
+            alloc::vec![BodySegment::Text(String::from(body))]
+        );
+
+        let after_closed = "```suggestion\nlet a = 1;\n```\nMiddle\n```suggestion\nlet b = 2;";
+        assert_eq!(
+            parse_body_segments(after_closed),
+            alloc::vec![
+                BodySegment::Suggestion(String::from("let a = 1;")),
+                BodySegment::Text(String::from("Middle\n```suggestion\nlet b = 2;")),
+            ]
+        );
+    }
+
+    /// Splits multiple suggestion blocks separated by prose in one comment.
+    #[test]
+    fn parse_body_segments_handles_multiple_suggestions() {
+        let body = "First:\n```suggestion\nlet a = 1;\n```\nSecond:\n```suggestion   \nlet b = 2;\n```  \nDone";
+        assert_eq!(
+            parse_body_segments(body),
+            alloc::vec![
+                BodySegment::Text(String::from("First:")),
+                BodySegment::Suggestion(String::from("let a = 1;")),
+                BodySegment::Text(String::from("Second:")),
+                BodySegment::Suggestion(String::from("let b = 2;")),
+                BodySegment::Text(String::from("Done")),
+            ]
+        );
+    }
+
+    /// Strips CRLF fence boundaries cleanly without leaving stray carriage returns.
+    #[test]
+    fn parse_body_segments_handles_crlf_line_endings() {
+        let body = "Before\r\n```suggestion\r\nlet x = 2;\r\n```\r\nAfter";
+        assert_eq!(
+            parse_body_segments(body),
+            alloc::vec![
+                BodySegment::Text(String::from("Before")),
+                BodySegment::Suggestion(String::from("let x = 2;")),
+                BodySegment::Text(String::from("After")),
+            ]
+        );
+    }
+
+    /// Preserves leading indentation on Markdown lines following a suggestion block.
+    #[test]
+    fn parse_body_segments_preserves_indentation_after_suggestion() {
+        let immediate = "```suggestion\nlet x = 1;\n```\n    indented code";
+        assert_eq!(
+            parse_body_segments(immediate),
+            alloc::vec![
+                BodySegment::Suggestion(String::from("let x = 1;")),
+                BodySegment::Text(String::from("    indented code")),
+            ]
+        );
+
+        let after_blank_line = "```suggestion\nlet x = 1;\n```\n\n  - nested item";
+        assert_eq!(
+            parse_body_segments(after_blank_line),
+            alloc::vec![
+                BodySegment::Suggestion(String::from("let x = 1;")),
+                BodySegment::Text(String::from("  - nested item")),
+            ]
+        );
+    }
+
+    /// Leaves non-suggestion mentions untouched in prompt formatting while expanding real blocks.
+    #[test]
+    fn format_comment_body_for_prompt_respects_parsed_suggestions() {
+        let inline = "Mention ```` ```suggestion ```` in prose.";
+        assert_eq!(
+            format_comment_body_for_prompt(inline, Some("let x = 1;")),
+            inline
+        );
+
+        let nested = "~~~~\n```suggestion\nlet x = 2;\n```\n~~~~";
+        assert_eq!(
+            format_comment_body_for_prompt(nested, Some("let x = 1;")),
+            nested
+        );
+
+        let real = "Apply this:\n```suggestion\nlet x = 2;\n```";
+        let thread = JjCommentThread {
+            id: String::from("t2"),
+            change_id: String::from("chg2"),
+            commit_id: String::from("deadbeef"),
+            originated_commit_id: None,
+            file_path: String::from("src/lib.rs"),
+            side: CommentSide::New,
+            line_range: Some(LineRangeSpec { start: 3, end: 3 }),
+            comments: alloc::vec![String::from(real), String::from(inline)],
+            resolved: false,
+        };
+        let prompt = format_thread_prompt(&thread, Some("let x = 1;"));
+        assert!(prompt.contains("ORIGINAL:\n```\nlet x = 1;\n```"));
+        assert!(prompt.contains("SUGGESTED:\n```\nlet x = 2;\n```"));
+        assert!(prompt.contains(&alloc::format!("Reply 1\n{inline}")));
+    }
+
+    /// Resets outer-fence state when closed so a following suggestion block still parses.
+    #[test]
+    fn parse_body_segments_parses_suggestion_after_closed_outer_fence() {
+        let body = "```rust\nlet a = 1;\n```\n\n```suggestion\nlet a = 2;\n```";
+        assert_eq!(
+            parse_body_segments(body),
+            alloc::vec![
+                BodySegment::Text(String::from("```rust\nlet a = 1;\n```")),
+                BodySegment::Suggestion(String::from("let a = 2;")),
+            ]
+        );
+    }
+
+    /// Trims blank lines symmetrically at suggestion boundaries while keeping indentation.
+    #[test]
+    fn parse_body_segments_trims_blank_lines_symmetrically() {
+        let lf = "Before\n\n```suggestion\nlet x = 2;\n```\n\nAfter";
+        assert_eq!(
+            parse_body_segments(lf),
+            alloc::vec![
+                BodySegment::Text(String::from("Before")),
+                BodySegment::Suggestion(String::from("let x = 2;")),
+                BodySegment::Text(String::from("After")),
+            ]
+        );
+
+        let crlf = "Before\r\n\r\n```suggestion\r\nlet x = 2;\r\n```\r\n\r\nAfter";
+        assert_eq!(
+            parse_body_segments(crlf),
+            alloc::vec![
+                BodySegment::Text(String::from("Before")),
+                BodySegment::Suggestion(String::from("let x = 2;")),
+                BodySegment::Text(String::from("After")),
+            ]
+        );
+
+        let ws_blanks = "Before  \n  \t\n```suggestion\nlet x = 2;\n```\n \t \n    indented";
+        assert_eq!(
+            parse_body_segments(ws_blanks),
+            alloc::vec![
+                BodySegment::Text(String::from("Before  ")),
+                BodySegment::Suggestion(String::from("let x = 2;")),
+                BodySegment::Text(String::from("    indented")),
+            ]
+        );
+    }
+
+    /// Rejects non-ASCII whitespace in info strings and invalid closing fence lines.
+    #[test]
+    fn parse_body_segments_enforces_ascii_info_trim_and_valid_closing_fences() {
+        let nbsp_info = "```suggestion\u{00a0}\nlet x = 1;\n```";
+        assert_eq!(
+            parse_body_segments(nbsp_info),
+            alloc::vec![BodySegment::Text(String::from(nbsp_info))]
+        );
+
+        let indented_close = "```suggestion\nlet x = 1;\n    ```\n";
+        assert_eq!(
+            parse_body_segments(indented_close),
+            alloc::vec![BodySegment::Text(String::from(indented_close))]
+        );
+
+        let trailing_text_close = "```suggestion\nlet x = 1;\n``` trailing\n";
+        assert_eq!(
+            parse_body_segments(trailing_text_close),
+            alloc::vec![BodySegment::Text(String::from(trailing_text_close))]
+        );
+    }
+
+    /// Sizes prompt fences wider than any backtick run inside original or suggested code.
+    #[test]
+    fn format_comment_body_for_prompt_escapes_backtick_runs() {
+        let body = "Update example:\n````suggestion\n```rust\nlet x = 2;\n```\n````";
+        let orig = "```rust\nlet x = 1;\n```";
+        assert_eq!(
+            format_comment_body_for_prompt(body, Some(orig)),
+            "Update example:\nORIGINAL:\n````\n```rust\nlet x = 1;\n```\n````\nSUGGESTED:\n````\n```rust\nlet x = 2;\n```\n````"
         );
     }
 }

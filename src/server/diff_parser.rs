@@ -2006,6 +2006,8 @@ pub fn parse_unified_git_diff(
 }
 
 /// Builds the virtual `"Commit Message"` [`tellit_types::DiffFile`] comparing descriptions.
+///
+/// Both single-commit views and interdiffs emit a single chunk covering the full description.
 #[must_use]
 pub fn build_commit_message_file(
     base_desc: &str,
@@ -2142,14 +2144,8 @@ pub fn build_commit_message_file(
     let mut additions = 0u32;
     let mut deletions = 0u32;
 
-    for group in text_diff.grouped_ops(3) {
-        let Some(first) = group.first() else {
-            continue;
-        };
-        let Some(last) = group.last() else {
-            continue;
-        };
-
+    let ops = text_diff.ops();
+    if let (Some(first), Some(last)) = (ops.first(), ops.last()) {
         let old_range_start = first.old_range().start;
         let old_range_end = last.old_range().end;
         let new_range_start = first.new_range().start;
@@ -2169,7 +2165,7 @@ pub fn build_commit_message_file(
         };
 
         let mut lines = Vec::new();
-        for op in &group {
+        for op in ops {
             for change in text_diff.iter_changes(op) {
                 let text = change.value().trim_end_matches(['\r', '\n']);
                 match change.tag() {
@@ -2321,6 +2317,83 @@ index 1111111..2222222 100644
             emphasized_word_slices(&inter.chunks[0].lines[0]),
             vec!["draft"]
         );
+    }
+
+    /// Keeps every unchanged and changed line of a long commit message interdiff in one chunk.
+    #[test]
+    fn commit_message_interdiff_includes_full_description_in_single_chunk() {
+        let mut base_lines: Vec<String> = (1..=20).map(|i| alloc::format!("line {i}")).collect();
+        let mut target_lines = base_lines.clone();
+        base_lines[9] = String::from("line 10 draft");
+        target_lines[9] = String::from("line 10 final");
+
+        let file =
+            build_commit_message_file(&base_lines.join("\n"), &target_lines.join("\n"), true);
+        assert_eq!(file.status, FileStatus::Modified);
+        assert_eq!(file.additions, 1);
+        assert_eq!(file.deletions, 1);
+        assert_eq!(file.chunks.len(), 1);
+
+        let chunk = &file.chunks[0];
+        assert_eq!(chunk.header, "@@ -1,20 +1,20 @@");
+        assert_eq!(chunk.old_start, 1);
+        assert_eq!(chunk.old_lines, 20);
+        assert_eq!(chunk.new_start, 1);
+        assert_eq!(chunk.new_lines, 20);
+        assert_eq!(chunk.lines.len(), 21);
+
+        assert_eq!(chunk.lines[0].content, "line 1");
+        assert_eq!(chunk.lines[0].old_line_number, Some(1));
+        assert_eq!(chunk.lines[0].new_line_number, Some(1));
+        assert_eq!(chunk.lines[9].kind, DiffLineKind::Delete);
+        assert_eq!(chunk.lines[9].content, "line 10 draft");
+        assert_eq!(chunk.lines[9].old_line_number, Some(10));
+        assert_eq!(chunk.lines[9].new_line_number, None);
+        assert_eq!(emphasized_word_slices(&chunk.lines[9]), vec!["draft"]);
+        assert_eq!(chunk.lines[10].kind, DiffLineKind::Add);
+        assert_eq!(chunk.lines[10].content, "line 10 final");
+        assert_eq!(chunk.lines[10].old_line_number, None);
+        assert_eq!(chunk.lines[10].new_line_number, Some(10));
+        assert_eq!(emphasized_word_slices(&chunk.lines[10]), vec!["final"]);
+        assert_eq!(chunk.lines[20].content, "line 20");
+        assert_eq!(chunk.lines[20].old_line_number, Some(20));
+        assert_eq!(chunk.lines[20].new_line_number, Some(20));
+    }
+
+    /// Emits exact zero-based headers and line numbers for empty-to-non-empty and inverse interdiffs.
+    #[test]
+    fn commit_message_interdiff_handles_empty_descriptions() {
+        let added = build_commit_message_file("", "feat: title\n\nBody", true);
+        assert_eq!(added.additions, 3);
+        assert_eq!(added.deletions, 0);
+        assert_eq!(added.chunks.len(), 1);
+        let add_chunk = &added.chunks[0];
+        assert_eq!(add_chunk.header, "@@ -0,0 +1,3 @@");
+        assert_eq!(add_chunk.old_start, 0);
+        assert_eq!(add_chunk.old_lines, 0);
+        assert_eq!(add_chunk.new_start, 1);
+        assert_eq!(add_chunk.new_lines, 3);
+        assert!(add_chunk.lines.iter().enumerate().all(|(idx, line)| {
+            line.kind == DiffLineKind::Add
+                && line.old_line_number.is_none()
+                && line.new_line_number == Some((idx + 1) as u32)
+        }));
+
+        let removed = build_commit_message_file("feat: old\nLine 2", "", true);
+        assert_eq!(removed.additions, 0);
+        assert_eq!(removed.deletions, 2);
+        assert_eq!(removed.chunks.len(), 1);
+        let del_chunk = &removed.chunks[0];
+        assert_eq!(del_chunk.header, "@@ -1,2 +0,0 @@");
+        assert_eq!(del_chunk.old_start, 1);
+        assert_eq!(del_chunk.old_lines, 2);
+        assert_eq!(del_chunk.new_start, 0);
+        assert_eq!(del_chunk.new_lines, 0);
+        assert!(del_chunk.lines.iter().enumerate().all(|(idx, line)| {
+            line.kind == DiffLineKind::Delete
+                && line.old_line_number == Some((idx + 1) as u32)
+                && line.new_line_number.is_none()
+        }));
     }
 
     #[test]

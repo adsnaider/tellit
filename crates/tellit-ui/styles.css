@@ -571,34 +571,6 @@ button {
   background-color: var(--color-text-secondary);
 }
 
-.viewed-progress {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 2px;
-}
-
-.viewed-progress__label {
-  font-size: 11px;
-  color: var(--color-text-secondary);
-  white-space: nowrap;
-}
-
-.viewed-progress__bar {
-  width: 86px;
-  height: 6px;
-  background-color: var(--color-bg-tertiary);
-  border: 1px solid var(--color-border);
-  border-radius: 999px;
-  overflow: hidden;
-}
-
-.viewed-progress__fill {
-  height: 100%;
-  background-color: var(--color-accent-bright);
-  transition: width 0.2s ease;
-}
-
 .banner {
   display: flex;
   align-items: center;
@@ -660,55 +632,24 @@ button {
   position: relative;
 }
 
-.selector-pill {
-  display: flex;
+.selector-btn {
+  display: inline-flex;
   align-items: center;
   gap: 6px;
   background-color: var(--color-bg-tertiary);
   border: 1px solid var(--color-border);
   border-radius: 6px;
-  padding: 3px 8px;
-  font-size: 12px;
-}
-
-.selector-pill__label {
-  font-weight: 600;
-  color: var(--color-text-secondary);
-}
-
-.selector-pill__controls {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.selector-pill__button,
-.selector-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  background: transparent;
-  border: none;
-  padding: 0;
+  padding: 4px 8px;
   font-family: var(--font-mono);
   font-size: 12px;
   color: var(--color-text-primary);
   max-width: 240px;
 }
 
-.selector-btn {
-  background-color: var(--color-bg-tertiary);
-  border: 1px solid var(--color-border);
-  border-radius: 6px;
-  padding: 4px 8px;
-}
-
-.selector-pill__button:hover,
 .selector-btn:hover {
   color: var(--color-accent-bright);
 }
 
-.selector-pill__value,
 .selector-btn__text {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -985,11 +926,6 @@ button {
   outline: none;
 }
 
-.rev-lookup-input--inline {
-  width: 145px;
-  flex: none;
-}
-
 .rev-lookup-input:focus {
   border-color: var(--color-accent-bright);
 }
@@ -1010,10 +946,6 @@ button {
 
 .jj-tree-list--sidebar {
   max-height: 36vh;
-}
-
-.jj-tree-list--dropdown {
-  max-height: 240px;
 }
 
 .jj-tree-empty {
@@ -1812,12 +1744,6 @@ button.viewed-toggle--checked {
 .btn--xs {
   padding: 2px 7px;
   font-size: 11px;
-}
-
-.btn--active {
-  background-color: var(--tint-info-bg);
-  border-color: var(--tint-info-border);
-  color: var(--color-info);
 }
 
 .btn--warn {

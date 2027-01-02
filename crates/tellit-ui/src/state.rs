@@ -175,16 +175,6 @@ impl ConnectionState {
 }
 
 /// View state for the initial `GET /api/jj/status` probe.
-///
-/// # Examples
-///
-/// ```
-/// use tellit_types::JjStatusResponse;
-/// use tellit_ui::RepoStatusState;
-///
-/// let state = RepoStatusState::Loaded(JjStatusResponse::not_jj());
-/// assert_eq!(state.badge_label(), "non-jj directory");
-/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RepoStatusState {
     /// Request to `/api/jj/status` is in flight.
@@ -193,32 +183,6 @@ pub enum RepoStatusState {
     Loaded(JjStatusResponse),
     /// Request to `/api/jj/status` failed with an error message.
     Error(String),
-}
-
-impl RepoStatusState {
-    /// Summary label shown in the top bar repository badge.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use tellit_types::JjStatusResponse;
-    /// use tellit_ui::RepoStatusState;
-    ///
-    /// assert_eq!(RepoStatusState::Loading.badge_label(), "Checking workspace...");
-    /// assert_eq!(
-    ///     RepoStatusState::Loaded(JjStatusResponse::jj("/repo")).badge_label(),
-    ///     "jj workspace"
-    /// );
-    /// ```
-    #[must_use]
-    pub fn badge_label(&self) -> &'static str {
-        match self {
-            Self::Loading => "Checking workspace...",
-            Self::Loaded(status) if status.is_jj => "jj workspace",
-            Self::Loaded(_) => "non-jj directory",
-            Self::Error(_) => "Status unavailable",
-        }
-    }
 }
 
 /// Clamps sidebar width into the supported desktop resize bounds.

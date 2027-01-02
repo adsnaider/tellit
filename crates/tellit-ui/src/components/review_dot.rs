@@ -34,7 +34,7 @@ pub fn ReviewDot(
             }
             ReviewStatus::CleanRebaseApproved => {
                 let title = match clean_rebase_source_number {
-                    Some(num) => alloc::format!("Approved (Clean Rebase from #{num})"),
+                    Some(num) => alloc::format!("Approved (Clean Rebase from {num})"),
                     None => String::from("Approved (Clean Rebase)"),
                 };
                 ("review-dot review-dot--clean-rebase", title)

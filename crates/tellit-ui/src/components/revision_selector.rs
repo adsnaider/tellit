@@ -1,4 +1,4 @@
-//! Top-bar Jujutsu change picker, evolog From/To comparison dropdowns, rebase toggle, and approval control.
+//! Top-bar evolog From/To comparison dropdowns, rebase toggle, and approval control.
 
 extern crate alloc;
 
@@ -10,12 +10,11 @@ use std::collections::HashSet;
 use leptos::ev;
 use leptos::html;
 use leptos::prelude::*;
-use tellit_types::{JjChange, JjCommit, JjGraphRow};
+use tellit_types::{JjChange, JjCommit};
 use wasm_bindgen::JsCast;
-use web_sys::{HtmlInputElement, Node, SubmitEvent};
+use web_sys::Node;
 
 use super::review_dot::ReviewDot;
-use super::revision_tree::JjRevisionTree;
 
 /// Returns `true` when two Jujutsu commit or change IDs match exactly or one is a prefix of the
 /// other of at least 6 characters (ASCII case-insensitive, ignoring surrounding whitespace).
@@ -104,7 +103,7 @@ pub fn pick_initial_change<'a>(
         .or_else(|| changes.first())
 }
 
-/// Evolog commit paired with its 1-based causal revision number (`#1`, `#2`, ...).
+/// Evolog commit paired with its 1-based causal revision number (`1`, `2`, ...).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexedJjCommit {
     /// Underlying Jujutsu evolog commit entry.
@@ -119,7 +118,7 @@ fn is_interesting_commit(
     target_commit_id: Option<&str>,
     base_commit_id: Option<&str>,
 ) -> bool {
-    if is_latest || commit.approved || commit.comment_count > 0 || commit.is_conflict {
+    if is_latest || commit.approved || commit.comment_count > 0 {
         return true;
     }
     if target_commit_id.is_some_and(|tid| commit_ids_match(&commit.commit_id, tid)) {
@@ -130,8 +129,7 @@ fn is_interesting_commit(
         .is_some_and(|bid| commit_ids_match(&commit.commit_id, bid))
 }
 
-/// Filters evolog commits to reviewed, approved, conflicted, selected, or latest revisions in
-/// reverse order.
+/// Filters evolog commits to reviewed, approved, selected, or latest revisions in reverse order.
 #[must_use]
 pub fn filter_interesting_commits(
     commits: &[JjCommit],
@@ -207,14 +205,6 @@ pub fn find_conflict_resolution_pair(
     })
 }
 
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    let mut out: String = text.chars().take(max_chars).collect();
-    if text.chars().count() > max_chars {
-        out.push_str("...");
-    }
-    out
-}
-
 fn format_short_timestamp(ts: &str) -> &str {
     if ts.len() >= 16 { &ts[5..16] } else { ts }
 }
@@ -241,158 +231,6 @@ fn setup_click_outside(
         }
     });
     on_cleanup(move || handle.remove());
-}
-
-/// Top-bar Jujutsu change dropdown with embedded revision graph and revset search input.
-#[component]
-pub fn JjChangeSelector(
-    #[prop(into)] changes: Signal<Vec<JjChange>>,
-    #[prop(into)] graph_rows: Signal<Vec<JjGraphRow>>,
-    #[prop(into)] selected_change_id: Signal<String>,
-    on_select_change: Callback<String>,
-    on_lookup_query: Callback<String>,
-    #[prop(into)] lookup_error: Signal<Option<String>>,
-    #[prop(into)] loading: Signal<bool>,
-) -> impl IntoView {
-    let is_open = RwSignal::new(false);
-    let is_custom_input = RwSignal::new(false);
-    let custom_input = RwSignal::new(String::new());
-    let dropdown_ref = NodeRef::<html::Div>::new();
-
-    setup_click_outside(
-        dropdown_ref,
-        is_open,
-        Callback::new(move |()| is_open.set(false)),
-    );
-
-    let selected_change = Signal::derive(move || {
-        let sel = selected_change_id.get();
-        changes.get().into_iter().find(|c| c.change_id == sel)
-    });
-
-    let on_submit = move |ev: SubmitEvent| {
-        ev.prevent_default();
-        let query = custom_input.get_untracked().trim().to_string();
-        if !query.is_empty() {
-            on_lookup_query.run(query);
-            is_custom_input.set(false);
-            custom_input.set(String::new());
-        }
-    };
-
-    view! {
-        <div class="dropdown-anchor" node_ref=dropdown_ref>
-            <div class="selector-pill">
-                <span class="selector-pill__label">"Change:"</span>
-                {move || if is_custom_input.get() {
-                    view! {
-                        <form class="rev-lookup-form" on:submit=on_submit>
-                            <input
-                                type="text"
-                                class="rev-lookup-input rev-lookup-input--inline"
-                                placeholder="e.g. kkmpptxz or @-"
-                                prop:value=move || custom_input.get()
-                                on:input=move |ev| {
-                                    if let Some(target) = ev.target()
-                                        && let Ok(input) = target.dyn_into::<HtmlInputElement>()
-                                    {
-                                        custom_input.set(input.value());
-                                    }
-                                }
-                            />
-                            <button type="submit" class="btn btn--accent-sm">"Go"</button>
-                            <button
-                                type="button"
-                                class="icon-btn"
-                                title="Cancel"
-                                on:click=move |_| is_custom_input.set(false)
-                            >
-                                "×"
-                            </button>
-                        </form>
-                    }.into_any()
-                } else {
-                    view! {
-                        <div class="selector-pill__controls">
-                            <button
-                                type="button"
-                                class="selector-pill__button"
-                                title="Select Jujutsu Change"
-                                on:click=move |_| is_open.update(|v| *v = !*v)
-                            >
-                                <span class="selector-pill__value">
-                                    {move || match selected_change.get() {
-                                        Some(c) => {
-                                            let prefix = if c.is_working_copy { "@ " } else { "" };
-                                            let desc = truncate_chars(&c.description, 22);
-                                            alloc::format!("{prefix}{} {desc}", c.short_change_id)
-                                        }
-                                        None if loading.get() => String::from("Loading..."),
-                                        None => String::from("Select change..."),
-                                    }}
-                                </span>
-                                {move || selected_change.get().map(|c| {
-                                    let review = c.review_status();
-                                    let status = Signal::derive(move || review);
-                                    view! {
-                                        <ReviewDot
-                                            status=status
-                                            comment_count=c.comment_count
-                                            unresolved_count=c.unresolved_comment_count
-                                        />
-                                    }
-                                })}
-                                <span class="chevron">"▾"</span>
-                            </button>
-                            <button
-                                type="button"
-                                class="icon-btn"
-                                title="Enter Change ID or revset"
-                                aria-label="Search change or revset"
-                                on:click=move |_| {
-                                    is_open.set(false);
-                                    is_custom_input.set(true);
-                                }
-                            >
-                                "⌕"
-                            </button>
-                        </div>
-                    }.into_any()
-                }}
-                {move || lookup_error.get().map(|err| view! {
-                    <span class="inline-error">{err}</span>
-                })}
-            </div>
-
-            {move || is_open.get().then(|| view! {
-                <div class="dropdown-popover dropdown-popover--wide">
-                    <div class="dropdown-popover__header">"Changes"</div>
-                    <JjRevisionTree
-                        graph_rows=graph_rows
-                        selected_change_id=selected_change_id
-                        on_select_change=Callback::new(move |cid| {
-                            on_select_change.run(cid);
-                            is_open.set(false);
-                        })
-                        loading=loading
-                        list_class="jj-tree-list jj-tree-list--dropdown"
-                    />
-                    <div class="dropdown-popover__footer">
-                        <button
-                            type="button"
-                            class="dropdown-footer-btn"
-                            on:click=move |_| {
-                                is_open.set(false);
-                                is_custom_input.set(true);
-                            }
-                        >
-                            "⌕ Enter Change ID / Rev..."
-                        </button>
-                    </div>
-                </div>
-            })}
-        </div>
-    }
 }
 
 #[component]
@@ -425,7 +263,7 @@ fn CommitOptionRow(
             on:click=move |_| on_select.run(cid.clone())
         >
             <div class="commit-option__left">
-                <span class="commit-option__num">{alloc::format!("#{commit_number}")}</span>
+                <span class="commit-option__num">{commit_number.to_string()}</span>
                 <span class="commit-option__id">{short_id}</span>
                 {(!ts.is_empty()).then(|| view! {
                     <span class="commit-option__ts">{alloc::format!("[{ts}]")}</span>
@@ -589,7 +427,15 @@ pub fn JjCommitComparisonSelector(
                         <button
                             type="button"
                             class="selector-btn"
-                            title="Select diff base revision (From)"
+                            title=move || match active_base.get() {
+                                Some((idx, c)) => alloc::format!(
+                                    "Diff base {}: {} - {}",
+                                    idx + 1,
+                                    c.short_commit_id,
+                                    c.description
+                                ),
+                                None => String::from("Diff base: Parent (entire change)"),
+                            }
                             on:click=move |_| {
                                 if is_from_open.get_untracked() {
                                     is_from_open.set(false);
@@ -602,7 +448,7 @@ pub fn JjCommitComparisonSelector(
                         >
                             <span class="selector-btn__text">
                                 {move || match active_base.get() {
-                                    Some((idx, c)) => alloc::format!("#{}: {}", idx + 1, c.short_commit_id),
+                                    Some((idx, _)) => (idx + 1).to_string(),
                                     None => String::from("Parent"),
                                 }}
                             </span>
@@ -672,7 +518,7 @@ pub fn JjCommitComparisonSelector(
                                                 && commit_ids_match(&pair.conflicted_commit_id, &cur_base);
                                             let pair_base_id = pair.conflicted_commit_id.clone();
                                             let label = alloc::format!(
-                                                "Conflict resolution (#{} → #{})",
+                                                "Conflict resolution ({} → {})",
                                                 pair.conflicted_commit_number,
                                                 pair.resolved_commit_number
                                             );
@@ -742,7 +588,15 @@ pub fn JjCommitComparisonSelector(
                         <button
                             type="button"
                             class="selector-btn"
-                            title="Select diff head revision (To)"
+                            title=move || match active_target.get() {
+                                Some((idx, c)) => alloc::format!(
+                                    "Diff head {}: {} - {}",
+                                    idx + 1,
+                                    c.short_commit_id,
+                                    c.description
+                                ),
+                                None => String::from("Select diff head revision (To)"),
+                            }
                             on:click=move |_| {
                                 if is_to_open.get_untracked() {
                                     is_to_open.set(false);
@@ -755,10 +609,7 @@ pub fn JjCommitComparisonSelector(
                         >
                             <span class="selector-btn__text">
                                 {move || match active_target.get() {
-                                    Some((idx, c)) => {
-                                        let short_desc = truncate_chars(&c.description, 18);
-                                        alloc::format!("#{}: {} - {short_desc}", idx + 1, c.short_commit_id)
-                                    }
+                                    Some((idx, _)) => (idx + 1).to_string(),
                                     None => String::from("Select commit..."),
                                 }}
                             </span>
@@ -803,7 +654,7 @@ pub fn JjCommitComparisonSelector(
                             };
 
                             view! {
-                                <div class="dropdown-popover dropdown-popover--wide dropdown-popover--right">
+                                <div class="dropdown-popover dropdown-popover--wide">
                                     <div class="dropdown-popover__header">{header_label}</div>
                                     <div class="dropdown-popover__list">
                                         {visible.into_iter().map(|entry| {
@@ -934,7 +785,7 @@ pub fn JjCommitComparisonSelector(
                                 String::from("Approved (Clean Rebase)"),
                                 match c.clean_rebase_source_commit_number {
                                     Some(n) => alloc::format!(
-                                        "Approved (Clean Rebase from #{n}): click to upgrade to direct approval"
+                                        "Approved (Clean Rebase from {n}): click to upgrade to direct approval"
                                     ),
                                     None => String::from(
                                         "Approved (Clean Rebase): click to upgrade to direct approval"
@@ -1035,10 +886,10 @@ mod tests {
         }
     }
 
-    /// Verifies `filter_interesting_commits` retains latest, approved, commented, conflicted, and
-    /// selected revisions while hiding plain unreviewed ones.
+    /// Verifies `filter_interesting_commits` retains latest, approved, commented, and selected
+    /// revisions while hiding plain and unreviewed conflicted ones.
     #[test]
-    fn filter_interesting_commits_keeps_latest_approved_commented_conflicted_and_selected() {
+    fn filter_interesting_commits_keeps_latest_approved_commented_and_selected() {
         let commits = vec![
             make_commit_with("111111aa", &["p0"], false, false, 0),
             make_commit_with("222222bb", &["p0"], false, true, 0),
@@ -1050,7 +901,7 @@ mod tests {
 
         let filtered = filter_interesting_commits(&commits, Some("666666ff"), Some("111111aa"));
         let numbers: Vec<usize> = filtered.iter().map(|c| c.commit_number).collect();
-        assert_eq!(numbers, vec![6, 5, 3, 2, 1]);
+        assert_eq!(numbers, vec![6, 5, 2, 1]);
     }
 
     /// Verifies `find_conflict_resolution_pair` selects the earliest commit in the most recent

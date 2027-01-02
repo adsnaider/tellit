@@ -1,20 +1,17 @@
 //! Leptos client-side WebAssembly frontend for `tellit`.
 //!
-//! Renders the Jujutsu DAG revision sidebar, top-bar change and evolog comparison pickers,
-//! rebase-isolation toggle, approval button, changed-files tree, and live `/api/watch` updates.
+//! Renders the Jujutsu DAG revision sidebar, top-bar evolog comparison pickers, rebase-isolation
+//! toggle, approval button, changed-files tree, and live `/api/watch` updates.
 //!
 //! # Examples
 //!
 //! ```
-//! use tellit_types::{HeartbeatEvent, JjStatusResponse};
-//! use tellit_ui::{ConnectionState, RepoStatusState};
+//! use tellit_types::HeartbeatEvent;
+//! use tellit_ui::ConnectionState;
 //!
 //! let conn = ConnectionState::Connecting.on_heartbeat(HeartbeatEvent::Connected);
 //! assert_eq!(conn, ConnectionState::Live);
 //! assert_eq!(conn.label(), "Live");
-//!
-//! let repo = RepoStatusState::Loaded(JjStatusResponse::jj("/workspace/tellit"));
-//! assert_eq!(repo.badge_label(), "jj workspace");
 //! ```
 
 extern crate alloc;
@@ -62,7 +59,7 @@ use components::markdown_diff::scroll_anchor::{
 };
 use components::review_dot::ReviewDot;
 use components::revision_selector::{
-    ConflictResolutionPair, JjChangeSelector, JjCommitComparisonSelector, commit_ids_match,
+    ConflictResolutionPair, JjCommitComparisonSelector, commit_ids_match,
     find_conflict_resolution_pair, pick_initial_change,
 };
 use components::revision_tree::JjRevisionTreePanel;
@@ -271,7 +268,7 @@ fn compute_conflict_banner(input: &ConflictBannerInput<'_>) -> Option<ConflictBa
     });
     let resolution_action = |pair: &ConflictResolutionPair| ConflictBannerAction {
         label: alloc::format!(
-            "Review conflict resolution (#{} → #{})",
+            "Review conflict resolution ({} → {})",
             pair.conflicted_commit_number,
             pair.resolved_commit_number
         ),
@@ -279,7 +276,7 @@ fn compute_conflict_banner(input: &ConflictBannerInput<'_>) -> Option<ConflictBa
     };
     let parent_conflicts_action = || {
         let label = match input.active_commit_number {
-            Some(n) => alloc::format!("View unresolved conflicts (Parent → #{n})"),
+            Some(n) => alloc::format!("View unresolved conflicts (Parent → {n})"),
             None => String::from("View unresolved conflicts (Parent)"),
         };
         ConflictBannerAction {
@@ -337,7 +334,7 @@ fn compute_conflict_banner(input: &ConflictBannerInput<'_>) -> Option<ConflictBa
             return Some(ConflictBanner {
                 tone: ConflictBannerTone::Warning,
                 message: alloc::format!(
-                    "Conflicts from #{} were resolved by #{}.",
+                    "Conflicts from {} were resolved by {}.",
                     pair.conflicted_commit_number,
                     pair.resolved_commit_number
                 ),
@@ -354,7 +351,7 @@ fn compute_conflict_banner(input: &ConflictBannerInput<'_>) -> Option<ConflictBa
     pending_resolution.map(|pair| ConflictBanner {
         tone: ConflictBannerTone::Info,
         message: alloc::format!(
-            "Conflicts from #{} were resolved by #{}.",
+            "Conflicts from {} were resolved by {}.",
             pair.conflicted_commit_number,
             pair.resolved_commit_number
         ),
@@ -4121,15 +4118,6 @@ pub fn App() -> impl IntoView {
 
                 {move || is_jj_workspace.get().then(|| view! {
                     <div class="topbar-center">
-                        <JjChangeSelector
-                            changes=ctx.changes
-                            graph_rows=ctx.graph_rows
-                            selected_change_id=ctx.selected_change_id
-                            on_select_change=on_select_change
-                            on_lookup_query=on_lookup_query
-                            lookup_error=ctx.lookup_error
-                            loading=ctx.loading_changes
-                        />
                         <JjCommitComparisonSelector
                             commits=ctx.commits
                             target_commit_id=ctx.target_commit_id
@@ -4204,49 +4192,8 @@ pub fn App() -> impl IntoView {
                                 on_jump_to_thread=on_jump_to_thread
                                 on_open_drawer=Callback::new(move |()| ctx.drawer_open.set(true))
                             />
-                            <button
-                                type="button"
-                                class=move || if ctx.drawer_open.get() {
-                                    "btn btn--active"
-                                } else {
-                                    "btn btn--ghost"
-                                }
-                                title="Toggle comments panel (Shift+L)"
-                                aria-label="Toggle comments panel"
-                                aria-pressed=move || ctx.drawer_open.get()
-                                on:click=move |_| ctx.drawer_open.update(|v| *v = !*v)
-                            >
-                                "Comments"
-                            </button>
                         </>
                     })}
-                    {move || {
-                        let (total, viewed) = ctx.diff_data.with(|d| {
-                            ctx.reviewed_files.with(|rev| {
-                                d.as_ref().map_or((0, 0), |d| {
-                                    let done =
-                                        d.files.iter().filter(|f| rev.contains(&f.path)).count();
-                                    (d.files.len(), done)
-                                })
-                            })
-                        });
-                        (total > 0).then(|| {
-                            let pct = (viewed * 100) / total;
-                            view! {
-                                <div class="viewed-progress" title="Files marked viewed">
-                                    <span class="viewed-progress__label">
-                                        {alloc::format!("{viewed} / {total} viewed")}
-                                    </span>
-                                    <div class="viewed-progress__bar">
-                                        <div
-                                            class="viewed-progress__fill"
-                                            style=alloc::format!("width: {pct}%")
-                                        ></div>
-                                    </div>
-                                </div>
-                            }
-                        })
-                    }}
                     <button
                         type="button"
                         class="icon-btn icon-btn--lg"
@@ -4287,9 +4234,6 @@ pub fn App() -> impl IntoView {
                     >
                         "?"
                     </button>
-                    <span class="badge">
-                        {move || ctx.repo_status.get().badge_label()}
-                    </span>
                     <span class=move || ctx.connection.get().badge_class()>
                         <span class="badge-dot" aria-hidden="true"></span>
                         <span>{move || ctx.connection.get().label()}</span>
@@ -4355,11 +4299,11 @@ pub fn App() -> impl IntoView {
                 (c.clean_rebase_approved && !c.approved).then(|| {
                     let src_label = c
                         .clean_rebase_source_commit_number
-                        .map_or_else(|| String::from("earlier"), |n| alloc::format!("#{n}"));
+                        .map_or_else(|| String::from("earlier"), |n| n.to_string());
                     view! {
                         <div class="banner banner--emerald">
                             {alloc::format!(
-                                "Revision #{} matches approved revision {src_label} (clean rebase onto upstream).",
+                                "Revision {} matches approved revision {src_label} (clean rebase onto upstream).",
                                 idx + 1
                             )}
                         </div>
@@ -5667,26 +5611,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn repo_status_badge_labels_cover_all_states() {
-        assert_eq!(
-            RepoStatusState::Loading.badge_label(),
-            "Checking workspace..."
-        );
-        assert_eq!(
-            RepoStatusState::Loaded(JjStatusResponse::jj("/tmp/ws")).badge_label(),
-            "jj workspace"
-        );
-        assert_eq!(
-            RepoStatusState::Loaded(JjStatusResponse::not_jj()).badge_label(),
-            "non-jj directory"
-        );
-        assert_eq!(
-            RepoStatusState::Error(String::from("network timeout")).badge_label(),
-            "Status unavailable"
-        );
-    }
-
     /// Verifies new comments always originate on the target commit and attach `anchor_commit_id`
     /// only for left-side comments against a distinct non-empty base commit.
     #[test]
@@ -6165,12 +6089,12 @@ mod tests {
         assert_eq!(parent_resolved.tone, ConflictBannerTone::Info);
         assert_eq!(
             parent_resolved.message,
-            "Conflicts from #2 were resolved by #3."
+            "Conflicts from 2 were resolved by 3."
         );
         assert_eq!(
             parent_resolved.action,
             Some(ConflictBannerAction {
-                label: String::from("Review conflict resolution (#2 → #3)"),
+                label: String::from("Review conflict resolution (2 → 3)"),
                 target_base: String::from("22222222bbbb"),
             })
         );
@@ -6232,7 +6156,7 @@ mod tests {
         assert_eq!(
             untouched_empty.action,
             Some(ConflictBannerAction {
-                label: String::from("View unresolved conflicts (Parent → #2)"),
+                label: String::from("View unresolved conflicts (Parent → 2)"),
                 target_base: String::from("parent"),
             })
         );
@@ -6286,7 +6210,7 @@ mod tests {
         assert_eq!(
             partial_resolution.action,
             Some(ConflictBannerAction {
-                label: String::from("View unresolved conflicts (Parent → #2)"),
+                label: String::from("View unresolved conflicts (Parent → 2)"),
                 target_base: String::from("parent"),
             })
         );

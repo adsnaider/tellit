@@ -15,7 +15,7 @@ pub const COMMIT_MESSAGE_URL_SLUG: &str = "COMMIT_MSG";
 /// Optional non-default comparison query parameters preserved across change and file URLs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RouteQuery {
-    /// Explicit target commit ID when inspecting a non-head revision of the change.
+    /// Pinned target commit ID for the viewed revision of the change.
     pub target: Option<String>,
     /// Explicit base commit ID when viewing an interdiff (omitted when comparing against parent).
     pub base: Option<String>,
@@ -24,18 +24,12 @@ pub struct RouteQuery {
 }
 
 impl RouteQuery {
-    /// Builds a clean URL query from UI comparison state, omitting default values.
+    /// Builds a URL query from UI comparison state, always pinning a non-empty target commit ID.
     #[must_use]
-    pub fn from_ui_state(
-        target: Option<&str>,
-        head_commit: Option<&str>,
-        base: &str,
-        ignore_rebase: bool,
-    ) -> Self {
+    pub fn from_ui_state(target: Option<&str>, base: &str, ignore_rebase: bool) -> Self {
         let target_param = target
             .map(str::trim)
             .filter(|t| !t.is_empty())
-            .filter(|t| !head_commit.is_some_and(|head| commit_ids_equivalent(head, t)))
             .map(String::from);
 
         let trimmed_base = base.trim();
@@ -354,10 +348,6 @@ fn format_query(query: &RouteQuery) -> String {
     }
 }
 
-fn commit_ids_equivalent(a: &str, b: &str) -> bool {
-    !a.is_empty() && !b.is_empty() && (a == b || a.starts_with(b) || b.starts_with(a))
-}
-
 /// Reads and parses the current browser `window.location` into an [`AppRoute`].
 #[must_use]
 pub fn current_browser_route() -> AppRoute {
@@ -489,22 +479,32 @@ mod tests {
         let (path, search) = full.split_once('?').unwrap();
         assert_eq!(parse_route(path, search), route);
 
-        // Default UI state (head commit, parent base, ignore_rebase=true) produces empty query.
-        let default_q = RouteQuery::from_ui_state(
-            Some("50feee441c24bdf517fa1cdd4c444e700f623b37"),
+        // Target commit ID is always pinned in the URL; parent base and ignore_rebase=true remain omitted.
+        let pinned_q = RouteQuery::from_ui_state(
             Some("50feee441c24bdf517fa1cdd4c444e700f623b37"),
             "parent",
             true,
         );
-        assert!(default_q.is_empty());
+        assert_eq!(
+            pinned_q,
+            RouteQuery {
+                target: Some(String::from("50feee441c24bdf517fa1cdd4c444e700f623b37")),
+                base: None,
+                ignore_rebase: None,
+            }
+        );
         assert_eq!(
             AppRoute::ChangeOverview {
                 change_id: String::from("ysxkykzrroro"),
-                query: default_q,
+                query: pinned_q,
             }
             .to_url(),
-            "/c/ysxkykzrroro"
+            "/c/ysxkykzrroro?target=50feee441c24bdf517fa1cdd4c444e700f623b37"
         );
+
+        // Missing or blank target with default base and ignore_rebase=true yields an empty query.
+        assert!(RouteQuery::from_ui_state(None, "parent", true).is_empty());
+        assert!(RouteQuery::from_ui_state(Some("   "), "parent", true).is_empty());
 
         // Malformed empty file path under `/c/<id>/file/` falls back gracefully to ChangeOverview.
         assert_eq!(

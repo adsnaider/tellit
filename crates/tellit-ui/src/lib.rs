@@ -1190,19 +1190,81 @@ fn next_req_id(slot: StoredValue<u64, LocalStorage>) -> u64 {
     next
 }
 
+fn pin_query_target(mut query: RouteQuery, resolved_target: Option<&str>) -> RouteQuery {
+    if query.target.is_none()
+        && let Some(target) = resolved_target.map(str::trim).filter(|t| !t.is_empty())
+    {
+        query.target = Some(String::from(target));
+    }
+    query
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SummaryDisplay {
+    short_change_id: String,
+    short_commit_id: String,
+    description: String,
+    author: String,
+    timestamp: String,
+    review_status: tellit_types::ReviewStatus,
+    comment_count: usize,
+    unresolved_comment_count: usize,
+    clean_rebase_source_number: Option<usize>,
+}
+
+fn resolve_summary_display(
+    active_change: Option<&JjChange>,
+    active_commit: Option<&JjCommit>,
+) -> Option<SummaryDisplay> {
+    let change = active_change?;
+    let (
+        short_commit_id,
+        description,
+        timestamp,
+        review_status,
+        comment_count,
+        unresolved,
+        clean_rebase_source_number,
+    ) = if let Some(commit) = active_commit {
+        (
+            commit.short_commit_id.clone(),
+            commit.description.clone(),
+            commit.timestamp.clone(),
+            commit.review_status(),
+            commit.comment_count,
+            commit.unresolved_comment_count,
+            commit.clean_rebase_source_commit_number,
+        )
+    } else {
+        (
+            change.short_commit_id.clone(),
+            change.description.clone(),
+            change.timestamp.clone(),
+            change.review_status(),
+            change.comment_count,
+            change.unresolved_comment_count,
+            None,
+        )
+    };
+    Some(SummaryDisplay {
+        short_change_id: change.short_change_id.clone(),
+        short_commit_id,
+        description,
+        author: change.author.clone(),
+        timestamp,
+        review_status,
+        comment_count,
+        unresolved_comment_count: unresolved,
+        clean_rebase_source_number,
+    })
+}
+
 fn current_route_query(ctx: AppCtx) -> RouteQuery {
-    let cid = ctx.selected_change_id.get_untracked();
-    let head_commit = ctx.changes.with_untracked(|list| {
-        list.iter()
-            .find(|c| c.change_id == cid)
-            .map(|c| c.commit_id.clone())
-    });
     let target = ctx.target_commit_id.get_untracked();
     let base = ctx.base_commit_id.get_untracked();
     let ignore_rebase = ctx.ignore_rebase.get_untracked();
     RouteQuery::from_ui_state(
         (!target.is_empty()).then_some(target.as_str()),
-        head_commit.as_deref(),
         &base,
         ignore_rebase,
     )
@@ -1685,7 +1747,7 @@ fn handle_popstate(ctx: AppCtx) {
             if !current_cid.is_empty() {
                 let fallback = AppRoute::ChangeOverview {
                     change_id: current_cid,
-                    query: RouteQuery::default(),
+                    query: current_route_query(ctx),
                 };
                 ctx.route.set(fallback.clone());
                 route::replace_browser_route(&fallback);
@@ -1714,7 +1776,18 @@ fn handle_popstate(ctx: AppCtx) {
                         .find(|c| c.change_id == current_cid)
                         .map(|c| c.commit_id.clone())
                 });
-                let desired_target = query.target.clone().or(head_commit);
+                let desired_target = query
+                    .target
+                    .as_deref()
+                    .and_then(|req| {
+                        ctx.commits.with_untracked(|list| {
+                            list.iter()
+                                .find(|c| commit_ids_match(&c.commit_id, req))
+                                .map(|c| c.commit_id.clone())
+                        })
+                    })
+                    .or_else(|| query.target.clone())
+                    .or(head_commit);
                 let cur_target = ctx.target_commit_id.get_untracked();
                 let cur_base = ctx.base_commit_id.get_untracked();
                 let cur_ignore = ctx.ignore_rebase.get_untracked();
@@ -1726,20 +1799,50 @@ fn handle_popstate(ctx: AppCtx) {
                 {
                     ctx.ignore_rebase.set(desired_ignore_rebase);
                     ctx.base_commit_id.set(desired_base.clone());
-                    if let Some(t) = desired_target {
+                    if let Some(t) = desired_target.clone() {
                         ctx.target_commit_id.set(t.clone());
                         let base_opt = (desired_base != "parent" && !desired_base.is_empty())
                             .then_some(desired_base);
                         load_diff_and_comments(ctx, t, base_opt, desired_ignore_rebase);
                     }
+                } else if let Some(t) = desired_target.as_deref()
+                    && cur_target != t
+                {
+                    // Upgrade a short prefix in state before syncing the canonical URL.
+                    ctx.target_commit_id.set(String::from(t));
+                }
+                if let Some(t) = desired_target.as_deref()
+                    && query.target.as_deref() != Some(t)
+                {
+                    sync_browser_query(ctx);
                 }
             } else if let Some(found_cid) = resolved_cid {
-                ctx.route.set(next.clone());
+                let found_head = ctx.changes.with_untracked(|list| {
+                    list.iter()
+                        .find(|c| c.change_id == found_cid)
+                        .map(|c| c.commit_id.clone())
+                });
+                let pinned_query = pin_query_target(query.clone(), found_head.as_deref());
+                let canonical = match next.file_path() {
+                    Some(file_path) => AppRoute::FileDiff {
+                        change_id: found_cid.clone(),
+                        file_path: String::from(file_path),
+                        query: pinned_query.clone(),
+                    },
+                    None => AppRoute::ChangeOverview {
+                        change_id: found_cid.clone(),
+                        query: pinned_query.clone(),
+                    },
+                };
+                ctx.route.set(canonical.clone());
                 ctx.selected_file_path
-                    .set(next.file_path().map(String::from));
+                    .set(canonical.file_path().map(String::from));
+                if pinned_query != query || canonical != next {
+                    route::replace_browser_route(&canonical);
+                }
                 ctx.ignore_rebase.set(desired_ignore_rebase);
-                ctx.pending_initial_target.set_value(query.target);
-                ctx.pending_initial_base.set_value(query.base);
+                ctx.pending_initial_target.set_value(pinned_query.target);
+                ctx.pending_initial_base.set_value(pinned_query.base);
                 select_change_inner(ctx, found_cid, false);
             } else {
                 let next_file = next.file_path().map(String::from);
@@ -1761,15 +1864,16 @@ fn handle_popstate(ctx: AppCtx) {
                                 rows.insert(0, JjGraphRow::standalone(&found));
                             }
                         });
+                        let pinned_query = pin_query_target(query, Some(&found.commit_id));
                         let canonical = match next_file {
                             Some(file_path) => AppRoute::FileDiff {
                                 change_id: cid.clone(),
                                 file_path,
-                                query: query.clone(),
+                                query: pinned_query.clone(),
                             },
                             None => AppRoute::ChangeOverview {
                                 change_id: cid.clone(),
-                                query: query.clone(),
+                                query: pinned_query.clone(),
                             },
                         };
                         ctx.route.set(canonical.clone());
@@ -1777,8 +1881,8 @@ fn handle_popstate(ctx: AppCtx) {
                             .set(canonical.file_path().map(String::from));
                         route::replace_browser_route(&canonical);
                         ctx.ignore_rebase.set(desired_ignore_rebase);
-                        ctx.pending_initial_target.set_value(query.target);
-                        ctx.pending_initial_base.set_value(query.base);
+                        ctx.pending_initial_target.set_value(pinned_query.target);
+                        ctx.pending_initial_base.set_value(pinned_query.base);
                         ctx.error_banner.set(None);
                         select_change_inner(ctx, cid, false);
                     } else {
@@ -1924,22 +2028,22 @@ fn select_change_inner(ctx: AppCtx, change_id: String, push_overview_route: bool
     ctx.lookup_error.set(None);
     ctx.overview_expanded_files.set(HashSet::new());
 
-    if push_overview_route {
-        ctx.ignore_rebase.set(true);
-        ctx.selected_file_path.set(None);
-        let next = AppRoute::ChangeOverview {
-            change_id: change_id.clone(),
-            query: RouteQuery::default(),
-        };
-        navigate_to_route(ctx, next, false, true);
-    }
-
     let immediate_target = ctx
         .changes
         .get_untracked()
         .into_iter()
         .find(|c| c.change_id == change_id)
         .map(|c| c.commit_id);
+
+    if push_overview_route {
+        ctx.ignore_rebase.set(true);
+        ctx.selected_file_path.set(None);
+        let next = AppRoute::ChangeOverview {
+            change_id: change_id.clone(),
+            query: RouteQuery::from_ui_state(immediate_target.as_deref(), "parent", true),
+        };
+        navigate_to_route(ctx, next, false, true);
+    }
 
     let initial_base = ctx.pending_initial_base.get_value();
     let initial_target = ctx.pending_initial_target.get_value();
@@ -2003,10 +2107,20 @@ fn select_change_inner(ctx: AppCtx, change_id: String, push_overview_route: bool
                         ctx.target_commit_id.set(selected_target.clone());
                         load_diff_and_comments(
                             ctx,
-                            selected_target,
+                            selected_target.clone(),
                             base_for_fetch,
                             ctx.ignore_rebase.get_untracked(),
                         );
+                    } else if current != selected_target {
+                        // Upgrade a short prefix to the full OID without refetching the diff.
+                        ctx.target_commit_id.set(selected_target.clone());
+                    }
+                    let route_matches = ctx.route.with_untracked(|r| {
+                        r.query().and_then(|q| q.target.as_deref())
+                            == Some(selected_target.as_str())
+                    });
+                    if !route_matches {
+                        sync_browser_query(ctx);
                     }
                 }
             }
@@ -2082,6 +2196,11 @@ async fn resolve_initial_change_into_response(
 fn finalize_initial_change_selection(ctx: AppCtx, pick: InitialChangePick) {
     let cid = pick.change_id;
     let cur_route = ctx.route.get_untracked();
+    let head_commit = ctx.changes.with_untracked(|list| {
+        list.iter()
+            .find(|c| c.change_id == cid)
+            .map(|c| c.commit_id.clone())
+    });
     let canonical_route = if !pick.url_change_matched {
         let missing = cur_route.change_id().unwrap_or_default();
         ctx.error_banner.set(Some(alloc::format!(
@@ -2092,7 +2211,7 @@ fn finalize_initial_change_selection(ctx: AppCtx, pick: InitialChangePick) {
         ctx.ignore_rebase.set(true);
         AppRoute::ChangeOverview {
             change_id: cid.clone(),
-            query: RouteQuery::default(),
+            query: RouteQuery::from_ui_state(head_commit.as_deref(), "parent", true),
         }
     } else {
         match cur_route {
@@ -2101,26 +2220,20 @@ fn finalize_initial_change_selection(ctx: AppCtx, pick: InitialChangePick) {
             } => AppRoute::FileDiff {
                 change_id: cid.clone(),
                 file_path,
-                query,
+                query: pin_query_target(query, head_commit.as_deref()),
             },
             AppRoute::ChangeOverview { query, .. } => AppRoute::ChangeOverview {
                 change_id: cid.clone(),
-                query,
+                query: pin_query_target(query, head_commit.as_deref()),
             },
             AppRoute::Root => {
-                let head_commit = ctx.changes.with_untracked(|list| {
-                    list.iter()
-                        .find(|c| c.change_id == cid)
-                        .map(|c| c.commit_id.clone())
-                });
                 let init_target = ctx.pending_initial_target.get_value();
                 let init_base = ctx
                     .pending_initial_base
                     .get_value()
                     .unwrap_or_else(|| String::from("parent"));
                 let query = RouteQuery::from_ui_state(
-                    init_target.as_deref(),
-                    head_commit.as_deref(),
+                    init_target.as_deref().or(head_commit.as_deref()),
                     &init_base,
                     ctx.ignore_rebase.get_untracked(),
                 );
@@ -4088,10 +4201,16 @@ pub fn App() -> impl IntoView {
     });
 
     let has_active_change = Memo::new(move |_| active_change.with(Option::is_some));
-    let active_change_review_status = Memo::new(move |_| {
-        active_change.with(|opt| {
+    let summary_display = Memo::new(move |_| {
+        active_change.with(|chg| {
+            active_commit
+                .with(|cmt| resolve_summary_display(chg.as_ref(), cmt.as_ref().map(|(_, c)| c)))
+        })
+    });
+    let active_summary_review_status = Memo::new(move |_| {
+        summary_display.with(|opt| {
             opt.as_ref()
-                .map_or(tellit_types::ReviewStatus::None, JjChange::review_status)
+                .map_or(tellit_types::ReviewStatus::None, |s| s.review_status)
         })
     });
     let show_initial_changes_loading =
@@ -4535,39 +4654,44 @@ pub fn App() -> impl IntoView {
                                         <section class="revision-summary">
                                             <div class="revision-summary__title-row">
                                                 <span class="jj-change-id jj-change-id--lg">
-                                                    {move || active_change.with(|opt| {
-                                                        opt.as_ref().map_or_else(String::new, |c| c.short_change_id.clone())
+                                                    {move || summary_display.with(|opt| {
+                                                        opt.as_ref().map_or_else(String::new, |s| s.short_change_id.clone())
                                                     })}
                                                 </span>
                                                 <span class="muted-mono">
-                                                    {move || active_change.with(|opt| {
-                                                        opt.as_ref().map_or_else(String::new, |c| c.short_commit_id.clone())
+                                                    {move || summary_display.with(|opt| {
+                                                        opt.as_ref().map_or_else(String::new, |s| s.short_commit_id.clone())
                                                     })}
                                                 </span>
-                                                {move || active_change.with(|opt| {
-                                                    opt.as_ref().map(|c| (c.comment_count, c.unresolved_comment_count))
-                                                }).map(|(comment_count, unresolved_count)| view! {
+                                                {move || summary_display.with(|opt| {
+                                                    opt.as_ref().map(|s| (
+                                                        s.comment_count,
+                                                        s.unresolved_comment_count,
+                                                        s.clean_rebase_source_number,
+                                                    ))
+                                                }).map(|(comment_count, unresolved_count, source_number)| view! {
                                                     <ReviewDot
-                                                        status=active_change_review_status
+                                                        status=active_summary_review_status
                                                         comment_count=comment_count
                                                         unresolved_count=unresolved_count
+                                                        clean_rebase_source_number=source_number
                                                     />
                                                 })}
                                                 <h1 class="revision-summary__desc">
-                                                    {move || active_change.with(|opt| {
-                                                        opt.as_ref().map_or_else(String::new, |c| c.description.clone())
+                                                    {move || summary_display.with(|opt| {
+                                                        opt.as_ref().map_or_else(String::new, |s| s.description.clone())
                                                     })}
                                                 </h1>
                                             </div>
                                             <div class="revision-summary__meta">
                                                 <span>
-                                                    {move || active_change.with(|opt| {
-                                                        opt.as_ref().map_or_else(String::new, |c| c.author.clone())
+                                                    {move || summary_display.with(|opt| {
+                                                        opt.as_ref().map_or_else(String::new, |s| s.author.clone())
                                                     })}
                                                 </span>
                                                 <span>
-                                                    {move || active_change.with(|opt| {
-                                                        opt.as_ref().map_or_else(String::new, |c| c.timestamp.clone())
+                                                    {move || summary_display.with(|opt| {
+                                                        opt.as_ref().map_or_else(String::new, |s| s.timestamp.clone())
                                                     })}
                                                 </span>
                                                 {move || {
@@ -6462,5 +6586,107 @@ mod tests {
             "Rebase isolation failed: displaying full diff including upstream changes."
         );
         assert_eq!(fallback.action, None);
+    }
+
+    /// Pins missing targets without overwriting an explicit URL target.
+    #[test]
+    fn pin_query_target_fills_only_absent_target() {
+        let bare = RouteQuery {
+            target: None,
+            base: Some(String::from("1111aaaa")),
+            ignore_rebase: Some(false),
+        };
+        assert_eq!(
+            pin_query_target(bare.clone(), Some("2222bbbb")),
+            RouteQuery {
+                target: Some(String::from("2222bbbb")),
+                base: Some(String::from("1111aaaa")),
+                ignore_rebase: Some(false),
+            }
+        );
+        assert_eq!(pin_query_target(bare.clone(), Some("   ")), bare);
+        assert_eq!(
+            pin_query_target(bare, None),
+            RouteQuery {
+                target: None,
+                base: Some(String::from("1111aaaa")),
+                ignore_rebase: Some(false),
+            }
+        );
+
+        let explicit = RouteQuery {
+            target: Some(String::from("3333cccc")),
+            base: None,
+            ignore_rebase: None,
+        };
+        assert_eq!(
+            pin_query_target(explicit.clone(), Some("2222bbbb")),
+            explicit
+        );
+    }
+
+    /// Binds summary header fields to the pinned commit and falls back to the change head.
+    #[test]
+    fn resolve_summary_display_prefers_pinned_commit_over_change_head() {
+        let change = JjChange {
+            change_id: String::from("chg_full"),
+            short_change_id: String::from("chgshort"),
+            shortest_change_id: String::from("ch"),
+            commit_id: String::from("head_commit_full"),
+            short_commit_id: String::from("head1111"),
+            is_working_copy: true,
+            is_empty: false,
+            has_description: true,
+            is_immutable: false,
+            is_conflict: false,
+            bookmarks: Vec::new(),
+            parent_commit_ids: Vec::new(),
+            author: String::from("Adam"),
+            timestamp: String::from("2027-01-02 01:00:00"),
+            description: String::from("newer head description"),
+            comment_count: 5,
+            unresolved_comment_count: 2,
+            approved: false,
+            clean_rebase_approved: false,
+        };
+        let pinned = JjCommit {
+            commit_id: String::from("pinned_commit_full"),
+            short_commit_id: String::from("pin00000"),
+            parent_commit_ids: Vec::new(),
+            timestamp: String::from("2027-01-01 12:00:00"),
+            description: String::from("pinned description"),
+            is_working_copy: false,
+            is_conflict: false,
+            comment_count: 1,
+            unresolved_comment_count: 0,
+            approved: false,
+            clean_rebase_approved: true,
+            clean_rebase_source_commit_id: Some(String::from("src_commit_full")),
+            clean_rebase_source_commit_number: Some(3),
+        };
+
+        assert_eq!(resolve_summary_display(None, Some(&pinned)), None);
+
+        let from_commit = resolve_summary_display(Some(&change), Some(&pinned)).unwrap();
+        assert_eq!(from_commit.short_change_id, "chgshort");
+        assert_eq!(from_commit.author, "Adam");
+        assert_eq!(from_commit.short_commit_id, "pin00000");
+        assert_eq!(from_commit.description, "pinned description");
+        assert_eq!(from_commit.timestamp, "2027-01-01 12:00:00");
+        assert_eq!(
+            from_commit.review_status,
+            tellit_types::ReviewStatus::CleanRebaseApproved
+        );
+        assert_eq!(from_commit.comment_count, 1);
+        assert_eq!(from_commit.unresolved_comment_count, 0);
+        assert_eq!(from_commit.clean_rebase_source_number, Some(3));
+
+        let fallback = resolve_summary_display(Some(&change), None).unwrap();
+        assert_eq!(fallback.short_commit_id, "head1111");
+        assert_eq!(fallback.description, "newer head description");
+        assert_eq!(fallback.timestamp, "2027-01-02 01:00:00");
+        assert_eq!(fallback.comment_count, 5);
+        assert_eq!(fallback.unresolved_comment_count, 2);
+        assert_eq!(fallback.clean_rebase_source_number, None);
     }
 }

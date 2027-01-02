@@ -1826,15 +1826,18 @@ button.viewed-toggle--checked {
   color: var(--color-warning-bright);
 }
 
-.btn--refresh-pending {
+.btn--latest {
+  background-color: var(--tint-info-bg);
+  border-color: var(--tint-info-border);
+  color: var(--color-info);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.btn--latest:hover {
   background-color: var(--color-info);
   border-color: var(--color-info);
   color: var(--color-on-info);
-  font-weight: 600;
-}
-
-.btn--refresh-pending:hover {
-  filter: brightness(1.08);
 }
 
 .pill-tag--info {

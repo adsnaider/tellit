@@ -455,6 +455,31 @@ fn CommitOptionRow(
     }
 }
 
+fn latest_target_if_behind(
+    commits: &[JjCommit],
+    target_commit_id: &str,
+    loading: bool,
+) -> Option<String> {
+    if loading || target_commit_id.trim().is_empty() {
+        return None;
+    }
+    let latest = commits.last()?;
+    if commit_ids_match(&latest.commit_id, target_commit_id) {
+        None
+    } else {
+        Some(latest.commit_id.clone())
+    }
+}
+
+fn resolve_latest_base(current_base: &str, latest_commit_id: &str) -> String {
+    let trimmed = current_base.trim();
+    if trimmed.is_empty() || trimmed == "parent" || commit_ids_match(trimmed, latest_commit_id) {
+        String::from("parent")
+    } else {
+        String::from(trimmed)
+    }
+}
+
 /// Top-bar `From -> To` evolog comparison selector, rebase-isolation toggle, and approval button.
 #[component]
 pub fn JjCommitComparisonSelector(
@@ -463,6 +488,7 @@ pub fn JjCommitComparisonSelector(
     #[prop(into)] base_commit_id: Signal<String>,
     on_select_target: Callback<String>,
     on_select_base: Callback<String>,
+    on_go_to_latest: Callback<(String, String)>,
     on_toggle_approve: Callback<(String, bool)>,
     #[prop(into)] is_rebase_diff: Signal<bool>,
     #[prop(into)] rebase_ignored: Signal<bool>,
@@ -816,6 +842,28 @@ pub fn JjCommitComparisonSelector(
                         })}
                     </div>
 
+                    {move || {
+                        let list = commits.get();
+                        let cur_target = target_commit_id.get();
+                        let is_loading = loading.get();
+                        let latest_id = latest_target_if_behind(&list, &cur_target, is_loading)?;
+                        let next_base = resolve_latest_base(&base_commit_id.get(), &latest_id);
+                        Some(view! {
+                            <button
+                                type="button"
+                                class="btn btn--latest"
+                                title="Jump to the latest revision of this change"
+                                on:click=move |_| {
+                                    is_from_open.set(false);
+                                    is_to_open.set(false);
+                                    on_go_to_latest.run((latest_id.clone(), next_base.clone()));
+                                }
+                            >
+                                "Go to latest"
+                            </button>
+                        })
+                    }}
+
                     {if is_base_parent {
                         view! {
                             <span
@@ -1126,5 +1174,41 @@ mod tests {
         assert!(!commit_ids_match("", "klyvutpsqrvz"));
         assert!(!commit_ids_match("   ", "klyvutpsqrvz"));
         assert!(!commit_ids_match("   ", "   "));
+    }
+
+    /// Shows `Go to latest` only when loaded and behind the newest revision, avoiding self-diffs.
+    #[test]
+    fn latest_target_and_base_resolution_cover_all_states() {
+        let commits = vec![
+            make_commit_with("11111111aaaa", &[], false, false, 0),
+            make_commit_with("22222222bbbb", &[], false, false, 0),
+        ];
+
+        assert_eq!(latest_target_if_behind(&[], "11111111aaaa", false), None);
+        assert_eq!(latest_target_if_behind(&commits, "", false), None);
+        assert_eq!(latest_target_if_behind(&commits, "   ", false), None);
+        assert_eq!(
+            latest_target_if_behind(&commits, "11111111aaaa", true),
+            None
+        );
+        assert_eq!(
+            latest_target_if_behind(&commits, "22222222bbbb", false),
+            None
+        );
+        assert_eq!(
+            latest_target_if_behind(&commits, "11111111aaaa", false),
+            Some(String::from("22222222bbbb"))
+        );
+
+        assert_eq!(resolve_latest_base("parent", "22222222bbbb"), "parent");
+        assert_eq!(resolve_latest_base("   ", "22222222bbbb"), "parent");
+        assert_eq!(
+            resolve_latest_base("11111111aaaa", "22222222bbbb"),
+            "11111111aaaa"
+        );
+        assert_eq!(
+            resolve_latest_base("22222222bbbb", "22222222bbbb"),
+            "parent"
+        );
     }
 }
